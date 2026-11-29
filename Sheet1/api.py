@@ -143,40 +143,44 @@ async def _daily_5am_ist_watchdog():
                     except Exception:
                         pass
 
+            is_one_shot = os.getenv("ONE_SHOT_MODE", "false").strip().lower() in ("true", "1", "yes")
             if is_5am_ist_cutoff(now_ist):
-                # 1. Terminate any running pipeline
-                active_pid = state.get("active_pid")
-                if active_pid or state.get("status") in ("running", "stopping"):
-                    logger.warning(
-                        f"⏰ 12:00 AM IST Daily Cutoff reached! Terminating active pipeline PID {active_pid} "
-                        "so daily domain refresh can run cleanly."
-                    )
-                    if active_pid:
-                        try:
-                            os.kill(active_pid, signal.SIGTERM)
-                            await asyncio.sleep(1)
+                if is_one_shot:
+                    logger.info("ℹ️ [12:00 AM Cutoff] ONE_SHOT_MODE active. Preserving active pipeline across cutoff.")
+                else:
+                    # 1. Terminate any running pipeline
+                    active_pid = state.get("active_pid")
+                    if active_pid or state.get("status") in ("running", "stopping"):
+                        logger.warning(
+                            f"⏰ 12:00 AM IST Daily Cutoff reached! Terminating active pipeline PID {active_pid} "
+                            "so daily domain refresh can run cleanly."
+                        )
+                        if active_pid:
                             try:
-                                os.kill(active_pid, 0)
-                                os.kill(active_pid, signal.SIGKILL)
-                            except OSError:
-                                pass
-                        except Exception as e:
-                            logger.error(f"Error terminating PID {active_pid}: {e}")
+                                os.kill(active_pid, signal.SIGTERM)
+                                await asyncio.sleep(1)
+                                try:
+                                    os.kill(active_pid, 0)
+                                    os.kill(active_pid, signal.SIGKILL)
+                                except OSError:
+                                    pass
+                            except Exception as e:
+                                logger.error(f"Error terminating PID {active_pid}: {e}")
 
-                    async with state_lock:
-                        state["status"] = "idle"
-                        state["is_stopping"] = False
-                        state["active_pid"] = None
-                        state["current_task"] = None
+                        async with state_lock:
+                            state["status"] = "idle"
+                            state["is_stopping"] = False
+                            state["active_pid"] = None
+                            state["current_task"] = None
 
-                    EXEC_TRACKER.record_5am_cutoff()
+                        EXEC_TRACKER.record_5am_cutoff()
 
-                    if os.path.exists(STOP_FILE):
-                        try: os.remove(STOP_FILE)
-                        except Exception: pass
-                    if os.path.exists(ACTIVE_FILE):
-                        try: os.remove(ACTIVE_FILE)
-                        except Exception: pass
+                        if os.path.exists(STOP_FILE):
+                            try: os.remove(STOP_FILE)
+                            except Exception: pass
+                        if os.path.exists(ACTIVE_FILE):
+                            try: os.remove(ACTIVE_FILE)
+                            except Exception: pass
 
                 target_sheet_id = settings.CF_SHEET_ID
                 target_sheet_name = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
@@ -845,28 +849,30 @@ async def run_clear_and_fetch_task(sheet_id: str):
             count = await asyncio.to_thread(ingestor.ingest_domains_for_sheet, sheet_cfg, clear_first=True)
             logger.info(f"✅ Live Ingestion completed for sheet {sheet_id}: {count} domains ingested.")
 
-        # Append up to 1,250 carry-over uncompleted domains (5,000 fleet-wide cap) after fresh batch load
-        try:
-            from common.advance_precrawl import get_gspread_client as get_sync_gspread_client
-            sync_gc = await asyncio.to_thread(get_sync_gspread_client)
-        except Exception:
-            sync_gc = None
-        try:
-            target_sheet_name = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
-            carried_over = await asyncio.to_thread(
-                append_carryover_backlog_sync,
-                BACKLOG_MANAGER,
-                sync_gc,
-                sheet_id,
-                target_sheet_name,
-                BASE_DIR,
-                LOCAL_CACHE,
-            )
-            if carried_over > 0:
-                count = (count or 0) + carried_over
-                logger.info(f"🔁 Appended {carried_over} carry-over backlog domains (total sheet batch: {count}).")
-        except Exception as be:
-            logger.error(f"Error appending carry-over backlog for sheet {sheet_id}: {be}")
+        is_one_shot = os.getenv("ONE_SHOT_MODE", "false").strip().lower() in ("true", "1", "yes")
+        # Append up to 1,250 carry-over uncompleted domains (5,000 fleet-wide cap) after fresh batch load (skipped in ONE_SHOT_MODE)
+        if not is_one_shot:
+            try:
+                from common.advance_precrawl import get_gspread_client as get_sync_gspread_client
+                sync_gc = await asyncio.to_thread(get_sync_gspread_client)
+            except Exception:
+                sync_gc = None
+            try:
+                target_sheet_name = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
+                carried_over = await asyncio.to_thread(
+                    append_carryover_backlog_sync,
+                    BACKLOG_MANAGER,
+                    sync_gc,
+                    sheet_id,
+                    target_sheet_name,
+                    BASE_DIR,
+                    LOCAL_CACHE,
+                )
+                if carried_over > 0:
+                    count = (count or 0) + carried_over
+                    logger.info(f"🔁 Appended {carried_over} carry-over backlog domains (total sheet batch: {count}).")
+            except Exception as be:
+                logger.error(f"Error appending carry-over backlog for sheet {sheet_id}: {be}")
 
         if count and count > 0:
             init_prog = {
