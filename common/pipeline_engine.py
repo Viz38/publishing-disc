@@ -1,6 +1,7 @@
 import os
 import sys
 import csv
+import random
 import contextvars
 csv.field_size_limit(sys.maxsize)
 from typing import List, Dict, Tuple, Optional, Any
@@ -332,9 +333,6 @@ def is_row_tracxn_movement_completed(row: list) -> bool:
         return cf_done
 
     if cf_done and pf_done:
-        return True
-
-    if cf_done and not feed_val and if_val:
         return True
 
     return False
@@ -1333,7 +1331,7 @@ async def Gemini_API_ASYNC_Live_And_Working(promptMsg, Gemini_Token=GEMINI_TOKEN
         return ""
 
 # async def Gemini_API_WAIT_AND_HOLD(promptMsg, Gemini_Token="YOUR_TOKEN", timeout_limit=60):
-async def Gemini_API_ASYNC(promptMsg, Gemini_Token=GEMINI_TOKEN, timeout_limit=60, session: aiohttp.ClientSession = None):
+async def Gemini_API_ASYNC(promptMsg, Gemini_Token=GEMINI_TOKEN, timeout_limit=60, session: aiohttp.ClientSession = None, max_retries: int = 4):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key={Gemini_Token}"
 
     formData = {
@@ -1361,29 +1359,47 @@ async def Gemini_API_ASYNC(promptMsg, Gemini_Token=GEMINI_TOKEN, timeout_limit=6
         active_sess = aiohttp.ClientSession(timeout=timeout)
         close_sess = True
     try:
-        async with active_sess.post(url, headers=headers, json=formData, timeout=timeout) as response:
-                if response.status == 200:
-                    json_res = await response.json()
+        for attempt in range(1, max_retries + 1):
+            try:
+                async with active_sess.post(url, headers=headers, json=formData, timeout=timeout) as response:
+                    if response.status == 200:
+                        json_res = await response.json()
 
-                    resultMap["output"]    = json_res.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-                    resultMap["input_Token"]    = json_res.get("usageMetadata", {}).get("promptTokenCount", "")
-                    resultMap["thinking_Token"]    = json_res.get("usageMetadata", {}).get("thoughtsTokenCount", "")
-                    resultMap["cached_Token"]    = json_res.get("usageMetadata", {}).get("cachedContentTokenCount", "")
-                    resultMap["output_Token"]    = json_res.get("usageMetadata", {}).get("candidatesTokenCount", "")
-                    resultMap["total_Token"]    = json_res.get("usageMetadata", {}).get("totalTokenCount", "")
-                    resultMap["model"]    = json_res.get("modelVersion", "")
+                        resultMap["output"]    = json_res.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                        resultMap["input_Token"]    = json_res.get("usageMetadata", {}).get("promptTokenCount", "")
+                        resultMap["thinking_Token"]    = json_res.get("usageMetadata", {}).get("thoughtsTokenCount", "")
+                        resultMap["cached_Token"]    = json_res.get("usageMetadata", {}).get("cachedContentTokenCount", "")
+                        resultMap["output_Token"]    = json_res.get("usageMetadata", {}).get("candidatesTokenCount", "")
+                        resultMap["total_Token"]    = json_res.get("usageMetadata", {}).get("totalTokenCount", "")
+                        resultMap["model"]    = json_res.get("modelVersion", "")
 
-                    return resultMap #json_res.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-                else:
-                    print(f"? Call Error: {await response.text()}")
-                    return resultMap #""
+                        return resultMap
+                    elif response.status in (429, 500, 502, 503, 504):
+                        err_text = await response.text()
+                        if attempt < max_retries:
+                            backoff = min(15.0, (2 ** attempt) + random.uniform(0.5, 1.5))
+                            logging.warning(f"⚠️ Gemini API HTTP {response.status} (attempt {attempt}/{max_retries}). Retrying in {backoff:.1f}s... Details: {err_text[:120]}")
+                            await asyncio.sleep(backoff)
+                            continue
+                        logging.error(f"❌ Gemini API transient error exhausted {max_retries} retries: HTTP {response.status} - {err_text[:200]}")
+                        return resultMap
+                    else:
+                        err_text = await response.text()
+                        logging.error(f"❌ Gemini API Non-Retryable Error HTTP {response.status}: {err_text[:200]}")
+                        return resultMap
 
+            except (aiohttp.ClientError, asyncio.TimeoutError) as net_err:
+                if attempt < max_retries:
+                    backoff = min(10.0, (1.5 ** attempt) + random.uniform(0.5, 1.5))
+                    logging.warning(f"⚠️ Gemini API network error ({net_err}). Retrying in {backoff:.1f}s (attempt {attempt}/{max_retries})...")
+                    await asyncio.sleep(backoff)
+                    continue
+                logging.error(f"❌ Gemini API network error exhausted {max_retries} retries: {net_err}")
+                return resultMap
+            except Exception as e:
+                logging.error(f"❌ Unexpected error in Gemini API call: {e}")
+                return resultMap
 
-    except asyncio.TimeoutError:
-        print(f"The process was held for {timeout_limit}s but the API timed out.")
-        return resultMap
-    except Exception as e:
-        print(f"Unexpected error: {e}")
         return resultMap
     finally:
         if close_sess:

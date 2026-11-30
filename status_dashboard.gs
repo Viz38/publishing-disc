@@ -258,8 +258,6 @@ function auditSheetDynamically(sheetId) {
         if (isCfMoved) isRowDone = true;
       } else if (isCfMoved && isPfMoved) {
         isRowDone = true;
-      } else if (isCfMoved && !hasFeed && hasIfPrediction) {
-        isRowDone = true;
       } else if (isTcFail || isNimNoContent) {
         isRowDone = true;
       }
@@ -272,6 +270,9 @@ function auditSheetDynamically(sheetId) {
     dynNimIfResolved = (dynNimSuccess > 0) ? Math.min(dynNimSuccess, dynNimIfResolved) : Math.min(tot, dynNimIfResolved);
     dynNimFeedResolved = (dynNimIfResolved > 0) ? Math.min(dynNimIfResolved, dynNimFeedResolved) : Math.min(tot, dynNimFeedResolved);
     var dynTracxnResolved = (dynGeminiResolved > 0) ? Math.min(dynGeminiResolved, dynTracxnMoved + dynTracxnUnassignable) : Math.min(tot, dynTracxnMoved + dynTracxnUnassignable);
+    if (dynNimFeedResolved > 0) {
+      dynTracxnResolved = Math.min(dynNimFeedResolved, dynTracxnResolved);
+    }
 
     return {
       total: tot,
@@ -449,15 +450,25 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
     
     for (var i = 0; i < target.endpoints.length; i++) {
       var ep = target.endpoints[i];
-      try {
-        var resp = UrlFetchApp.fetch(ep.url + '/discovery/status', {
-          headers: {
-            'Authorization': 'Bearer ' + token
-          },
-          muteHttpExceptions: true
-        });
+      var resp = null;
+      for (var attempt = 0; attempt < 2; attempt++) {
+        try {
+          resp = UrlFetchApp.fetch(ep.url + '/discovery/status', {
+            headers: {
+              'Authorization': 'Bearer ' + token
+            },
+            muteHttpExceptions: true
+          });
+          if (resp && resp.getResponseCode() === 200) {
+            break;
+          }
+        } catch (e) {
+          if (attempt === 0) Utilities.sleep(500);
+        }
+      }
 
-        if (resp.getResponseCode() === 200) {
+      try {
+        if (resp && resp.getResponseCode() === 200) {
           var data = JSON.parse(resp.getContentText());
           
           if (deviceMetrics[ep.host]) {
@@ -504,7 +515,7 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
     var mComp = rawStage.match(/(?:(\d+)\/\d+\s+fully completed|(\d+)\s+already completed)/i);
     if (mComp) stageCompleted = parseInt(mComp[1] || mComp[2], 10);
 
-    var tot = (bestData && bestData.progress_total > 500) ? bestData.progress_total : 0;
+    var tot = (bestData && (bestData.progress_total > 0 || bestData.total_rows > 0)) ? (bestData.progress_total || bestData.total_rows) : 0;
     var succ = (bestData && bestData.progress_success !== undefined) ? bestData.progress_success : 0;
     var fail = (bestData && bestData.progress_fail !== undefined) ? bestData.progress_fail : 0;
 
@@ -555,7 +566,7 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
     var geminiDen = nimSuccess;
     var tracxnDen = geminiResolved;
 
-    var completedCount = (dynAudit && dynAudit.fullyCompleted !== undefined) ? dynAudit.fullyCompleted : ((bestData && bestData.progress_current !== undefined) ? bestData.progress_current : tracxnResolved);
+    var completedCount = (dynAudit && dynAudit.fullyCompleted !== undefined) ? dynAudit.fullyCompleted : tracxnResolved;
     var eligibleCompletedCount = (dynAudit && dynAudit.eligibleCompleted !== undefined)
       ? dynAudit.eligibleCompleted
       : ((bestData && bestData.eligible_completed !== undefined && bestData.eligible_completed !== null) ? bestData.eligible_completed : 0);
@@ -601,7 +612,7 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
       hyperlinkFormula: '=HYPERLINK("' + target.sheetUrl + '", "' + target.name + '")',
       host: assignedHost,
       status: statusDisplay,
-      current: (eligibleCompletedCount > 0) ? eligibleCompletedCount : completedCount,
+      current: completedCount,
       total: tot,
       pct: pct,
       tc: tcStr,
@@ -1010,15 +1021,25 @@ function renderTestingFleetDashboard(ss, timestampStr, token) {
 
     for (var i = 0; i < target.endpoints.length; i++) {
       var ep = target.endpoints[i];
-      try {
-        var resp = UrlFetchApp.fetch(ep.url + '/discovery/status', {
-          headers: {
-            'Authorization': 'Bearer ' + token
-          },
-          muteHttpExceptions: true
-        });
+      var resp = null;
+      for (var attempt = 0; attempt < 2; attempt++) {
+        try {
+          resp = UrlFetchApp.fetch(ep.url + '/discovery/status', {
+            headers: {
+              'Authorization': 'Bearer ' + token
+            },
+            muteHttpExceptions: true
+          });
+          if (resp && resp.getResponseCode() === 200) {
+            break;
+          }
+        } catch (e) {
+          if (attempt === 0) Utilities.sleep(500);
+        }
+      }
 
-        if (resp.getResponseCode() === 200) {
+      try {
+        if (resp && resp.getResponseCode() === 200) {
           var data = JSON.parse(resp.getContentText());
 
           if (deviceMetrics[ep.host]) {
@@ -1126,7 +1147,7 @@ function renderTestingFleetDashboard(ss, timestampStr, token) {
     var nimFeedDen = nimIfResolved;
     var tracxnDen = (nimFeedResolved > 0) ? nimFeedResolved : (nimIfResolved > 0 ? nimIfResolved : tot);
 
-    var completedCount = (dynAudit && dynAudit.fullyCompleted !== undefined) ? dynAudit.fullyCompleted : ((bestData && bestData.progress_current !== undefined) ? bestData.progress_current : tracxnResolved);
+    var completedCount = (dynAudit && dynAudit.fullyCompleted !== undefined) ? dynAudit.fullyCompleted : tracxnResolved;
     var eligibleCompletedCount = (dynAudit && dynAudit.eligibleCompleted !== undefined)
       ? dynAudit.eligibleCompleted
       : ((bestData && bestData.eligible_completed !== undefined && bestData.eligible_completed !== null) ? bestData.eligible_completed : 0);
@@ -1171,7 +1192,7 @@ function renderTestingFleetDashboard(ss, timestampStr, token) {
       hyperlinkFormula: '=HYPERLINK("' + target.sheetUrl + '", "' + target.name + '")',
       host: assignedHost,
       status: statusDisplay,
-      current: (eligibleCompletedCount > 0) ? eligibleCompletedCount : completedCount,
+      current: completedCount,
       total: tot,
       pct: pct,
       tc: tcStr,

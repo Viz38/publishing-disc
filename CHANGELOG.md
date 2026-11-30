@@ -1,6 +1,20 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-11-30] Resolve Stuck 50 Domains and Fix Gemini Rate Limits
+Files changed:
+- `common/pipeline_engine.py`:
+  - Removed premature completion check `if cf_done and not feed_val and if_val: return True` from `is_row_tracxn_movement_completed()`. Active IF domains without Feed predictions are now correctly flagged as incomplete so downstream and retry loops process them.
+  - Upgraded `Gemini_API_ASYNC()` with an asynchronous retry loop featuring exponential backoff with jitter on HTTP 429 (`RESOURCE_EXHAUSTED`), 500, 502, 503, 504 and transient network/timeout errors (up to 4 attempts).
+- `status_dashboard.gs`:
+  - Clamped `tracxnResolved` to `dynNimFeedResolved` so Tracxn Movement counts can never exceed feed predictions.
+  - Aligned `completedCount` to strictly count fully completed rows, ensuring card and row completed counts reflect true completion (24/24).
+Reason:
+Unstick 50 domains that completed CF->IF movement but stalled before Feed prediction due to Gemini 429 rate limit drops without prompt caching, and ensure the operations dashboard displays accurate completion counts.
+Related tests:
+- `Temp_Test/test_completion_logic.py`
+- `Temp_Test/test_gemini_retry.py`
+
 ## [2026-11-27] Reallocate NIM Tokens: 40 Dedicated Keys to Main Fleet & 10 Dedicated Keys to NIM Fleet
 Files changed:
 - `common/key_manager.py`:
