@@ -262,26 +262,17 @@ class TracxnDomainIngestor:
             raw_tags.extend(t.strip().lower() for t in c_ht.split(","))
 
         if any("bu_llm_sr_incorrectprediction" in t for t in raw_tags):
-            ld_text = ""
-            for candidate in [
-                company.get("longDescription"),
-                company.get("overview"),
-                company.get("description"),
-                company.get("tracxnPlatformDescription"),
-            ]:
-                if candidate and isinstance(candidate, str) and len(candidate.strip()) > 10:
-                    ld_text = candidate.strip()
-                    break
-            if not ld_text:
-                ld_text = desc_info.strip()
-
-            ld_summary = ld_text if ld_text.startswith("Domain URL :") else f"Domain URL : {domain}\n\nCompany Description: \n{ld_text}"
-            row[20] = "DONE"
-            row[21] = ""
-            row[23] = "SUCCESS"
-            row[29] = "Raw Data Appended - csv only"
-            row[34] = "SUCCESS"
-            row[35] = ld_summary
+            detailed_desc = str(company.get("detailedDescription") or "").strip()
+            if detailed_desc and len(detailed_desc) > 10:
+                ld_summary = detailed_desc if detailed_desc.startswith("Domain URL :") else f"Domain URL : {domain}\n\nCompany Description: \n{detailed_desc}"
+                row[20] = "DONE"
+                row[21] = ""
+                row[23] = "SUCCESS"
+                row[29] = "Raw Data Appended - csv only"
+                row[34] = "SUCCESS"
+                row[35] = ld_summary
+            # If detailedDescription is absent/empty, do NOT bypass scraping/summarization!
+            # Domain proceeds through normal flow (live scraping via TC/Waterfall + NIM 70B summarization).
 
         # Cols 19-57 remain empty strings for downstream processing (unless bypassed above)
         return row
