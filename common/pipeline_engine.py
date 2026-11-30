@@ -4291,6 +4291,7 @@ async def Extract_AI_Engine_Output(
         
         try:
             try:
+                output_data_feed = ""
                 if Nvidia_Feed_Model:
                     rotator_feed = token_rotator_feed or token_rotator_if or token_rotator
                     nim_feed_raw = await Nvidia_API_ASYNC(
@@ -4312,10 +4313,13 @@ async def Extract_AI_Engine_Output(
                         output_data_feed = nim_feed_raw.get("output", "")
                     else:
                         output_data_feed = str(nim_feed_raw or "").strip()
-                    logging.info(f"NIM {Nvidia_Feed_Model} Feed prediction raw output for {domain}: '{output_data_feed}'")
-                    output_data_feed_llm_model = Nvidia_Feed_Model
-                else:
-                    # output_data_feed = Gemini_API(input_data_for_feed)
+                    if output_data_feed:
+                        logging.info(f"NIM {Nvidia_Feed_Model} Feed prediction raw output for {domain}: '{output_data_feed}'")
+                        output_data_feed_llm_model = Nvidia_Feed_Model
+
+                if not output_data_feed:
+                    if Nvidia_Feed_Model:
+                        logging.warning(f"⚠️ NIM Feed Prediction ({Nvidia_Feed_Model}) returned empty for {domain}. Seamlessly falling back to Gemini API...")
                     current_valid_dates = get_valid_dates()
                     use_feed_cache = (
                         GEMINI_TOKEN == token_for_feed_cache_id 
@@ -4323,29 +4327,30 @@ async def Extract_AI_Engine_Output(
                         and status_for_feed_cache_id in ("Sucess", "Success")
                         and base_prompt_for_feed_cache_id
                     )
+                    gem_res = None
                     if use_feed_cache:
                         try:
-                            output_data_feed = await Gemini_API_WITH_CACHE(input_sumry_for_feed, GEMINI_TOKEN, base_prompt_for_feed_cache_id, session=session)
+                            gem_res = await Gemini_API_WITH_CACHE(input_sumry_for_feed, GEMINI_TOKEN, base_prompt_for_feed_cache_id, session=session)
                         except Exception as e_fcache:
                             logging.warning(f"⚠️ Feed Prediction Cache failed ({e_fcache}). Seamlessly falling back to direct Gemini_API_ASYNC for {domain}...")
-                            output_data_feed = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
+                            gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
                     else:
-                        output_data_feed = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
+                        gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
 
-                    if isinstance(output_data_feed, dict) and not output_data_feed.get("output"):
+                    if isinstance(gem_res, dict) and not gem_res.get("output"):
                         logging.warning(f"⚠️ Feed Prediction output empty. Retrying direct Gemini_API_ASYNC for {domain}...")
-                        output_data_feed = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
+                        gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
 
-                    if isinstance(output_data_feed, dict):
-                        output_data_feed_input_Token = output_data_feed.get("input_Token","")
-                        output_data_feed_thought_Token = output_data_feed.get("thinking_Token","")
-                        output_data_feed_cache_Token = output_data_feed.get("cached_Token","")
-                        output_data_feed_output_Token = output_data_feed.get("output_Token","")
-                        output_data_feed_total_Token = output_data_feed.get("total_Token","")
-                        output_data_feed_llm_model = output_data_feed.get("model","")
-                        output_data_feed = output_data_feed.get("output","")
+                    if isinstance(gem_res, dict):
+                        output_data_feed_input_Token = gem_res.get("input_Token","")
+                        output_data_feed_thought_Token = gem_res.get("thinking_Token","")
+                        output_data_feed_cache_Token = gem_res.get("cached_Token","")
+                        output_data_feed_output_Token = gem_res.get("output_Token","")
+                        output_data_feed_total_Token = gem_res.get("total_Token","")
+                        output_data_feed_llm_model = gem_res.get("model","")
+                        output_data_feed = gem_res.get("output","")
                     else:
-                        output_data_feed = ""
+                        output_data_feed = str(gem_res or "").strip()
 
                 print("output_data_feed - ")
                 print(output_data_feed)
