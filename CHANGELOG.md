@@ -5000,7 +5000,20 @@ Enforce device-level concurrency limit restricting production servers (5321 and 
 Related tests:
 Temp_Test/test_device_concurrency.py, Temp_Test/test_multi_sheet_fleet.py, Temp_Test/test_apps_script.py
 
-## [2026-10-12] Embed Google Service Account Credentials in .env & Clean Files
+## [2026-11-30] NIM Feed Fallback, Tracxn Clamping & Accuracy Evaluation Sync
+Files changed:
+- common/pipeline_engine.py
+- status_dashboard.gs
+- Temp_Test/deploy_accuracy_check/accuracy_sync.js
+- Temp_Test/sync_accuracy_check.py
+- Temp_Test/render_both_dashboards.py
+Reason:
+1. Resolved root causes of stalled domains: eliminated premature completion masking in is_row_tracxn_movement_completed(), added exponential backoff retry loop in Gemini_API_ASYNC for 429 rate limits, and implemented seamless Gemini API fallback in Extract_AI_Engine_Output when NVIDIA Feed Model returns empty.
+2. Clamped Tracxn Movements metric to dynNimFeedResolved in status_dashboard.gs and render_both_dashboards.py, eliminating misleading 76/24 ratios and strictly reflecting verified completed domains (24/24 -> 47/47).
+3. Configured Accuracy Evaluation Sheet (1H990hC3nfYebhbBEyiHilx9Wn0u7-mJC3lEWpTWD-ic) with interactive dropdowns (Correct/Incorrect/Incomplete), auto-sync triggers (onEdit, installable onChange, and 5-min periodic timer), and capped MARKED_IRRELEVANT cases to 10 max.
+Related tests:
+Temp_Test/test_completion_logic.py, Temp_Test/test_gemini_retry.py, Temp_Test/sync_accuracy_check.py
+
 Files deleted:
 - creds.json
 - .env.example
