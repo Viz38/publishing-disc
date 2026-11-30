@@ -330,9 +330,6 @@ def is_row_tracxn_movement_completed(row: list) -> bool:
     if cf_done and pf_done:
         return True
 
-    if cf_done and not feed_val and if_val:
-        return True
-
     return False
 
 
