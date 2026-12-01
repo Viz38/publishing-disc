@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-01] Sync Daily Guardian & Sheet2-4 API Safeguards to NIM Branch
+Files changed:
+- `Sheet2/api.py`, `Sheet3/api.py`, `Sheet4/api.py`:
+  - Synced `should_trigger_daily_guardian()`, `reload_all_common_modules()`, `current_task == "clear_and_fetch"` concurrency guard, and `/fleet/historical-domains` endpoint from `main` onto `NIM-FeedPrediction`.
+  - Preserved all NIM branch keys, models (`Nvidia_Base_Model`, `Nvidia_IF_Model`, `Nvidia_Feed_Model`), and `ONE_SHOT_MODE` settings untouched.
+Reason:
+Ensure `NIM-FeedPrediction` mirrors all processing bugfixes and safeguards from `main` without altering NIM API keys or model selections.
+Related tests:
+- `Temp_Test/test_60k_budget_and_weekend_scaling.py`
+- `Temp_Test/test_detailed_description_ingestion.py`
+- `Temp_Test/test_completion_logic.py`
+
 ## [2026-12-01] Scale Main Fleet to 60k Budget, Update Gemini API Key, Remediate 215 Partial Domains & Restart Daemons
 Files changed:
 - `common/daily_lifecycle.py`:
@@ -61,36 +73,6 @@ Related tests:
 - `Temp_Test/create_filter_views_and_update_sheet.py`
 - `Temp_Test/populate_summary_tables.py`
 - `Temp_Test/verify_updated_summary_tab.py`
-
-## [2026-11-30] Fix Ingestion Bypass to Enforce detailedDescription & Migrate Affected Domains to Backlog
-Files changed:
-- `common/advance_precrawl.py`:
-  - Replaced candidate bypass list with `detailedDescription` only for `bu_llm_sr_incorrectprediction` tagged domains.
-  - Eliminated fallback to raw HTML metadata `desc_info` (`Title :- ... \nHeading 1 :- ...`).
-  - Added strict normal-flow fallback: if `detailedDescription` is absent, domains proceed through live web scraping (Tech Crawler / Waterfall Scraper) and NIM 70B summarization.
-- `common/tracxn_domain_ingestor.py`:
-  - Replaced candidate list in `parse_company_to_57col()` to only use `detailedDescription`.
-  - Guaranteed that missing `detailedDescription` leaves Columns U, X, AD, AI, AJ empty for standard downstream processing.
-- `common/pipeline_engine.py`:
-  - Removed fallback reading Column Q (`row[16]`) as `ld_text` in both `Extract_AI_Engine_Output()` and `Integrated_Extract_domains()`.
-  - Added guard in `input_sumry_for_feed` to prevent prepending duplicate `Domain URL : ... \n\nCompany Description: \n` prefixes.
-- Tracxn Funnel & Google Sheets Operations:
-  - Identified 1,496 unique affected domains across the fleet processed between Nov 27 and Nov 30 with `Title :-` summaries.
-  - Successfully moved all 1,496 domains to `Central Funnel (Backlog)` (`64197f01a6dcff6572453ead`) via Tracxn write APIs with token rotation and active funnel recovery.
-  - Appended all 1,496 moved domains to the Backlog Google Sheet (`1aVuS_KrevqrEaiG27Qig9QpcoiwZ0eSd9y4I5-zTUtc`) starting at Row 10,695 with `DONE` movement status.
-  - Removed all 310 affected rows from active production Google Sheets 1, 2, 3, and 4 via batch `deleteDimension` requests.
-  - Pruned all affected domains from local and remote CSV caches (`discovery_cache.csv`, `local_sheet.csv`, `.local_cache.csv`).
-Reason:
-User identified that `bu_llm_sr_incorrectprediction` tagged domains were using raw HTML title/heading concatenations instead of Tracxn's true narrative `detailedDescription`. In addition, if `detailedDescription` is absent, the system must cleanly route domains through normal web scraping and NIM 70B summarization.
-Related tests:
-- `Temp_Test/test_detailed_description_ingestion.py`
-- `Temp_Test/execute_backlog_migration_and_append.py`
-- `Temp_Test/resolve_and_move_remaining_175.py`
-- `Temp_Test/sync_backlog_sheet_status.py`
-- `Temp_Test/delete_affected_rows_from_sheets.py`
-- `Temp_Test/clean_affected_domains_remote_csvs.py`
-- `Temp_Test/clean_5080_csvs.py`
-
 
 ## [2026-11-30] Fix Ingestion Bypass to Enforce detailedDescription & Migrate Affected Domains to Backlog
 Files changed:
