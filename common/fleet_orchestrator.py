@@ -255,7 +255,7 @@ async def orchestrate_fleet_precrawl_relay() -> Dict[str, Any]:
     }
 
     async with httpx.AsyncClient(timeout=900.0, verify=False) as client:
-        for sheet_num in sorted(FLEET_NODES.keys()):
+        for sheet_num in sorted(k for k in FLEET_NODES.keys() if k <= 4):
             node = FLEET_NODES[sheet_num]
             s_name = node["name"]
             node_url = get_node_url(sheet_num)

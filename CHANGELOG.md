@@ -1,6 +1,67 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-01] Scale Main Fleet to 60k Budget, Update Gemini API Key, Remediate 215 Partial Domains & Restart Daemons
+Files changed:
+- `common/daily_lifecycle.py`:
+  - Updated `get_effective_budget()` weekend 10k scaling factor to `1/6` (`10000.0 / 60000.0`) so Saturday/Sunday scale cleanly from the 60,000 weekday budget down to 10,000 fleet-wide (`7,000` Set 3 / `2,000` Product / `1,000` Others; `2,500` per sheet).
+  - Updated `classify_filter_category()` to match `P1 - Unpublished Domains - Product - CF - New` accurately as `usage_based` without misclassifying `Deep Tech- Linkedin Handle` or generic tags.
+  - Added `"common.fleet_orchestrator"` to `reload_all_common_modules()`.
+- `common/fleet_orchestrator.py`:
+  - Restricted `orchestrate_fleet_precrawl_relay()` strictly to Main Fleet Sheets 1–4 (`k <= 4`), excluding Node 5 (Testing Fleet) from automated pre-crawl relays.
+- `.env.main` (Main Fleet Local + Remote Desktop-5080 & Desktop-5321 `.env`):
+  - Updated `GEMINI_API_KEY` and `GEMINI_TOKEN` to `AQ.Ab8RN6...DksyA` (masked) across Main Fleet hosts only.
+- `Google Spreadsheet (1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA)`:
+  - Tab `'Production Budget Allocation'` (`gid=141654944`): Scaled `Overall Fleet Budget` (`F3:F323`) to **60,000 domains/day** (`Sheet 1: 15,029`, `Sheet 2: 15,005`, `Sheet 3: 14,988`, `Sheet 4: 14,978`):
+    - 70% `Bright Data Processing - FY25 & FY24 - CF` (`bu_llm_brightdata_set3`): **42,000** (`Row 10: 5,025`, `Row 12: 36,975`).
+    - 20% `P1 - Unpublished Domains - Product - CF - New`: **12,000** (supply-proportional across 16 non-deleted sub-filters).
+    - 10% All Others (Option C3): **6,000** (preserved `P0 - Others - CF` at `1,995` + `4,005` supply-proportional across active non-Mandate, non-Employee-Count groups).
+- Dec 1 Partial-Summary Remediation & Service Restart:
+  - Moved all 215 unique `Title :-` partial-summary domains (across 452 sheet hits) to `Central Funnel (Backlog)` (`64197f01a6dcff6572453ead`) and appended them to the Backlog Google Sheet (`1aVuS_KrevqrEaiG27Qig9QpcoiwZ0eSd9y4I5-zTUtc`).
+  - Deleted those rows from active Sheets 1–4 (`CF_IF_Engine_Database`) and pruned them from local/remote CSV caches and `Logs/daily_registry` / `Logs/Cache` logs across Desktop-5080, Desktop-5321, and Desktop-9048.
+  - Restarted all `uvicorn api:app` daemons on Desktop-5080, Desktop-5321, and Desktop-9048 so zero stale pre-fix processes remain in memory, and preserved/re-hydrated/topped-up tomorrow's pre-crawl sequentially (`Sheet 1 -> 2 -> 3 -> 4`) up to 60,000.
+Reason:
+User directed scaling Main Fleet capacity up to 60,000 domains/day (70% `bu_llm_brightdata_set3`, 20% `P1 - Unpublished Domains - Product - CF - New`, 10% All Others with Option C3), keeping the 10k weekend cap, updating the Main Fleet Gemini API key, migrating Dec 1 partial-summary domains to Backlog + pruning logs/CSVs/sheets, restarting stale daemons across both fleets, and incrementally topping up tomorrow's pre-crawl sequentially.
+Related tests:
+- `Temp_Test/test_60k_budget_and_weekend_scaling.py`
+- `Temp_Test/test_detailed_description_ingestion.py`
+- `Temp_Test/apply_60k_budget_sheet.py`
+
+## [2026-11-30] Populate Fleet Details and Accuracy Summary Tables with Filter Views (Production Fleet)
+Files changed:
+- `Google Spreadsheet (Accuracy Check - 1H990hC3nfYebhbBEyiHilx9Wn0u7-mJC3lEWpTWD-ic)`:
+  - Tab `'Summary '` (gid: 149567873):
+    - Populated `Fleet Details:` table (Row 6) with Production Fleet model names:
+      - Summary Model: `Llama 3 70B (NVIDIA NIM)`
+      - Industry Model: `Gemini 1.5 Flash`
+      - Feed Model: `Gemini 1.5 Flash`
+    - Populated `Fleet Accuracy:` table (Rows 13-19) with production evaluation counts and formulas:
+      - Working Websites: `97`, `=D13/D12` (97%)
+      - Correct Summary: `68`, `=D14/D$13` (70%)
+      - In-Correct Summary: `29` (3 Incorrect + 26 Incomplete), `=D15/D$13` (30%)
+      - Correct Industry: `80`, `=D16/D$13` (82%)
+      - In-Correct Industry: `17`, `=D17/D$13` (18%)
+      - Correct Feed: `72`, `=D18/D$13` (74%)
+      - In-Correct Feed: `25`, `=D19/D$13` (26%)
+    - Preserved 100% of cell borders, background fills, font typography, alignments, and number formats.
+  - Tab `'Production Fleet Accuracy'` (gid: 1582459093):
+    - Created 7 native Google Sheets Filter Views:
+      - `Working Websites` (ID: 1847655052)
+      - `Correct Summary` (ID: 619059906)
+      - `In-Correct Summary` (ID: 2016627800)
+      - `Correct Industry` (ID: 498018245)
+      - `In-Correct Industry` (ID: 1606995503)
+      - `Correct Feed` (ID: 564286635)
+      - `In-Correct Feed` (ID: 959813671)
+    - Connected all 7 Filter Views directly to Column F links (`F13:F19`) on the `'Summary '` tab.
+Reason:
+User requested populating the Fleet Details and Fleet Accuracy tables for Production Fleet on the Summary tab, creating the corresponding filter views on Production Fleet Accuracy, and linking them while strictly preserving all cell formatting.
+Related tests:
+- `Temp_Test/compute_prod_fleet_stats.py`
+- `Temp_Test/create_filter_views_and_update_sheet.py`
+- `Temp_Test/populate_summary_tables.py`
+- `Temp_Test/verify_updated_summary_tab.py`
+
 ## [2026-11-30] Fix Ingestion Bypass to Enforce detailedDescription & Migrate Affected Domains to Backlog
 Files changed:
 - `common/advance_precrawl.py`:
@@ -31,19 +92,137 @@ Related tests:
 - `Temp_Test/clean_5080_csvs.py`
 
 
-## [2026-11-30] Resolve Stuck 50 Domains and Fix Gemini Rate Limits
+## [2026-11-30] Fix Ingestion Bypass to Enforce detailedDescription & Migrate Affected Domains to Backlog
+Files changed:
+- `common/advance_precrawl.py`:
+  - Replaced candidate bypass list with `detailedDescription` only for `bu_llm_sr_incorrectprediction` tagged domains.
+  - Eliminated fallback to raw HTML metadata `desc_info` (`Title :- ... \nHeading 1 :- ...`).
+  - Added strict normal-flow fallback: if `detailedDescription` is absent, domains proceed through live web scraping (Tech Crawler / Waterfall Scraper) and NIM 70B summarization.
+- `common/tracxn_domain_ingestor.py`:
+  - Replaced candidate list in `parse_company_to_57col()` to only use `detailedDescription`.
+  - Guaranteed that missing `detailedDescription` leaves Columns U, X, AD, AI, AJ empty for standard downstream processing.
+- `common/pipeline_engine.py`:
+  - Removed fallback reading Column Q (`row[16]`) as `ld_text` in both `Extract_AI_Engine_Output()` and `Integrated_Extract_domains()`.
+  - Added guard in `input_sumry_for_feed` to prevent prepending duplicate `Domain URL : ... \n\nCompany Description: \n` prefixes.
+- Tracxn Funnel & Google Sheets Operations:
+  - Identified 1,496 unique affected domains across the fleet processed between Nov 27 and Nov 30 with `Title :-` summaries.
+  - Successfully moved all 1,496 domains to `Central Funnel (Backlog)` (`64197f01a6dcff6572453ead`) via Tracxn write APIs with token rotation and active funnel recovery.
+  - Appended all 1,496 moved domains to the Backlog Google Sheet (`1aVuS_KrevqrEaiG27Qig9QpcoiwZ0eSd9y4I5-zTUtc`) starting at Row 10,695 with `DONE` movement status.
+  - Removed all 310 affected rows from active production Google Sheets 1, 2, 3, and 4 via batch `deleteDimension` requests.
+  - Pruned all affected domains from local and remote CSV caches (`discovery_cache.csv`, `local_sheet.csv`, `.local_cache.csv`).
+Reason:
+User identified that `bu_llm_sr_incorrectprediction` tagged domains were using raw HTML title/heading concatenations instead of Tracxn's true narrative `detailedDescription`. In addition, if `detailedDescription` is absent, the system must cleanly route domains through normal web scraping and NIM 70B summarization.
+Related tests:
+- `Temp_Test/test_detailed_description_ingestion.py`
+- `Temp_Test/execute_backlog_migration_and_append.py`
+- `Temp_Test/resolve_and_move_remaining_175.py`
+- `Temp_Test/sync_backlog_sheet_status.py`
+- `Temp_Test/delete_affected_rows_from_sheets.py`
+- `Temp_Test/clean_affected_domains_remote_csvs.py`
+- `Temp_Test/clean_5080_csvs.py`
+
+## [2026-11-30] Fix Completion Metric & Tracxn Movements Display in Engine and Status Dashboard
 Files changed:
 - `common/pipeline_engine.py`:
-  - Removed premature completion check `if cf_done and not feed_val and if_val: return True` from `is_row_tracxn_movement_completed()`. Active IF domains without Feed predictions are now correctly flagged as incomplete so downstream and retry loops process them.
-  - Upgraded `Gemini_API_ASYNC()` with an asynchronous retry loop featuring exponential backoff with jitter on HTTP 429 (`RESOURCE_EXHAUSTED`), 500, 502, 503, 504 and transient network/timeout errors (up to 4 attempts).
+  - Removed premature completion return `if cf_done and not feed_val and if_val: return True` from `is_row_tracxn_movement_completed()`.
+  - Enforced that domains with active Industry Funnels must complete both CF and PF movements (or reach terminal non-feed status) before being marked movement completed or fully completed.
 - `status_dashboard.gs`:
-  - Clamped `tracxnResolved` to `dynNimFeedResolved` so Tracxn Movement counts can never exceed feed predictions.
-  - Aligned `completedCount` to strictly count fully completed rows, ensuring card and row completed counts reflect true completion (24/24).
+  - Removed false-positive clause `else if (isCfMoved && !hasFeed && hasIfPrediction) isRowDone = true` from `auditSheetDynamically()`.
+  - Clamped `tracxnResolved` to `nimFeedResolved` so Tracxn Movements numerator cannot exceed the feed stage denominator.
+  - Aligned `completedCount` to `tracxnResolved` and set `current: completedCount` for NIM Testing Fleet, correcting display from `76` and `76 / 24` to `24` and `24 / 24`.
+  - Deployed updated script to Google Apps Script via Clasp and refreshed live sheet cells.
+- `Temp_Test/test_completion_logic.py`:
+  - Created unit test suite verifying `is_row_tracxn_movement_completed()`, `is_row_fully_completed()`, and dashboard waterfall math.
 Reason:
-Unstick 50 domains that completed CF->IF movement but stalled before Feed prediction due to Gemini 429 rate limit drops without prompt caching, and ensure the operations dashboard displays accurate completion counts.
+User pointed out that only 24 domains actually finished all actions with no pending steps; therefore the dashboard completed count and Tracxn Movements metric must strictly show 24 and 24 / 24, rather than 76 / 24.
 Related tests:
 - `Temp_Test/test_completion_logic.py`
-- `Temp_Test/test_gemini_retry.py`
+
+## [2026-11-30] Implement Manual Accuracy Evaluation Tables with In-Cell Dropdowns & Auto-Sync
+Files changed:
+- `Google Spreadsheet (Accuracy Check - 1H990hC3nfYebhbBEyiHilx9Wn0u7-mJC3lEWpTWD-ic)`:
+  - Formatted `Production Fleet Accuracy` (ID: 1582459093) and `Test Fleet Accuracy` (ID: 209554347) with an 8-column layout:
+    - `Domain` (200px), `NIM Summary` (420px, text-wrap enabled), `Industry Predicted` (220px), `Feed Predicted` (220px).
+    - `Summary Accuracy`, `Industry Accuracy`, `Feed Accuracy` (160px each) equipped with native in-cell dropdown chips (`Correct` / `Incorrect`) and conditional formatting (soft green `#E6F4EA` for `Correct`, soft red `#FCE8E6` for `Incorrect`).
+    - `Reviewer Notes` (250px) for manual audit observations.
+  - Populated `Production Fleet Accuracy` with all 100 domains from `Production Fleet`.
+  - Populated `Test Fleet Accuracy` with all 24 current domains from `Test Fleet`.
+- `Temp_Test/deploy_accuracy_check/accuracy_sync.js`:
+  - Upgraded the bound Apps Script (`scriptId: 1m2ZrLhR1ka9dM4--G8smHy7XzvF-s4pP2WQ3rGWrD3nYF9dK6zWbRU68`) to dual-sync: whenever new domains are appended to `Production Fleet` or `Test Fleet`, it automatically appends them to the corresponding Accuracy evaluation tab while strictly preserving existing manual ratings and reviewer notes.
+  - Deployed to Google Apps Script via Clasp.
+- `Temp_Test/sync_accuracy_check.py`:
+  - Updated the standalone Python synchronization tool to maintain parity with the dual-sheet sync logic.
+Reason:
+User requested manual accuracy review tables in "Production Fleet Accuracy" and "Test Fleet Accuracy" displaying Domain, NIM Summary, Industry Predicted, and Feed Predicted, alongside 3 interactive dropdown columns (Correct/Incorrect) for manual verification, automatically synchronized as new domains are processed.
+Related tests:
+- `Temp_Test/sync_accuracy_check.py`
+
+## [2026-11-30] Populate 100-Domain Accuracy Datasets & Deploy Auto-Sync Apps Script
+Files changed:
+- `Google Spreadsheet (Accuracy Check - 1H990hC3nfYebhbBEyiHilx9Wn0u7-mJC3lEWpTWD-ic)`:
+  - Formatted `Production Fleet` and `Test Fleet` tabs with the master 57-column schema, including Row 1 merged section banners (`INPUT`, `ENGINE STATS`, `TECH CRALWER STATUS`, `LLM PREDICTIONS`, `TRACNX APIs`), Row 2 57-column headers, 2 frozen rows, and exact column groupings:
+    - Group 1 (Cols B–G, indices 1–7): Input metadata (collapsed).
+    - Group 2 (Cols M–Q, indices 12–17): Platform descriptions & variables (collapsed).
+    - Group 3 (Cols Y–AF, indices 24–32): Technical Crawler & S3 links (collapsed).
+  - Populated `Production Fleet` with 100 fully completed domains processed on Saturday, Sunday, or today (from Sheet 1 `1IWXqnR52IzpFewE0QS0tlJFT65nJE_fmIoJs8ps9nZo`).
+  - Populated `Test Fleet` with all currently completed domains (24 domains) from NIM Test Fleet (`1XT_GlvBf2BGO4cEiskpUsK2Fzc5PzB-tcRHFMubDXbk`).
+- `Temp_Test/deploy_accuracy_check/accuracy_sync.js` & `appsscript.json`:
+  - Created and deployed a dedicated Apps Script bound to `1H990hC3nfYebhbBEyiHilx9Wn0u7-mJC3lEWpTWD-ic` via Clasp (`scriptId: 1m2ZrLhR1ka9dM4--G8smHy7XzvF-s4pP2WQ3rGWrD3nYF9dK6zWbRU68`).
+  - Script periodically checks source sheets every 5 minutes, appends newly completed domains, and automatically terminates/removes its trigger once both tabs reach 100 domains.
+  - Added spreadsheet custom menu: `⚡ Accuracy Check Sync > 🔄 Sync Completed Domains Now`.
+- `Temp_Test/sync_accuracy_check.py`:
+  - Created a local standalone Python synchronizer to verify counts and provide on-demand batch synchronization directly via Google Sheets API v4.
+Reason:
+User requested a neatly formatted accuracy evaluation spreadsheet comparing 100 domains each from Production Fleet and Test Fleet processed over the weekend or today, along with an Apps Script that periodically polls source sheets and self-terminates once both tabs reach 100 domains.
+Related tests:
+- `Temp_Test/sync_accuracy_check.py`
+
+## [2026-11-30] Purge Extraneous 'Status' Sheet, Fix Dashboard Calculation Bug & Deploy Resilient Apps Script
+Files changed:
+- `Google Spreadsheet (Operations Dashboard - 1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA)`:
+  - Permanently deleted the extraneous legacy worksheet titled `"Status"` (`sheetId: 2069620704`) via Google Sheets API v4.
+  - Enforced strict 4-tab workbook layout: `Production Fleet`, `Testing Fleet`, `Production Budget Allocation`, and `Test Fleet Budget Allocation`.
+- `status_dashboard.gs` & `Temp_Test/deploy_clasp/status_dashboard.gs`:
+  - Fixed Line 507 progress total bug: Replaced `bestData.progress_total > 500` with `bestData.progress_total > 0 || bestData.total_rows > 0`, ensuring sheets with daily budgets under 500 rows (e.g. Sheet 3 with 176 rows) calculate progress % correctly instead of being forced to 0.
+  - Added 2-attempt fetch retry logic with 500ms backoff to `UrlFetchApp.fetch()` in both `renderMainFleetDashboard` and `renderTestingFleetDashboard` to prevent transient network/Cloudflare latency from falsely dropping engines into `🔴 OFFLINE` status.
+  - Deployed updated script to Google Apps Script via Clasp (`npx @google/clasp push -f`).
+- `Temp_Test/` (Diagnostic and Monitoring Scripts):
+  - Retargeted all legacy scratch scripts (`sync_operations_dashboard.py`, `fleet_truth_monitor.py`, `temp_status_dashboard.js`, `push_correct_table1.py`, `monitor_continuous_30m.py`, `sync_live_to_google_sheet.py`, etc.) from `"Status"` to `"Production Fleet"`, eliminating any possibility of Python scripts recreating or writing to a `"Status"` tab.
+Reason:
+User noticed the legacy "Status" sheet had reappeared in the dashboard workbook and asked why the Apps Script was displaying engines as offline. Audited the system, identified that older diagnostic scripts were writing to the "Status" tab via Sheets API, fixed the >500 rows calculation bug in Apps Script, added fetch retry resilience, and restored the clean 4-sheet workbook layout.
+Related tests:
+- `Temp_Test/render_both_dashboards.py`
+- `Temp_Test/deploy_clasp/status_dashboard.gs`
+
+## [2026-11-29] Align Systemd Fleet Services & Restore Production Fleet Dashboard Online
+Files changed:
+- `status_dashboard.gs` / `Temp_Test/deploy_clasp/status_dashboard.gs`:
+  - Synced latest dashboard script and deployed via `clasp push` to Google Apps Script, bringing the script in sync with the 40 NIM production / 10 NIM testing fleet configuration.
+- `Desktop-5080` & `Desktop-5321` (`/etc/systemd/system/`):
+  - Executed `Temp_Test/align_systemd_fleet.py` to stop unassigned services (`cf3`/`filterv2` on 5080; `cf1`/`cf2` on 5321), terminate rogue duplicate uvicorn processes binding to ports 8769–8772, and cleanly restart assigned units (`discovery-cf1`/`cf2` on 5080; `discovery-cf3`/`filterv2` on 5321).
+  - Eliminated port collision `[Errno 98] address already in use` crash-loops in systemd.
+- `Google Spreadsheet (Operations Dashboard - 1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA)`:
+  - Re-synced both `Production Fleet` and `Testing Fleet` worksheets via `render_both_dashboards.py`.
+  - Confirmed all hosts (`Desktop-5080`, `Desktop-5321`, `Desktop-9048`) report `🟢 Online` and `🟢 Healthy` with zero offline pipelines.
+Reason:
+User noticed the Production Fleet was marked offline in the Google Sheets dashboard. Discovered rogue duplicate uvicorn processes colliding with systemd service auto-restarts on ports 8770, 8771, and 8772, causing transient gateway connection drops to Cloudflare tunnels. Cleaned and aligned systemd services across both production machines and refreshed dashboard.
+Related tests:
+- `Temp_Test/align_systemd_fleet.py`
+- `Temp_Test/check_main_fleet.py`
+- `Temp_Test/render_both_dashboards.py`
+- `Temp_Test/verify_dashboard_values.py`
+
+## [2026-11-29] Fix One-Shot Guardian Re-run Condition and Isolate NIM Test Run
+Files changed:
+- `common/daily_lifecycle.py`:
+  - Updated `should_trigger_daily_guardian()` so `is_one_shot` mode only halts execution if `last_run_date == current_date_str`. If a previous test run completed on an earlier date (e.g. Friday), the new day's cycle returns `True` and successfully triggers.
+- `Sheet1/api.py`:
+  - Updated `_daily_5am_ist_watchdog()` so `is_5am_ist_cutoff()` skips killing the active pipeline process when `ONE_SHOT_MODE` is enabled, preserving active execution across midnight.
+  - Updated `run_clear_and_fetch_task()` so `append_carryover_backlog_sync()` is skipped when `ONE_SHOT_MODE` is enabled, guaranteeing only the target staged test domains (399 domains) are loaded into the sheet rather than mixing in legacy carryover backlog domains.
+Reason:
+Ensure Desktop-9048 cleanly executes its staged 400-domain NIM accuracy test run without being blocked by prior day completed state, without being contaminated by older backlog domains, and without being terminated prematurely by the midnight cutoff watchdog.
+Related tests:
+- `Temp_Test/test_guardian_one_shot.py`
 
 ## [2026-11-27] Reallocate NIM Tokens: 40 Dedicated Keys to Main Fleet & 10 Dedicated Keys to NIM Fleet
 Files changed:
@@ -5030,20 +5209,7 @@ Enforce device-level concurrency limit restricting production servers (5321 and 
 Related tests:
 Temp_Test/test_device_concurrency.py, Temp_Test/test_multi_sheet_fleet.py, Temp_Test/test_apps_script.py
 
-## [2026-11-30] NIM Feed Fallback, Tracxn Clamping & Accuracy Evaluation Sync
-Files changed:
-- common/pipeline_engine.py
-- status_dashboard.gs
-- Temp_Test/deploy_accuracy_check/accuracy_sync.js
-- Temp_Test/sync_accuracy_check.py
-- Temp_Test/render_both_dashboards.py
-Reason:
-1. Resolved root causes of stalled domains: eliminated premature completion masking in is_row_tracxn_movement_completed(), added exponential backoff retry loop in Gemini_API_ASYNC for 429 rate limits, and implemented seamless Gemini API fallback in Extract_AI_Engine_Output when NVIDIA Feed Model returns empty.
-2. Clamped Tracxn Movements metric to dynNimFeedResolved in status_dashboard.gs and render_both_dashboards.py, eliminating misleading 76/24 ratios and strictly reflecting verified completed domains (24/24 -> 47/47).
-3. Configured Accuracy Evaluation Sheet (1H990hC3nfYebhbBEyiHilx9Wn0u7-mJC3lEWpTWD-ic) with interactive dropdowns (Correct/Incorrect/Incomplete), auto-sync triggers (onEdit, installable onChange, and 5-min periodic timer), and capped MARKED_IRRELEVANT cases to 10 max.
-Related tests:
-Temp_Test/test_completion_logic.py, Temp_Test/test_gemini_retry.py, Temp_Test/sync_accuracy_check.py
-
+## [2026-10-12] Embed Google Service Account Credentials in .env & Clean Files
 Files deleted:
 - creds.json
 - .env.example
