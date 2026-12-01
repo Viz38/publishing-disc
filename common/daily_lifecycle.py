@@ -45,14 +45,21 @@ def classify_filter_category(
 ) -> str:
     """
     Classifies a filter definition into one of three strategic categories:
-      - 'bright_data_set3': Bright Data Set 3 filters (80% weekend target)
-      - 'usage_based': Usage-based / product filters, e.g. Domains DB with LinkedIn (10% weekend target)
-      - 'others': Other filters (10% weekend target)
+      - 'bright_data_set3': Bright Data Set 3 filters (70% target)
+      - 'usage_based': P1 - Unpublished Domains - Product - CF - New (20% target)
+      - 'others': All other filters (10% target)
     """
+    fg_lower = (filter_group_name or "").lower()
     text = f"{filter_group_name} {filter_name} {payload_str}".lower()
     if "bu_llm_brightdata_set3" in text or "set 3" in text or "set3" in text or "fy25 & fy24" in text:
         return "bright_data_set3"
-    elif "domaindbwli" in text or "usage" in text or "product" in text or "hashtags" in text or "linkedin" in text:
+    elif (
+        "unpublished domains - product" in fg_lower
+        or "unpublished domains" in text
+        or "domaindbwli" in text
+        or "usage" in text
+        or "product - cf" in text
+    ):
         return "usage_based"
     return "others"
 
@@ -66,19 +73,13 @@ def get_effective_budget(
 ) -> Union[int, float]:
     """
     Calculates the effective daily budget applying the fleet weekend 10k policy:
-    - Weekdays (Monday through Friday in IST): returns 100% of base_budget.
+    - Weekdays (Monday through Friday in IST): returns 100% of base_budget (60,000 fleet / 15,000 per sheet).
     - Weekends (Saturday and Sunday in IST):
         * Total fleet target is 10,000 domains daily (2,500 per sheet across the 4 engines).
-        * Distribution per sheet:
-            - 80% Bright Data Set 3 = 2,000 domains (8,000 fleet)
-            - 10% Usage-based product filters = 250 domains (1,000 fleet)
-            - 10% Others = 250 domains (1,000 fleet)
-        * If specific filter information is provided, scales proportionally to meet category targets:
-            - bright_data_set3: base 8,500 -> target 2,000 (factor 2000/8500)
-            - usage_based: base 1,217 -> target 250 (factor 250/1217)
-            - others: base 283 -> target 250 (factor 250/283)
-        * Otherwise (generic total count e.g. 10k base count), applies 25% multiplier
-          (max(1, round(base_budget * 0.25))), scaling a 10,000 base budget to 2,500 per sheet (10k fleet).
+        * Scales proportionally from the 60,000 weekday base (1/6 factor) preserving the 70/20/10 split:
+            - 70% Bright Data Set 3: 10,500 -> 1,750 per sheet (7,000 fleet)
+            - 20% Product (P1 Unpublished): 3,000 -> 500 per sheet (2,000 fleet)
+            - 10% Others: 1,500 -> 250 per sheet (1,000 fleet)
     - Zero or infinite budgets are preserved as-is.
     """
     if base_budget == float("inf") or base_budget <= 0:
@@ -90,15 +91,11 @@ def get_effective_budget(
 
     # weekday(): Monday=0, Tuesday=1, Wednesday=2, Thursday=3, Friday=4, Saturday=5, Sunday=6
     if target_date.weekday() in (5, 6):
-        if filter_group_name or filter_name or payload_str:
-            cat = classify_filter_category(filter_group_name, filter_name, payload_str)
-            if cat == "bright_data_set3":
-                return max(1, round(base_budget * (2000.0 / 8500.0)))
-            elif cat == "usage_based":
-                return max(1, round(base_budget * (250.0 / 1217.0)))
-            else:
-                return max(1, round(base_budget * (250.0 / 283.0)))
-        return max(1, round(base_budget * 0.25))
+        # Exclude testing / NIM fleet and explicit one-shot runs from weekend 10k fleet reductions
+        if os.getenv("FLEET_ROLE", "main").strip().lower() == "nim" or os.getenv("ONE_SHOT_MODE", "false").strip().lower() in ("true", "1", "yes"):
+            return base_budget
+
+        return max(1, round(base_budget * (10000.0 / 60000.0)))
     return base_budget
 
 
@@ -180,6 +177,7 @@ def reload_all_common_modules() -> List[str]:
         "common.fleet_deduplicator",
         "common.tracxn_domain_ingestor",
         "common.advance_precrawl",
+        "common.fleet_orchestrator",
         "common.key_manager",
         "common.tech_crawler",
         "common.gsheet_circuit_breaker",

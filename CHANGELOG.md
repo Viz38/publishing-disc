@@ -1,6 +1,67 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-01] Scale Main Fleet to 60k Budget, Update Gemini API Key, Remediate 215 Partial Domains & Restart Daemons
+Files changed:
+- `common/daily_lifecycle.py`:
+  - Updated `get_effective_budget()` weekend 10k scaling factor to `1/6` (`10000.0 / 60000.0`) so Saturday/Sunday scale cleanly from the 60,000 weekday budget down to 10,000 fleet-wide (`7,000` Set 3 / `2,000` Product / `1,000` Others; `2,500` per sheet).
+  - Updated `classify_filter_category()` to match `P1 - Unpublished Domains - Product - CF - New` accurately as `usage_based` without misclassifying `Deep Tech- Linkedin Handle` or generic tags.
+  - Added `"common.fleet_orchestrator"` to `reload_all_common_modules()`.
+- `common/fleet_orchestrator.py`:
+  - Restricted `orchestrate_fleet_precrawl_relay()` strictly to Main Fleet Sheets 1–4 (`k <= 4`), excluding Node 5 (Testing Fleet) from automated pre-crawl relays.
+- `.env.main` (Main Fleet Local + Remote Desktop-5080 & Desktop-5321 `.env`):
+  - Updated `GEMINI_API_KEY` and `GEMINI_TOKEN` to `AQ.Ab8RN6...DksyA` (masked) across Main Fleet hosts only.
+- `Google Spreadsheet (1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA)`:
+  - Tab `'Production Budget Allocation'` (`gid=141654944`): Scaled `Overall Fleet Budget` (`F3:F323`) to **60,000 domains/day** (`Sheet 1: 15,029`, `Sheet 2: 15,005`, `Sheet 3: 14,988`, `Sheet 4: 14,978`):
+    - 70% `Bright Data Processing - FY25 & FY24 - CF` (`bu_llm_brightdata_set3`): **42,000** (`Row 10: 5,025`, `Row 12: 36,975`).
+    - 20% `P1 - Unpublished Domains - Product - CF - New`: **12,000** (supply-proportional across 16 non-deleted sub-filters).
+    - 10% All Others (Option C3): **6,000** (preserved `P0 - Others - CF` at `1,995` + `4,005` supply-proportional across active non-Mandate, non-Employee-Count groups).
+- Dec 1 Partial-Summary Remediation & Service Restart:
+  - Moved all 215 unique `Title :-` partial-summary domains (across 452 sheet hits) to `Central Funnel (Backlog)` (`64197f01a6dcff6572453ead`) and appended them to the Backlog Google Sheet (`1aVuS_KrevqrEaiG27Qig9QpcoiwZ0eSd9y4I5-zTUtc`).
+  - Deleted those rows from active Sheets 1–4 (`CF_IF_Engine_Database`) and pruned them from local/remote CSV caches and `Logs/daily_registry` / `Logs/Cache` logs across Desktop-5080, Desktop-5321, and Desktop-9048.
+  - Restarted all `uvicorn api:app` daemons on Desktop-5080, Desktop-5321, and Desktop-9048 so zero stale pre-fix processes remain in memory, and preserved/re-hydrated/topped-up tomorrow's pre-crawl sequentially (`Sheet 1 -> 2 -> 3 -> 4`) up to 60,000.
+Reason:
+User directed scaling Main Fleet capacity up to 60,000 domains/day (70% `bu_llm_brightdata_set3`, 20% `P1 - Unpublished Domains - Product - CF - New`, 10% All Others with Option C3), keeping the 10k weekend cap, updating the Main Fleet Gemini API key, migrating Dec 1 partial-summary domains to Backlog + pruning logs/CSVs/sheets, restarting stale daemons across both fleets, and incrementally topping up tomorrow's pre-crawl sequentially.
+Related tests:
+- `Temp_Test/test_60k_budget_and_weekend_scaling.py`
+- `Temp_Test/test_detailed_description_ingestion.py`
+- `Temp_Test/apply_60k_budget_sheet.py`
+
+## [2026-11-30] Populate Fleet Details and Accuracy Summary Tables with Filter Views (Production Fleet)
+Files changed:
+- `Google Spreadsheet (Accuracy Check - 1H990hC3nfYebhbBEyiHilx9Wn0u7-mJC3lEWpTWD-ic)`:
+  - Tab `'Summary '` (gid: 149567873):
+    - Populated `Fleet Details:` table (Row 6) with Production Fleet model names:
+      - Summary Model: `Llama 3 70B (NVIDIA NIM)`
+      - Industry Model: `Gemini 1.5 Flash`
+      - Feed Model: `Gemini 1.5 Flash`
+    - Populated `Fleet Accuracy:` table (Rows 13-19) with production evaluation counts and formulas:
+      - Working Websites: `97`, `=D13/D12` (97%)
+      - Correct Summary: `68`, `=D14/D$13` (70%)
+      - In-Correct Summary: `29` (3 Incorrect + 26 Incomplete), `=D15/D$13` (30%)
+      - Correct Industry: `80`, `=D16/D$13` (82%)
+      - In-Correct Industry: `17`, `=D17/D$13` (18%)
+      - Correct Feed: `72`, `=D18/D$13` (74%)
+      - In-Correct Feed: `25`, `=D19/D$13` (26%)
+    - Preserved 100% of cell borders, background fills, font typography, alignments, and number formats.
+  - Tab `'Production Fleet Accuracy'` (gid: 1582459093):
+    - Created 7 native Google Sheets Filter Views:
+      - `Working Websites` (ID: 1847655052)
+      - `Correct Summary` (ID: 619059906)
+      - `In-Correct Summary` (ID: 2016627800)
+      - `Correct Industry` (ID: 498018245)
+      - `In-Correct Industry` (ID: 1606995503)
+      - `Correct Feed` (ID: 564286635)
+      - `In-Correct Feed` (ID: 959813671)
+    - Connected all 7 Filter Views directly to Column F links (`F13:F19`) on the `'Summary '` tab.
+Reason:
+User requested populating the Fleet Details and Fleet Accuracy tables for Production Fleet on the Summary tab, creating the corresponding filter views on Production Fleet Accuracy, and linking them while strictly preserving all cell formatting.
+Related tests:
+- `Temp_Test/compute_prod_fleet_stats.py`
+- `Temp_Test/create_filter_views_and_update_sheet.py`
+- `Temp_Test/populate_summary_tables.py`
+- `Temp_Test/verify_updated_summary_tab.py`
+
 ## [2026-11-30] Fix Ingestion Bypass to Enforce detailedDescription & Migrate Affected Domains to Backlog
 Files changed:
 - `common/advance_precrawl.py`:
