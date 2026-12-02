@@ -29,6 +29,101 @@ except ImportError:
 _camoufox_semaphore = asyncio.Semaphore(2)
 
 
+# Prioritized internal page keywords matching Operations full-webpage requirements
+PRIORITY_PAGE_GROUPS: Tuple[Tuple[str, ...], ...] = (
+    ("product", "products"),
+    ("service", "services"),
+    ("about", "about-us", "aboutus"),
+    ("pricing", "plans"),
+    ("solution", "solutions"),
+    ("offering", "offerings"),
+    ("feature", "features"),
+    ("technology", "tech", "platform"),
+    ("mission",),
+    ("vision", "vission"),
+    ("impact", "social-impact", "social_impact"),
+    ("team", "leadership", "people"),
+    ("contact", "contact-us", "contactus"),
+    ("privacy", "privacy-policy"),
+    ("terms", "t-and-c", "t&c", "terms-and-conditions", "tos", "legal"),
+)
+
+_SKIP_EXTENSIONS = (
+    ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico",
+    ".css", ".js", ".json", ".xml", ".zip", ".tar", ".gz", ".mp4", ".mp3",
+    ".woff", ".woff2", ".ttf", ".eot",
+)
+
+
+def _normalize_host(netloc: str) -> str:
+    host = (netloc or "").split(":")[0].strip().lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def select_priority_internal_urls(
+    links: List[str], base_url: str, max_pages: int = 12
+) -> List[str]:
+    """
+    Filters internal same-domain URLs and returns up to `max_pages` prioritized
+    URLs matching required company pages (Products, Services, About, Pricing,
+    Solutions, Offerings, Features, Technology, Mission, Vision, Impact, Team,
+    Contact, Privacy, T&C).
+    """
+    if not links or not base_url:
+        return []
+
+    base_parsed = urlparse(base_url)
+    base_host = _normalize_host(base_parsed.netloc)
+    base_path = base_parsed.path.rstrip("/") or "/"
+
+    scored: List[Tuple[int, int, str]] = []
+    seen_paths = {base_path}
+
+    for idx, raw_link in enumerate(links):
+        try:
+            full = urljoin(base_url, str(raw_link).strip())
+            defragged, _ = urldefrag(full)
+            parsed = urlparse(defragged)
+            if parsed.scheme not in ("http", "https"):
+                continue
+            if _normalize_host(parsed.netloc) != base_host:
+                continue
+            path_lower = (parsed.path.rstrip("/") or "/").lower()
+            if path_lower in seen_paths:
+                continue
+            if any(path_lower.endswith(ext) for ext in _SKIP_EXTENSIONS):
+                continue
+
+            # Match against priority groups (0 = highest priority)
+            matched_rank = None
+            tokens = [t for t in re.split(r"[/\-_]+", path_lower) if t]
+            for rank, kw_group in enumerate(PRIORITY_PAGE_GROUPS):
+                if any(kw in tokens or kw in path_lower for kw in kw_group):
+                    matched_rank = rank
+                    break
+
+            if matched_rank is not None:
+                seen_paths.add(path_lower)
+                scored.append((matched_rank, idx, defragged))
+        except Exception:
+            continue
+
+    scored.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in scored[:max_pages]]
+
+
+def extract_internal_urls_from_markdown(
+    markdown: str, base_url: str, max_pages: int = 12
+) -> List[str]:
+    """Extracts prioritized internal URLs from markdown links and bare URLs."""
+    if not markdown or not base_url:
+        return []
+    md_links = re.findall(r"\[[^\]]*\]\(([^)\s]+)\)", markdown)
+    bare_links = re.findall(r"https?://[^\s\)\]>\"']+", markdown)
+    combined = md_links + bare_links
+    return select_priority_internal_urls(combined, base_url, max_pages=max_pages)
+
+
 def clean_html_to_text(html: str, base_url: str) -> Tuple[str, List[str]]:
     """
     Parse HTML, strip layout/noise tags, purge NUL bytes, and extract clean text and internal links.
@@ -42,17 +137,9 @@ def clean_html_to_text(html: str, base_url: str) -> Tuple[str, List[str]]:
     except Exception:
         return "", []
 
-    # Advanced DOM-level noise pruning (semantic tags + noise classes/IDs/modals/banners)
-    clean_waterfall_html_dom(soup)
-
-    # Purge any NUL characters and clean whitespace
-    text = soup.get_text(separator=" ", strip=True).replace("\x00", "")
-    text = re.sub(r"\s+", " ", text).strip()
-    # Apply text post-filtering for UI artifacts and footer legal text
-    text = clean_waterfall_text(text)
-
+    # Extract internal links BEFORE DOM pruning so nav/footer links (About, Products, Privacy, T&C) are preserved
     links: List[str] = []
-    base_netloc = urlparse(base_url).netloc
+    base_host = _normalize_host(urlparse(base_url).netloc)
     for a_tag in soup.find_all("a", href=True):
         href = a_tag.get("href", "").strip()
         if not href or href.startswith(("mailto:", "tel:", "javascript:", "#")):
@@ -61,10 +148,19 @@ def clean_html_to_text(html: str, base_url: str) -> Tuple[str, List[str]]:
             full_url = urljoin(base_url, href)
             defragged, _ = urldefrag(full_url)
             parsed = urlparse(defragged)
-            if parsed.netloc == base_netloc and defragged not in links and defragged != base_url:
+            if _normalize_host(parsed.netloc) == base_host and defragged not in links and defragged != base_url:
                 links.append(defragged)
         except Exception:
             continue
+
+    # Advanced DOM-level noise pruning (semantic tags + noise classes/IDs/modals/banners)
+    clean_waterfall_html_dom(soup)
+
+    # Purge any NUL characters and clean whitespace
+    text = soup.get_text(separator=" ", strip=True).replace("\x00", "")
+    text = re.sub(r"\s+", " ", text).strip()
+    # Apply text post-filtering for UI artifacts and footer legal text
+    text = clean_waterfall_text(text)
 
     return text, links
 
@@ -299,10 +395,15 @@ class WaterfallScraper:
         return None, "FAILED"
 
     async def scrape_domain(
-        self, session: Optional[aiohttp.ClientSession], domain: str
+        self,
+        session: Optional[aiohttp.ClientSession],
+        domain: str,
+        scrape_subpages: bool = True,
+        max_subpages: int = 8,
     ) -> Tuple[str, str]:
         """
-        Scrapes a domain using the progressive waterfall model.
+        Scrapes a domain's homepage and prioritized internal subpages using the
+        progressive waterfall model, clubbing all page text together.
         Returns: (clean_text, winning_method)
         """
         domain_clean = domain.strip().lower()
@@ -337,5 +438,31 @@ class WaterfallScraper:
             logger.info(f"Domain {domain_clean} identified as parked domain.")
             return "", "PARKED_DOMAIN"
 
-        # Strict homepage-only scraping invariant (no subpage crawling)
-        return main_text[: self.max_chars], method
+        sections: List[str] = []
+        if main_text:
+            sections.append(f"--- PAGE: {start_url} ---\n{main_text}")
+
+        if scrape_subpages and inner_links and max_subpages > 0:
+            sub_urls = select_priority_internal_urls(inner_links, start_url, max_pages=max_subpages)
+            if sub_urls:
+                sem = asyncio.Semaphore(4)
+
+                async def _fetch_sub(u: str) -> Tuple[str, str]:
+                    async with sem:
+                        sub_html, _ = await self.fetch(session, u)
+                        if not sub_html:
+                            return u, ""
+                        sub_text, _ = clean_html_to_text(sub_html, u)
+                        return u, sub_text
+
+                sub_results = await asyncio.gather(*[_fetch_sub(u) for u in sub_urls], return_exceptions=True)
+                seen_texts = {main_text[:200]} if main_text else set()
+                for res in sub_results:
+                    if isinstance(res, tuple):
+                        sub_u, sub_t = res
+                        if sub_t and len(sub_t) >= 40 and sub_t[:200] not in seen_texts:
+                            seen_texts.add(sub_t[:200])
+                            sections.append(f"--- PAGE: {sub_u} ---\n{sub_t}")
+
+        clubbed = "\n\n".join(sections) if sections else main_text
+        return clubbed[: self.max_chars], method

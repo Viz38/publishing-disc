@@ -1,6 +1,24 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-02] Enable Full-Webpage (Multi-Page) Scraping for Waterfall & Tech Crawler on Operations
+Files changed:
+- `common/waterfall_scraper.py`:
+  - Added `select_priority_internal_urls()` and `extract_internal_urls_from_markdown()` targeting `Products`, `Services`, `About`, `Pricing`, `Solutions`, `Offerings`, `Features`, `Technology`, `Mission`, `Vision`, `Impact/Social Impact`, `Team`, `Contact us`, `Privacy`, and `T&C`.
+  - Updated `clean_html_to_text()` to extract internal links before DOM pruning so nav/footer links are preserved.
+  - Updated `WaterfallScraper.scrape_domain()` to scrape prioritized subpages concurrently and club homepage + subpage text together with `--- PAGE: <url> ---` headers.
+- `common/tech_crawler.py`:
+  - Added `TechCrawlerClient.crawl_subpages_and_merge()` to discover prioritized internal URLs from homepage HTML/markdown, submit & track subpage TC jobs, and club all page markdowns + Job IDs together.
+- `common/pipeline_engine.py`:
+  - Wired `crawl_subpages_and_merge()` into Tech Crawler ingestion so full multi-page raw data is clubbed together per domain.
+- `Temp_Test/test_full_webpage_scraping.py`:
+  - Added unit tests for URL prioritization, nav/footer link preservation, markdown URL extraction, Waterfall multi-page clubbing, and TC subpage merging.
+Reason:
+User requested full-webpage scraping (homepage + Products, Services, About, Pricing, Solutions, Offerings, Features, Technology, Mission, Vision, Impact, Team, Contact, Privacy, T&C) for both Waterfall Scraper and Tech Crawler on the `Operations` branch.
+Related tests:
+- `Temp_Test/test_full_webpage_scraping.py`
+- `Temp_Test/test_operations_sr_integration.py`
+
 ## [2026-12-02] Integrate SR Engine (SD/LD, Combined Hashtags & CPT Eligibility) into Operations Branch
 Files changed:
 - `common/sr_integration.py`:

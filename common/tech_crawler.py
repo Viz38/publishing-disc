@@ -353,3 +353,87 @@ class TechCrawlerClient:
                     return None
                 await asyncio.sleep(0.5)
         return None
+
+    async def crawl_subpages_and_merge(
+        self,
+        session: aiohttp.ClientSession,
+        base_url: str,
+        home_markdown: str,
+        s3_html_url: Optional[str] = None,
+        primary_job_id: Optional[str] = None,
+        max_subpages: int = 8,
+        poll_timeout_sec: float = 45.0,
+    ) -> Tuple[str, str]:
+        """
+        Identifies prioritized internal URLs (Products, Services, About, Pricing,
+        Solutions, Offerings, Features, Technology, Mission, Vision, Impact, Team,
+        Contact, Privacy, T&C) from homepage HTML/markdown, submits them to Tech
+        Crawler, and clubs all page markdowns together with the primary Job ID.
+        """
+        from common.waterfall_scraper import (
+            clean_html_to_text,
+            extract_internal_urls_from_markdown,
+            select_priority_internal_urls,
+        )
+
+        candidate_urls: List[str] = []
+        if s3_html_url and is_valid_s3_url(s3_html_url):
+            signed_html = await self.get_signed_s3_url(session, s3_html_url)
+            if signed_html:
+                home_html = await self.fetch_raw_markdown(session, signed_html)
+                if home_html:
+                    _, html_links = clean_html_to_text(home_html, base_url)
+                    candidate_urls = select_priority_internal_urls(
+                        html_links, base_url, max_pages=max_subpages
+                    )
+
+        if not candidate_urls and home_markdown:
+            candidate_urls = extract_internal_urls_from_markdown(
+                home_markdown, base_url, max_pages=max_subpages
+            )
+
+        sections: List[str] = []
+        if home_markdown and home_markdown.strip():
+            sections.append(f"--- PAGE: {base_url} ---\n{home_markdown.strip()}")
+
+        job_ids: List[str] = [primary_job_id.strip()] if primary_job_id and primary_job_id.strip() else []
+        if not candidate_urls:
+            return ("\n\n".join(sections) if sections else home_markdown), ", ".join(job_ids)
+
+        sem = asyncio.Semaphore(4)
+
+        async def _crawl_one(sub_url: str) -> Tuple[str, Optional[str], str]:
+            async with sem:
+                sub_jid = await self.generate_job_id(session, sub_url)
+                if not sub_jid:
+                    return sub_url, None, ""
+                deadline = asyncio.get_event_loop().time() + poll_timeout_sec
+                sub_s3_md = None
+                while asyncio.get_event_loop().time() < deadline:
+                    res = await self.track_job_id(session, sub_jid)
+                    st = (res or {}).get("status", "").upper()
+                    if st == "SUCCESS":
+                        sub_s3_md = (res or {}).get("s3_markdown")
+                        break
+                    if st in ("FAILED", "ERROR"):
+                        return sub_url, sub_jid, ""
+                    await asyncio.sleep(2.5)
+                if sub_s3_md and is_valid_s3_url(sub_s3_md):
+                    signed_md = await self.get_signed_s3_url(session, sub_s3_md)
+                    if signed_md:
+                        md_txt = await self.fetch_raw_markdown(session, signed_md) or ""
+                        return sub_url, sub_jid, md_txt.strip()
+                return sub_url, sub_jid, ""
+
+        results = await asyncio.gather(*[_crawl_one(u) for u in candidate_urls], return_exceptions=True)
+        seen_prefixes = {home_markdown.strip()[:200]} if home_markdown and home_markdown.strip() else set()
+        for r in results:
+            if isinstance(r, tuple):
+                sub_u, sub_jid, sub_md = r
+                if sub_jid and sub_jid not in job_ids:
+                    job_ids.append(sub_jid)
+                if sub_md and len(sub_md) >= 40 and sub_md[:200] not in seen_prefixes:
+                    seen_prefixes.add(sub_md[:200])
+                    sections.append(f"--- PAGE: {sub_u} ---\n{sub_md}")
+
+        return "\n\n".join(sections), ", ".join(job_ids)

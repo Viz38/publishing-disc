@@ -4703,12 +4703,23 @@ async def Integrated_Process_domain(
                     if track_res.get("error_reason"):
                         tc_error_reason = track_res["error_reason"]
 
-                # 3. If Tech Crawler succeeded, fetch signed S3 Markdown BEFORE checking timeout!
+                # 3. If Tech Crawler succeeded, fetch signed S3 Markdown & subpages BEFORE checking timeout!
                 if tc_status == "SUCCESS" and tc_s3_markdown and is_valid_s3_url(tc_s3_markdown):
                     signed_url = await tc_client.get_signed_s3_url(session, tc_s3_markdown)
                     if signed_url:
                         home_body = await tc_client.fetch_raw_markdown(session, signed_url) or ""
                         if home_body and len(home_body.strip()) >= 50:
+                            base_u = tc_final_url or f"https://{domain}"
+                            clubbed_body, combined_jids = await tc_client.crawl_subpages_and_merge(
+                                session,
+                                base_u,
+                                home_body,
+                                s3_html_url=tc_s3_html,
+                                primary_job_id=tc_job_id,
+                            )
+                            home_body = clubbed_body or home_body
+                            if combined_jids:
+                                tc_job_id = combined_jids
                             scrappingBeautySoup = home_body
 
             # 4. Mandatory Waterfall Scraper Fallback:
