@@ -1,6 +1,25 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-02] Fix Operations 55-Column Mapping & Stale Cache Header Shift
+Files changed:
+- `common/local_cache.py`:
+  - Added `col_ak_input`, `sr_sd`, `sr_ld`, `combined_hashtags`, and `eligible_cpt` to `LocalSheetCache.CSV_FIELDS`.
+  - Updated `LocalSheetCache.load()` to detect stale CSV headers on disk (which caused 2-column shifts into `output_data_if`/`output_data_if_name`) and automatically upgrade/compact to canonical `CSV_FIELDS`.
+  - Updated `hydrate_row_from_cache()` and `build_57col_write_row()` to map Sections 4–5 (`AI`–`BC`, indices `34–54`) to the Operations 55-column schema (`OP_IDX_*`).
+- `common/pipeline_engine.py`:
+  - Fixed `expected_cols = 38` (`R`–`BC`), `pre_gemini_if`/`pre_gemini_feed`/`pre_pf_completed` indices, `already_resolved` offsets (`34`/`35`), live telemetry offsets, and `Process_Review_domain` 55-column read/write indices.
+  - Persisted `col_ak_input`, `sr_sd`, `sr_ld`, `combined_hashtags`, and `eligible_cpt` in `LOCAL_CACHE.save_record()`.
+- `common/sr_integration.py`:
+  - Added `"SUCCESS"` to `INVALID_SR_VALUES` so `is_valid_sd_ld()` never treats a status token as a valid Short Description.
+- `Temp_Test/test_operations_sr_integration.py`:
+  - Added regression tests for `is_valid_sd_ld("SUCCESS", ...)` and `LocalSheetCache` header upgrade + 55-col hydration.
+Reason:
+`Sheet1/discovery_cache.csv` had a stale 34-column header that shifted `summary_status` (`SUCCESS`) and `output_data_summery` into `AL` (`SD`) and `AM` (`LD`), and `local_cache.py` / `pipeline_engine.py` review & telemetry helpers still used 57-col offsets.
+Related tests:
+- `Temp_Test/test_operations_sr_integration.py`
+- `Temp_Test/test_full_webpage_scraping.py`
+
 ## [2026-12-02] Fix macOS certifi SSL Verification for aiohttp Gemini & Tracxn Sessions
 Files changed:
 - `common/pipeline_engine.py`:

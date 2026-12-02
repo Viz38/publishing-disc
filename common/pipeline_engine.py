@@ -5098,6 +5098,9 @@ async def Integrated_Process_domain(
                 "scrappingBeautySoup": raw_soup_49k,
                 "summary_status": summary_status,
                 "output_data_summery": output_data_summery,
+                "col_ak_input": col_ak_input,
+                "sr_sd": sr_sd,
+                "sr_ld": sr_ld,
                 "output_data_if": output_data_if,
                 "output_data_if_name": output_data_if_name,
                 "output_data_if_id": output_data_if_id,
@@ -5114,6 +5117,8 @@ async def Integrated_Process_domain(
                 "tag_status_if": tag_status_if,
                 "tag_status_pf": tag_status_pf,
                 "discovery_bq": discovery_bq,
+                "combined_hashtags": combined_hashtags_str,
+                "eligible_cpt": eligible_cpt_str,
                 "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
             })
 
@@ -5653,12 +5658,12 @@ async def Integrated_Extract_domains(
     pre_nim_no_content = sum(1 for r in pf_data if len(r) > 34 and safe_str(r[34]).strip().upper() in ("NO_CONTENT", "FAILED_NO_CONTENT"))
     pre_nim_completed = min(pre_tc_scraped, pre_nim_success + pre_nim_no_content)
 
-    pre_gemini_if = sum(1 for r in pf_data if len(r) > 37 and safe_str(r[37]).strip())
-    pre_gemini_feed = sum(1 for r in pf_data if len(r) > 43 and safe_str(r[43]).strip())
+    pre_gemini_if = sum(1 for r in pf_data if len(r) > OP_IDX_IF_NUM and safe_str(r[OP_IDX_IF_NUM]).strip())
+    pre_gemini_feed = sum(1 for r in pf_data if len(r) > OP_IDX_FEED_NUM and safe_str(r[OP_IDX_FEED_NUM]).strip())
     pre_gemini_completed = max(pre_gemini_if, pre_gemini_feed)
 
     pre_completed = sum(1 for r in pf_data if is_row_tracxn_movement_completed(r))
-    pre_pf_completed = sum(1 for r in pf_data if (len(r) > 51 and safe_str(r[51]).strip().upper() in ("DONE", "YES", "TRUE", "MOVED", "MOVED_OUT")) or (len(r) > 52 and len(safe_str(r[52]).strip()) >= 8))
+    pre_pf_completed = sum(1 for r in pf_data if len(r) > OP_IDX_IF_PF_STATUS and safe_str(r[OP_IDX_IF_PF_STATUS]).strip().upper() in ("DONE", "YES", "TRUE", "MOVED", "MOVED_OUT"))
     pre_eligible_completed = sum(1 for r in pf_data if is_row_eligible_for_next_dept(r))
 
     processed = 0
@@ -5697,7 +5702,7 @@ async def Integrated_Extract_domains(
         expected_cols = 7
     else:
         target_start_col = 18
-        expected_cols = 40
+        expected_cols = 38
 
     sheet_write_queue = asyncio.Queue(maxsize=2000)
 
@@ -6215,14 +6220,13 @@ async def Integrated_Extract_domains(
                             if final_write_data:
                                 try:
                                     updated_row = list(downstream_row[:17]) + list(final_write_data)
-                                    # Optimization: Bypass redundant review pass if domain is already classified/moved
-                                    tag_if = str(final_write_data[36]).strip().upper() if len(final_write_data) > 36 else ""
-                                    tag_pf = str(final_write_data[37]).strip().upper() if len(final_write_data) > 37 else ""
-                                    tag_rev = str(final_write_data[38]).strip().upper() if len(final_write_data) > 38 else ""
-                                    cf_st = str(final_write_data[32]).strip().upper() if len(final_write_data) > 32 else ""
-                                    if_pf_st = str(final_write_data[34]).strip().upper() if len(final_write_data) > 34 else ""
+                                    # Operations 55-col offsets inside final_write_data (R=0 .. BC=37):
+                                    # AZ (CF->IF) = 34, BA (IF->PF) = 35, BB (Hashtags) = 36, BC (Eligible CPT) = 37
+                                    cf_st = str(final_write_data[34]).strip().upper() if len(final_write_data) > 34 else ""
+                                    if_pf_st = str(final_write_data[35]).strip().upper() if len(final_write_data) > 35 else ""
                                     already_resolved = (
-                                        (cf_st == "DONE" and if_pf_st == "DONE" and str(final_write_data[39] if len(final_write_data) > 39 else "").strip().lower() == "yes") or
+                                        is_row_tracxn_movement_completed(updated_row) or
+                                        (cf_st == "DONE" and if_pf_st == "DONE") or
                                         cf_st in ("MARKED_IRRELEVANT", "ESCALATED", "SNOOZED", "MARKED_FOR_LATER", "SKIPPED_UNASSIGNABLE")
                                     )
                                     if not already_resolved:
@@ -6252,10 +6256,10 @@ async def Integrated_Extract_domains(
 
                             # Live telemetry counter update for resolved domains
                             if final_write_data:
-                                feed_val = final_write_data[26] if len(final_write_data) > 26 else ""
-                                if_val = final_write_data[20] if len(final_write_data) > 20 else ""
+                                feed_val = final_write_data[27] if len(final_write_data) > 27 else ""
+                                if_val = final_write_data[22] if len(final_write_data) > 22 else ""
                                 if str(feed_val).strip() or str(if_val).strip():
-                                    had_gem_at_start = bool(safe_str(row[37]).strip() or safe_str(row[43]).strip())
+                                    had_gem_at_start = bool((len(row) > OP_IDX_IF_NUM and safe_str(row[OP_IDX_IF_NUM]).strip()) or (len(row) > OP_IDX_FEED_NUM and safe_str(row[OP_IDX_FEED_NUM]).strip()))
                                     if not had_gem_at_start:
                                         gemini_completed_count = min(nim_completed_count, gemini_completed_count + 1)
 
@@ -6268,7 +6272,7 @@ async def Integrated_Extract_domains(
                                 if is_row_tracxn_movement_completed(updated_row):
                                     if not is_row_tracxn_movement_completed(row):
                                         tracxn_completed_count = min(total_domains, tracxn_completed_count + 1)
-                                        if len(updated_row) > 51 and safe_str(updated_row[51]).strip().upper() in ("DONE", "YES", "TRUE", "MOVED", "MOVED_OUT"):
+                                        if len(updated_row) > OP_IDX_IF_PF_STATUS and safe_str(updated_row[OP_IDX_IF_PF_STATUS]).strip().upper() in ("DONE", "YES", "TRUE", "MOVED", "MOVED_OUT"):
                                             pf_completed_count = min(total_domains, pf_completed_count + 1)
 
                 except Exception as d_err:
@@ -6731,16 +6735,18 @@ async def Process_Review_domain(session, row, row_number, client, semaphore, SHE
             if not source_funnel_id or safe_str(source_funnel_id).strip() in ("", "-"):
                 source_funnel_id = cf_central_fid
 
-            output_data_if = row[37] if len(row) > 37 else ""
-            industry_funnel_id = row[39] if len(row) > 39 else ""
-            publish_funnel_id = row[47] if len(row) > 47 else ""
-            tagStatusForIF = row[53] if len(row) > 53 else ""
-            tagStatusForPF = row[54] if len(row) > 54 else ""
-            tagStatusForReview = row[55] if len(row) > 55 else ""
-            cf_if_status = row[49] if len(row) > 49 else ""
-            cf_if_time = row[50] if len(row) > 50 else ""
-            if_pf_status = row[51] if len(row) > 51 else ""
-            if_pf_time = row[52] if len(row) > 52 else ""
+            output_data_if = row[OP_IDX_IF_NUM] if len(row) > OP_IDX_IF_NUM else ""
+            industry_funnel_id = row[OP_IDX_IF_ID] if len(row) > OP_IDX_IF_ID else ""
+            publish_funnel_id = row[49] if len(row) > 49 else ""
+            existing_bb = row[OP_IDX_HASHTAGS_ADDED] if len(row) > OP_IDX_HASHTAGS_ADDED else ""
+            existing_cpt = row[OP_IDX_ELIGIBLE_CPT] if len(row) > OP_IDX_ELIGIBLE_CPT else ""
+            tagStatusForIF = "YES" if "bu_llm_industry_prediction" in str(existing_bb) else ""
+            tagStatusForPF = "YES" if "bu_llm_feed_prediction" in str(existing_bb) else ""
+            tagStatusForReview = "YES" if "domainformanualreview" in str(existing_bb) else ""
+            cf_if_status = row[OP_IDX_CF_IF_STATUS] if len(row) > OP_IDX_CF_IF_STATUS else ""
+            cf_if_time = ""
+            if_pf_status = row[OP_IDX_IF_PF_STATUS] if len(row) > OP_IDX_IF_PF_STATUS else ""
+            if_pf_time = ""
 
             tc_idx = 23
             raw_idx = 29
@@ -6805,19 +6811,18 @@ async def Process_Review_domain(session, row, row_number, client, semaphore, SHE
             if not discovery_bq and existing_disc and not is_moved_row:
                 discovery_bq = existing_disc
 
-            # Prepare output data
-            existing_prefix = list(row[17:49]) if len(row) > 17 else []
-            if len(existing_prefix) < 32:
-                existing_prefix = existing_prefix + [""] * (32 - len(existing_prefix))
+            # Prepare Operations 55-col output data (Cols 18-55 / R-BC, 38 columns)
+            existing_prefix = list(row[17:51]) if len(row) > 17 else []
+            if len(existing_prefix) < 34:
+                existing_prefix = existing_prefix + [""] * (34 - len(existing_prefix))
+            bb_tags = [t.strip() for t in str(existing_bb).split(",") if t.strip()]
+            if str(tag_status_review).strip().upper() == "YES" and "domainformanualreview" not in [t.lower() for t in bb_tags]:
+                bb_tags.append("domainformanualreview")
             output_row = existing_prefix + [
                 cf_if_status,
-                cf_if_time,
                 if_pf_status,
-                if_pf_time,
-                tagStatusForIF,
-                tagStatusForPF,
-                tag_status_review,
-                discovery_bq
+                ", ".join(bb_tags),
+                existing_cpt or ("Yes" if is_operations_row_eligible_for_cpt(row) else "No"),
             ]
             write_start = 18
 

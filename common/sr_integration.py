@@ -60,7 +60,7 @@ _FALLBACK_SD_LD_PROMPT = (
 _CACHED_SD_LD_PROMPT: Optional[str] = None
 _CACHED_CONSOLIDATED_PROMPTS: Optional[Dict[str, Any]] = None
 
-INVALID_SR_VALUES = {"", "NO_DATA", "PARKED_LLM", "FAILED", "NONE", "NULL"}
+INVALID_SR_VALUES = {"", "NO_DATA", "PARKED_LLM", "FAILED", "NONE", "NULL", "SUCCESS"}
 
 
 def prep_summary_input(domain: str, nim_summary: str) -> str:

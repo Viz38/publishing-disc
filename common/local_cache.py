@@ -131,7 +131,8 @@ class LocalSheetCache:
         "output_data_if_validation", "output_data_feed",
         "final_feed_name", "final_feed_id", "final_pub_funnel_name", "final_pub_funnel_id",
         "cf_if_status", "cf_if_time", "if_pf_status", "if_pf_time",
-        "tag_status_if", "tag_status_pf", "discovery_bq", "gsheet_synced", "updated_at"
+        "tag_status_if", "tag_status_pf", "discovery_bq", "gsheet_synced", "updated_at",
+        "col_ak_input", "sr_sd", "sr_ld", "combined_hashtags", "eligible_cpt"
     ]
 
     def __init__(self, csv_path: Optional[str] = None, cache_dir: Optional[str] = None, filename: str = ".local_cache.csv"):
@@ -162,21 +163,28 @@ class LocalSheetCache:
         return d
 
     def load(self):
+        needs_header_upgrade = False
         with self._lock:
             if not os.path.exists(self.csv_path) or os.path.getsize(self.csv_path) == 0:
                 return
             try:
                 with open(self.csv_path, mode="r", encoding="utf-8", newline="", errors="ignore") as f:
                     reader = csv.DictReader(f)
+                    needs_header_upgrade = bool(reader.fieldnames and list(reader.fieldnames) != self.CSV_FIELDS)
                     count = 0
                     for row in reader:
+                        row.pop(None, None)
                         norm_d = self._normalize(row.get("domain", ""))
                         if norm_d:
-                            self._cache[norm_d] = dict(row)
+                            clean_row = {k: row.get(k, "") for k in self.CSV_FIELDS if k in row}
+                            self._cache[norm_d] = clean_row
                             count += 1
                     logging.info(f"Loaded {count} cached domain records from local cache: {self.csv_path}")
             except Exception as e:
                 logging.warning(f"Could not load local cache from {self.csv_path}: {e}")
+        if needs_header_upgrade:
+            logging.info(f"Upgrading stale CSV cache header in {self.csv_path} to {len(self.CSV_FIELDS)} canonical fields.")
+            self.compact(force=True)
 
     def get(self, domain: str) -> Optional[Dict[str, str]]:
         norm_d = self._normalize(domain)
@@ -371,53 +379,47 @@ class LocalSheetCache:
         if not hydrated[31] and rec.get("tc_final_url"):
             hydrated[31] = rec["tc_final_url"]
 
-        # Section 4: NIM Summary & Gemini Predictions (Cols 35-49 / AI-AW / idx 34-48)
+        # Section 4: Operations 55-col LLM Predictions (Cols 35-51 / AI-AY / idx 34-50)
         if not hydrated[34] and rec.get("summary_status"):
             hydrated[34] = rec["summary_status"]
         if not hydrated[35] and rec.get("output_data_summery"):
             hydrated[35] = rec["output_data_summery"]
-        if not hydrated[36] and rec.get("output_data_summery"):
-            hydrated[36] = rec["output_data_summery"]
-        if not hydrated[37] and rec.get("output_data_if"):
-            hydrated[37] = rec["output_data_if"]
-        if not hydrated[38] and rec.get("output_data_if_name"):
-            hydrated[38] = rec["output_data_if_name"]
-        if not hydrated[39] and rec.get("output_data_if_id"):
-            hydrated[39] = rec["output_data_if_id"]
+        if not hydrated[36] and rec.get("col_ak_input"):
+            hydrated[36] = rec["col_ak_input"]
+        if not hydrated[37] and rec.get("sr_sd"):
+            hydrated[37] = rec["sr_sd"]
+        if not hydrated[38] and rec.get("sr_ld"):
+            hydrated[38] = rec["sr_ld"]
+        if not hydrated[39] and rec.get("output_data_if"):
+            hydrated[39] = rec["output_data_if"]
         if not hydrated[40] and rec.get("output_data_if_name"):
             hydrated[40] = rec["output_data_if_name"]
-        if not hydrated[41] and rec.get("output_data_if_validation"):
-            hydrated[41] = rec["output_data_if_validation"]
-        if not hydrated[42] and rec.get("output_data_feed"):
-            hydrated[42] = rec["output_data_feed"]
-        if not hydrated[43] and rec.get("output_data_feed"):
-            hydrated[43] = rec["output_data_feed"]  # Col AR (idx 43): Feed Number
-        if not hydrated[44] and rec.get("final_feed_name"):
-            hydrated[44] = rec["final_feed_name"]  # Col AS (idx 44): Feed Name
-        if not hydrated[45] and rec.get("final_feed_id"):
-            hydrated[45] = rec["final_feed_id"]    # Col AT (idx 45): Feed ID
-        if not hydrated[46] and rec.get("final_pub_funnel_name"):
-            hydrated[46] = rec["final_pub_funnel_name"]  # Col AU (idx 46): PF Name
-        if not hydrated[47] and rec.get("final_pub_funnel_id"):
-            hydrated[47] = rec["final_pub_funnel_id"]    # Col AV (idx 47): PF ID
+        if not hydrated[41] and rec.get("output_data_if_id"):
+            hydrated[41] = rec["output_data_if_id"]
+        if not hydrated[42] and rec.get("output_data_if_name"):
+            hydrated[42] = rec["output_data_if_name"]
+        if not hydrated[43] and rec.get("output_data_if_validation"):
+            hydrated[43] = rec["output_data_if_validation"]
+        if not hydrated[44] and rec.get("output_data_feed"):
+            hydrated[44] = rec["output_data_feed"]
+        if not hydrated[45] and rec.get("final_feed_name"):
+            hydrated[45] = rec["final_feed_name"]
+        if not hydrated[46] and rec.get("final_feed_id"):
+            hydrated[46] = rec["final_feed_id"]
+        if not hydrated[48] and rec.get("final_pub_funnel_name"):
+            hydrated[48] = rec["final_pub_funnel_name"]
+        if not hydrated[49] and rec.get("final_pub_funnel_id"):
+            hydrated[49] = rec["final_pub_funnel_id"]
 
-        # Section 5: Tracxn Write APIs & Hashtags (Cols 50-57 / AX-BE / idx 49-56)
-        if not hydrated[49] and rec.get("cf_if_status"):
-            hydrated[49] = rec["cf_if_status"]  # Col AX (idx 49): CF->IF Movement
-        if not hydrated[50] and rec.get("cf_if_time"):
-            hydrated[50] = rec["cf_if_time"]    # Col AY (idx 50): Movement Time
-        if not hydrated[51] and rec.get("if_pf_status"):
-            hydrated[51] = rec["if_pf_status"]  # Col AZ (idx 51): IF->PF Movement
-        if not hydrated[52] and rec.get("if_pf_time"):
-            hydrated[52] = rec["if_pf_time"]    # Col BA (idx 52): Movement Time
-        if not hydrated[53] and rec.get("tag_status_if"):
-            hydrated[53] = rec["tag_status_if"]  # Col BB (idx 53): IF Hashtag
-        if not hydrated[54] and rec.get("tag_status_pf"):
-            hydrated[54] = rec["tag_status_pf"]  # Col BC (idx 54): PF Hashtag
-        if not hydrated[55] and rec.get("tag_status_review"):
-            hydrated[55] = rec["tag_status_review"]  # Col BD (idx 55): Review Hashtag
-        if not hydrated[56] and rec.get("discovery_bq"):
-            hydrated[56] = rec["discovery_bq"]  # Col BE (idx 56): Disc Movement Hashtag
+        # Section 5: Operations 55-col Tracxn Write APIs & Hashtags (Cols 52-55 / AZ-BC / idx 51-54)
+        if not hydrated[51] and rec.get("cf_if_status"):
+            hydrated[51] = rec["cf_if_status"]
+        if not hydrated[52] and rec.get("if_pf_status"):
+            hydrated[52] = rec["if_pf_status"]
+        if not hydrated[53] and rec.get("combined_hashtags"):
+            hydrated[53] = rec["combined_hashtags"]
+        if not hydrated[54] and rec.get("eligible_cpt"):
+            hydrated[54] = rec["eligible_cpt"]
 
         # Can directly write if fully completed in CSV but missing in sheet
         can_direct_write = self.is_fully_completed(domain) and (not str(row[19] if len(row) > 19 else "").strip() or not str(row[35] if len(row) > 35 else "").strip())
@@ -499,51 +501,33 @@ class LocalSheetCache:
         row_out[32] = in_row[32] or rec.get("tc_error_code", "") or ""  # Col AG (idx 32): TC Error Code
         row_out[33] = in_row[33] or rec.get("tc_error_reason", "") or ""  # Col AH (idx 33): TC Error Reason
 
-        # 4. LLM PREDICTIONS (Cols 35-49 / AI-AW / idx 34-48)
+        # 4. Operations 55-col LLM PREDICTIONS (Cols 35-51 / AI-AY / idx 34-50)
         summary_val = rec.get("output_data_summery") or in_row[35] or ""
         row_out[34] = in_row[34] or rec.get("summary_status", "") or ""
         row_out[35] = summary_val
-        row_out[36] = summary_val  # Domain Summery context
-        row_out[37] = rec.get("output_data_if") or in_row[37] or ""
-        row_out[38] = rec.get("output_data_if_name") or in_row[38] or ""
-        row_out[39] = rec.get("output_data_if_id") or in_row[39] or ""
-        row_out[40] = row_out[38]  # Context
-        row_out[41] = rec.get("output_data_if_validation") or in_row[41] or ""
-        row_out[42] = rec.get("output_data_feed") or in_row[42] or ""
-        row_out[43] = rec.get("output_data_feed") or in_row[43] or "" # Col AR (idx 43): Feed Number
-        row_out[44] = rec.get("final_feed_name") or in_row[44] or ""  # Col AS (idx 44): Feed Name
-        row_out[45] = rec.get("final_feed_id") or in_row[45] or ""    # Col AT (idx 45): Feed ID
-        row_out[46] = rec.get("final_pub_funnel_name") or in_row[46] or "" # Col AU (idx 46): PF Name
-        row_out[47] = rec.get("final_pub_funnel_id") or in_row[47] or ""   # Col AV (idx 47): PF ID
-        row_out[48] = ""  # Funnel Recheck
+        row_out[36] = rec.get("col_ak_input") or in_row[36] or ""
+        row_out[37] = rec.get("sr_sd") or in_row[37] or ""
+        row_out[38] = rec.get("sr_ld") or in_row[38] or ""
+        row_out[39] = rec.get("output_data_if") or in_row[39] or ""
+        row_out[40] = rec.get("output_data_if_name") or in_row[40] or ""
+        row_out[41] = rec.get("output_data_if_id") or in_row[41] or ""
+        row_out[42] = row_out[40]
+        row_out[43] = rec.get("output_data_if_validation") or in_row[43] or ""
+        row_out[44] = rec.get("output_data_feed") or in_row[44] or ""
+        row_out[45] = rec.get("final_feed_name") or in_row[45] or ""
+        row_out[46] = rec.get("final_feed_id") or in_row[46] or ""
+        row_out[47] = in_row[47] or ""
+        row_out[48] = rec.get("final_pub_funnel_name") or in_row[48] or ""
+        row_out[49] = rec.get("final_pub_funnel_id") or in_row[49] or ""
+        row_out[50] = ""
 
-        # 5. TRACXN APIs & HASHTAGS (Cols 50-57 / AX-BE / idx 49-56)
-        row_out[49] = rec.get("cf_if_status") or in_row[49] or ""  # Col AX: CF->IF Movement
-        row_out[50] = rec.get("cf_if_time") or in_row[50] or ""    # Col AY: Movement Time
-        row_out[51] = rec.get("if_pf_status") or in_row[51] or ""  # Col AZ: IF->PF Movement
-        row_out[52] = rec.get("if_pf_time") or in_row[52] or ""    # Col BA: Movement Time
-        row_out[53] = rec.get("tag_status_if") or in_row[53] or ""  # Col BB: IF Hashtag (bu_llm_industry_prediction)
-        row_out[54] = rec.get("tag_status_pf") or in_row[54] or ""  # Col BC: PF Hashtag (bu_llm_feed_prediction)
-        row_out[55] = rec.get("tag_status_review") or in_row[55] or ""  # Col BD: Review Hashtag (domainformanualreview)
+        # 5. Operations 55-col TRACXN APIs & HASHTAGS (Cols 52-55 / AZ-BC / idx 51-54)
+        row_out[51] = rec.get("cf_if_status") or in_row[51] or ""
+        row_out[52] = rec.get("if_pf_status") or in_row[52] or ""
+        row_out[53] = rec.get("combined_hashtags") or in_row[53] or ""
+        row_out[54] = rec.get("eligible_cpt") or in_row[54] or ""
 
-        # Col BE: Disc Movement Hashtag (bu_llm_discovery_processing)
-        # Added ONLY if BOTH CF->IF and IF->PF Movements are DONE
-        cf_done = str(row_out[49]).strip().upper() == "DONE"
-        pf_done = str(row_out[51]).strip().upper() == "DONE"
-        if cf_done and pf_done:
-            disc_val = str(rec.get("discovery_bq") or in_row[56] or "").strip().lower()
-            if disc_val in ("yes", "true"):
-                row_out[56] = "yes"
-            elif disc_val == "no":
-                row_out[56] = "no"
-            else:
-                row_out[56] = ""
-        elif row_out[49] or row_out[51]:
-            row_out[56] = "no"
-        else:
-            row_out[56] = ""
-
-        return row_out
+        return row_out[:55]
 
 
 def is_pid_alive(pid: Optional[int]) -> bool:
