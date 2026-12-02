@@ -17,7 +17,7 @@ class Settings:
     DISCOVERY_PORT: int = int(os.getenv("SHEET1_PORT", os.getenv("DISCOVERY_PORT", "8769")))
 
     # Google Sheets Configuration
-    CF_SHEET_ID: str = os.getenv("SHEET1_ID", os.getenv("CF_SHEET_ID", ""))
+    CF_SHEET_ID: str = os.getenv("SHEET1_ID", os.getenv("CF_SHEET_ID", "1UX93IIAloSeGB-pIedxQnHZgR-aCQRtGLqCmq-QsXiA"))
     CF_EXTRACTING_SHEET_NAME: str = os.getenv("CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
     IF_SHEET_ID: str = os.getenv("IF_SHEET_ID", "")
     IF_EXTRACTING_SHEET_NAME: str = os.getenv("IF_EXTRACTING_SHEET_NAME", "IF_Engine_Database")

@@ -1,7 +1,6 @@
 /**
- * TITLE: Discovery Engine Pipeline - Sheet 1 (NIM Industry Prediction)
- * SHEET: Discovery Operations - Engine 5 (NIM Industry Prediction)
- * SPREADSHEET ID: 1XT_GlvBf2BGO4cEiskpUsK2Fzc5PzB-tcRHFMubDXbk
+ * TITLE: Discovery Engine Pipeline - Operations (Single Sheet)
+ * SPREADSHEET ID: 1UX93IIAloSeGB-pIedxQnHZgR-aCQRtGLqCmq-QsXiA
  * REFERENCE: Tracxn SR Publishing Architecture
  */
 

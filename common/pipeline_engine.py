@@ -1,7 +1,6 @@
 import os
 import sys
 import csv
-import random
 import contextvars
 csv.field_size_limit(sys.maxsize)
 from typing import List, Dict, Tuple, Optional, Any
@@ -26,11 +25,8 @@ except ImportError:
 from common import (
     TracxnKeyManager,
     NIMKeyManager,
-    get_fleet_sheet_count,
     get_sharded_nim_keys,
     get_all_nim_keys,
-    split_nim_keys_for_stages,
-    split_nim_keys_for_3_stages,
     FleetNIMRebalancer,
     TechCrawlerClient,
     WaterfallScraper,
@@ -144,12 +140,11 @@ def configure_engine(sheet_num: int = 1, sheet_dir: str = None, sheet_id: str = 
     elif hasattr(settings, f"CF_SHEET_ID_SHEET{sheet_num}"):
         CF_SHEET_ID = getattr(settings, f"CF_SHEET_ID_SHEET{sheet_num}")
 
-    host_id = os.getenv("FLEET_HOST_ID", "").strip()
-    host_env = f"MAX_WORKERS_{host_id}" if host_id else ("MAX_WORKERS_5080" if sheet_num <= 2 else "MAX_WORKERS_5321")
+    host_env = "MAX_WORKERS_5080" if sheet_num <= 2 else "MAX_WORKERS_5321"
     MAX_WORKERS = int(os.getenv(f"MAX_WORKERS_SHEET{sheet_num}", os.getenv(host_env, getattr(settings, "MAX_WORKERS", 10))))
 
     nim_source = settings.NIM_API_KEYS if (settings and getattr(settings, "NIM_API_KEYS", None)) else None
-    NIM_HARDCODED_KEYS = get_sharded_nim_keys(sheet_num, total_sheets=get_fleet_sheet_count(), keys=nim_source)
+    NIM_HARDCODED_KEYS = get_sharded_nim_keys(sheet_num, total_sheets=4, keys=nim_source)
     NIM_KEY_MANAGER = NIMKeyManager(list(NIM_HARDCODED_KEYS))
     TOKEN_ROTATOR = NIM_KEY_MANAGER
 
@@ -484,9 +479,7 @@ IF_SHEET_ID = settings.IF_SHEET_ID
 IF_EXTRACTING_SHEET_NAME = "IF_Engine_Database"
 
 CREDENTIALS_FILE = settings.CREDENTIALS_FILE
-_init_host_id = os.getenv("FLEET_HOST_ID", "").strip()
-_init_host_env = f"MAX_WORKERS_{_init_host_id}" if _init_host_id else "MAX_WORKERS_5080"
-MAX_WORKERS = int(os.getenv("MAX_WORKERS_SHEET1", os.getenv(_init_host_env, getattr(settings, "MAX_WORKERS", 10))))
+MAX_WORKERS = int(os.getenv("MAX_WORKERS_SHEET1", os.getenv("MAX_WORKERS_5080", getattr(settings, "MAX_WORKERS", 10))))
 BATCH_SIZE = settings.BATCH_SIZE  # Default 100 rows per batch
 _WORKSHEET_CACHE = {}
 Config_Sheet_ID = settings.Config_Sheet_ID
@@ -506,12 +499,10 @@ TRACXN_CLIENT = TracxnClient(token_rotator=TRACXN_KEY_MANAGER)
 BACKLOG_MANAGER = BacklogManager()
 
 Nvidia_Base_Model  = os.getenv("NVIDIA_BASE_MODEL", "nvidia/nemotron-3.5-bolt-e4b")
-Nvidia_IF_Model = os.getenv("NVIDIA_IF_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")
-Nvidia_Feed_Model = os.getenv("NVIDIA_Feed_MODEL", os.getenv("NVIDIA_FEED_MODEL", "")).strip()
 Nvidia_Endpoint = "https://integrate.api.nvidia.com/v1/chat/completions"
 
-# Dedicated sharded NIM API keys for Sheet 1 (uses FLEET_SHEETS; 100% of keys when FLEET_SHEETS=1)
-NIM_HARDCODED_KEYS = get_sharded_nim_keys(1, total_sheets=get_fleet_sheet_count(), keys=settings.NIM_API_KEYS)
+# Dedicated sharded NIM API keys for Sheet 1 (sharded across 4 sheets fleet-wide = zero key collision)
+NIM_HARDCODED_KEYS = get_sharded_nim_keys(1, total_sheets=4, keys=settings.NIM_API_KEYS)
 NIM_KEY_MANAGER = NIMKeyManager(list(NIM_HARDCODED_KEYS))
 TOKEN_ROTATOR = NIM_KEY_MANAGER
 
@@ -1027,9 +1018,6 @@ async def Nvidia_API_ASYNC(
     token_rotator: NIMKeyManager = None,
     max_attempts: int = None,
     session: aiohttp.ClientSession = None,
-    system_instruction: Optional[str] = None,
-    max_tokens: Optional[int] = None,
-    is_classification: bool = False,
     model: Optional[str] = None,
 ):
     global _nim_use_unverified_ssl
@@ -1038,28 +1026,14 @@ async def Nvidia_API_ASYNC(
         return ""
     if token_rotator is None and 'NIM_KEY_MANAGER' in globals() and NIM_KEY_MANAGER is not None:
         token_rotator = NIM_KEY_MANAGER
-
-    if system_instruction is None:
-        if is_classification:
-            system_instruction = (
-                "You are an expert market research analyst. "
-                "Classify the company into the predefined industry serial number from the prompt. "
-                "Do not repeat or echo the prompt text. "
-                "Provide concise, direct reasoning comparing candidate industries against the company description, then conclude and output strictly the Serial Number of the industry (e.g. \"1\"), or \"MARKED_IRRELEVANT\" or \"ESCALATED\"."
-            )
-        else:
-            system_instruction = (
-                "You are a professional website information extractor and summarizer. "
-                "Output ONLY the final single continuous summary paragraph directly. "
-                "Do NOT output any thinking process, reasoning steps, analysis, planning notes, or bullet points."
-            )
-
-    if max_tokens is None:
-        max_tokens = 1000 if is_classification else 600
-
+    system_instruction = (
+        "You are a professional website information extractor and summarizer. "
+        "Output ONLY the final single continuous summary paragraph directly. "
+        "Do NOT output any thinking process, reasoning steps, analysis, planning notes, or bullet points."
+    )
     if max_attempts is None:
         tt = getattr(token_rotator, "total_tokens", None)
-        max_attempts = min(5, int(tt)) if isinstance(tt, (int, float)) and int(tt) > 0 else 5
+        max_attempts = min(4, int(tt)) if isinstance(tt, (int, float)) and int(tt) > 0 else 4
 
     payload = {
         "model": model or Nvidia_Base_Model,
@@ -1067,7 +1041,7 @@ async def Nvidia_API_ASYNC(
             {"role": "system", "content": system_instruction},
             {"role": "user", "content": str(promptMsg)}
         ],
-        "max_tokens": max_tokens,
+        "max_tokens": 600,
         "temperature": 0.0,
         "stream": False
     }
@@ -1076,10 +1050,7 @@ async def Nvidia_API_ASYNC(
     original_user_content = str(promptMsg)
 
     ssl_ctx = False if _nim_use_unverified_ssl else get_nim_ssl_context()
-    if is_classification:
-        timeout = aiohttp.ClientTimeout(total=270.0, sock_connect=30.0, sock_read=240.0)
-    else:
-        timeout = aiohttp.ClientTimeout(total=75.0, sock_connect=10.0, sock_read=65.0)
+    timeout = aiohttp.ClientTimeout(total=75.0, sock_connect=10.0, sock_read=65.0)
 
     attempt = 0
     while attempt < max_attempts and (token_rotator is None or token_rotator.keys):
@@ -1118,47 +1089,22 @@ async def Nvidia_API_ASYNC(
                             choice = choices[0]
                             finish_reason = choice.get("finish_reason", "stop")
                             msg = choice.get("message", {})
-                            raw_content = str(msg.get("content") or "").strip()
-                            reasoning = str(msg.get("reasoning_content") or "").strip()
-
-                            if is_classification:
-                                # Dual-Extraction: prefer final content, fallback to regex on reasoning_content
-                                final_val = ""
-                                if raw_content:
-                                    final_val = raw_content
-                                elif reasoning:
-                                    matches = re.findall(
-                                        r'(?:output|classify|industry|feed|number|is|select|belongs to|category)\s*(?:as|is|to|:)?\s*["\']?(\d{1,3}|MARKED_IRRELEVANT|ESCALATED)["\']?',
-                                        reasoning,
-                                        re.IGNORECASE
-                                    )
-                                    if matches:
-                                        final_val = matches[-1]
-                                    else:
-                                        trail_m = re.findall(r'\b(\d{1,3}|MARKED_IRRELEVANT|ESCALATED)\b', reasoning[-200:])
-                                        if trail_m:
-                                            final_val = trail_m[-1]
-                                if final_val:
-                                    return final_val
-                                cleaned = ""
-                            else:
-                                content = raw_content or reasoning or ""
-                                cleaned = sanitize_summary_output(content)
+                            content = msg.get("content") or msg.get("reasoning_content") or ""
+                            cleaned = sanitize_summary_output(content)
                             if cleaned and "below is the website extraction" not in cleaned.lower():
-                                if not is_classification:
-                                    # Zero-Data-Loss Safety Gate: verify summary is complete and not truncated
-                                    is_truncated = (finish_reason == "length") or (
-                                        len(cleaned) > 20 and cleaned[-1] not in ('.', '!', '?', '"', "'", ')')
+                                # Zero-Data-Loss Safety Gate: verify summary is complete and not truncated
+                                is_truncated = (finish_reason == "length") or (
+                                    len(cleaned) > 20 and cleaned[-1] not in ('.', '!', '?', '"', "'", ')')
+                                )
+                                if is_truncated and payload.get("max_tokens", 600) < 1000:
+                                    logging.warning(
+                                        f"NIM summary potentially truncated (finish_reason={finish_reason}, ending='{cleaned[-15:]}'). "
+                                        f"Triggering safety fallback with max_tokens: 1000..."
                                     )
-                                    if is_truncated and payload.get("max_tokens", 600) < 1000:
-                                        logging.warning(
-                                            f"NIM summary potentially truncated (finish_reason={finish_reason}, ending='{cleaned[-15:]}'). "
-                                            f"Triggering safety fallback with max_tokens: 1000..."
-                                        )
-                                        payload["max_tokens"] = 1000
-                                        attempt -= 1  # Safety upgrade does not burn a retry attempt
-                                        await asyncio.sleep(0.2)
-                                        continue
+                                    payload["max_tokens"] = 1000
+                                    attempt -= 1  # Safety upgrade does not burn a retry attempt
+                                    await asyncio.sleep(0.2)
+                                    continue
                                 return cleaned
                         # Empty/refused response -> retry with same temperature (always 0.0)
                         logging.warning(f"Empty/incomplete NIM response (attempt {attempt}/{max_attempts}), key ...{api_key[-6:]}")
@@ -1331,7 +1277,7 @@ async def Gemini_API_ASYNC_Live_And_Working(promptMsg, Gemini_Token=GEMINI_TOKEN
         return ""
 
 # async def Gemini_API_WAIT_AND_HOLD(promptMsg, Gemini_Token="YOUR_TOKEN", timeout_limit=60):
-async def Gemini_API_ASYNC(promptMsg, Gemini_Token=GEMINI_TOKEN, timeout_limit=60, session: aiohttp.ClientSession = None, max_retries: int = 4):
+async def Gemini_API_ASYNC(promptMsg, Gemini_Token=GEMINI_TOKEN, timeout_limit=60, session: aiohttp.ClientSession = None):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key={Gemini_Token}"
 
     formData = {
@@ -1359,47 +1305,29 @@ async def Gemini_API_ASYNC(promptMsg, Gemini_Token=GEMINI_TOKEN, timeout_limit=6
         active_sess = aiohttp.ClientSession(timeout=timeout)
         close_sess = True
     try:
-        for attempt in range(1, max_retries + 1):
-            try:
-                async with active_sess.post(url, headers=headers, json=formData, timeout=timeout) as response:
-                    if response.status == 200:
-                        json_res = await response.json()
+        async with active_sess.post(url, headers=headers, json=formData, timeout=timeout) as response:
+                if response.status == 200:
+                    json_res = await response.json()
 
-                        resultMap["output"]    = json_res.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-                        resultMap["input_Token"]    = json_res.get("usageMetadata", {}).get("promptTokenCount", "")
-                        resultMap["thinking_Token"]    = json_res.get("usageMetadata", {}).get("thoughtsTokenCount", "")
-                        resultMap["cached_Token"]    = json_res.get("usageMetadata", {}).get("cachedContentTokenCount", "")
-                        resultMap["output_Token"]    = json_res.get("usageMetadata", {}).get("candidatesTokenCount", "")
-                        resultMap["total_Token"]    = json_res.get("usageMetadata", {}).get("totalTokenCount", "")
-                        resultMap["model"]    = json_res.get("modelVersion", "")
+                    resultMap["output"]    = json_res.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                    resultMap["input_Token"]    = json_res.get("usageMetadata", {}).get("promptTokenCount", "")
+                    resultMap["thinking_Token"]    = json_res.get("usageMetadata", {}).get("thoughtsTokenCount", "")
+                    resultMap["cached_Token"]    = json_res.get("usageMetadata", {}).get("cachedContentTokenCount", "")
+                    resultMap["output_Token"]    = json_res.get("usageMetadata", {}).get("candidatesTokenCount", "")
+                    resultMap["total_Token"]    = json_res.get("usageMetadata", {}).get("totalTokenCount", "")
+                    resultMap["model"]    = json_res.get("modelVersion", "")
 
-                        return resultMap
-                    elif response.status in (429, 500, 502, 503, 504):
-                        err_text = await response.text()
-                        if attempt < max_retries:
-                            backoff = min(15.0, (2 ** attempt) + random.uniform(0.5, 1.5))
-                            logging.warning(f"⚠️ Gemini API HTTP {response.status} (attempt {attempt}/{max_retries}). Retrying in {backoff:.1f}s... Details: {err_text[:120]}")
-                            await asyncio.sleep(backoff)
-                            continue
-                        logging.error(f"❌ Gemini API transient error exhausted {max_retries} retries: HTTP {response.status} - {err_text[:200]}")
-                        return resultMap
-                    else:
-                        err_text = await response.text()
-                        logging.error(f"❌ Gemini API Non-Retryable Error HTTP {response.status}: {err_text[:200]}")
-                        return resultMap
+                    return resultMap #json_res.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                else:
+                    print(f"? Call Error: {await response.text()}")
+                    return resultMap #""
 
-            except (aiohttp.ClientError, asyncio.TimeoutError) as net_err:
-                if attempt < max_retries:
-                    backoff = min(10.0, (1.5 ** attempt) + random.uniform(0.5, 1.5))
-                    logging.warning(f"⚠️ Gemini API network error ({net_err}). Retrying in {backoff:.1f}s (attempt {attempt}/{max_retries})...")
-                    await asyncio.sleep(backoff)
-                    continue
-                logging.error(f"❌ Gemini API network error exhausted {max_retries} retries: {net_err}")
-                return resultMap
-            except Exception as e:
-                logging.error(f"❌ Unexpected error in Gemini API call: {e}")
-                return resultMap
 
+    except asyncio.TimeoutError:
+        print(f"The process was held for {timeout_limit}s but the API timed out.")
+        return resultMap
+    except Exception as e:
+        print(f"Unexpected error: {e}")
         return resultMap
     finally:
         if close_sess:
@@ -2462,7 +2390,7 @@ def get_api_result(payload=None, api_url="https://platform.tracxn.com/api/2.2/do
             return {'error': 'Missing Tracxn token'}
 
         headers = {
-            "X-Request-Source": "vishnu.bhagirathan@tracxn.com | Python | Domain Search/Ingestion | Discovery Engine 5",
+            "X-Request-Source": "vishnu.bhagirathan@tracxn.com | Python | Domain Search/Ingestion | Discovery-Engine",
             "accessToken": tok,
             "cache-control": "no-cache",
             "Content-Type": "application/json"
@@ -2536,7 +2464,7 @@ async def get_api_result_async(payload=None, api_url="https://platform.tracxn.co
                 return {'error': 'Missing Tracxn token'}
 
             headers = {
-                "X-Request-Source": "vishnu.bhagirathan@tracxn.com | Python | Domain Search/Ingestion | Discovery Engine 5",
+                "X-Request-Source": "vishnu.bhagirathan@tracxn.com | Python | Domain Search/Ingestion | Discovery-Engine",
                 "accessToken": tok,
                 "cache-control": "no-cache",
                 "Content-Type": "application/json"
@@ -3125,7 +3053,7 @@ async def Change_Domain_Funnel_Status_async(domainProfileId, currentfunnelID, fi
 def Change_Domain_Funnel_Moved_Out(domainProfileId, currentfunnelID, filterGroupId, filterId, dest_Funnel, comments, token=None):
     tok = _resolve_tracxn_sync_token(token)
     url = "https://platform.tracxn.com/data/funnel-action/move"
-    headers = {"accessToken": tok, "Content-Type": 'application/json', "X-Request-Source": 'vishnu.bhagirathan@tracxn.com | Python | Funnel Movement | Discovery Engine 5'}
+    headers = {"accessToken": tok, "Content-Type": 'application/json', "X-Request-Source": 'vishnu.bhagirathan@tracxn.com | Python | Funnel Movement | Discovery-Engine'}
     data = {
         "funnelId": currentfunnelID,
         "domainProfileId": domainProfileId,
@@ -3173,7 +3101,7 @@ async def Change_Domain_Funnel_Moved_Out_async(domainProfileId, currentfunnelID,
     headers = {
         "accessToken": tok,
         "Content-Type": "application/json",
-        "X-Request-Source": "vishnu.bhagirathan@tracxn.com | Python | Funnel Movement | Discovery Engine 5"
+        "X-Request-Source": "vishnu.bhagirathan@tracxn.com | Python | Funnel Movement | Discovery-Engine"
     }
     data = {
         "funnelId": currentfunnelID,
@@ -3789,17 +3717,7 @@ except Exception as _e:
 
 
 
-async def Extract_AI_Engine_Output(
-    row, raw_data_beat_soup, SHEET_ID, EXTRACTING_SHEET_NAME,
-    cache_id_IF_Prediction, token_IF_Prediction, date_IF_Prediction, status_IF_Prediction, exp_date_IF_Prediction,
-    config_funnel_prompt, config_funnel_id_prompt, config_funnel_name_prompt,
-    config_funnel_name_Feed_Cached_prompt, config_funnel_name_Feed_Cached_API_Token,
-    config_funnel_name_Feed_Cached_Model, config_funnel_name_Feed_Cached_Gen_Date,
-    config_funnel_name_Feed_Cached_Final_Status, token_rotator,
-    mode="full", session=None, precomputed_summary=None,
-    token_rotator_if=None, skip_movement=False,
-    token_rotator_feed=None
-):
+async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_SHEET_NAME,cache_id_IF_Prediction,token_IF_Prediction,date_IF_Prediction,status_IF_Prediction,exp_date_IF_Prediction,  config_funnel_prompt,config_funnel_id_prompt,config_funnel_name_prompt,config_funnel_name_Feed_Cached_prompt,config_funnel_name_Feed_Cached_API_Token,config_funnel_name_Feed_Cached_Model,config_funnel_name_Feed_Cached_Gen_Date,config_funnel_name_Feed_Cached_Final_Status,token_rotator,mode="full",session=None,precomputed_summary=None):
 
     start_time = datetime.datetime.now()
     today_date = datetime.datetime.now()
@@ -4039,27 +3957,57 @@ async def Extract_AI_Engine_Output(
             input_data_for_if = Utility_Replace_Response(domain, input_data_for_if, replacable_char_Domain)
 
             try:
-                # NIM-Only Industry Funnel Prediction via nvidia/nemotron-3.5-super-vl-120b-a12b
-                # Uses dedicated IF key manager (token_rotator_if), retries within NIM pool on 429/timeouts, ZERO Gemini fallback
-                rotator_if = token_rotator_if or token_rotator
-                nim_if_raw = await Nvidia_API_ASYNC(
-                    input_data_for_if,
-                    token_rotator=rotator_if,
-                    max_attempts=5,
-                    session=session,
-                    is_classification=True,
-                    max_tokens=1000,
-                    model=Nvidia_IF_Model,
-                )
-                if isinstance(nim_if_raw, dict):
-                    output_data_if = nim_if_raw.get("output", "")
-                else:
-                    output_data_if = str(nim_if_raw or "").strip()
-                logging.info(f"NIM Super-VL-120B IF prediction raw output for {domain}: '{output_data_if}'")
-                output_data_if_llm_model = Nvidia_IF_Model
+                try:
+                    output_data_summery  = "Domain URL : " + domain + "\n" + "\n" + "Company Description: " + "\n" + output_data_summery
+                    
+                    # output_data_if = await Gemini_API_WITH_CACHE Gemini_API_ASYNC(input_data_for_if)
+                    logging.debug(f"IF Prediction cache check for {domain}: token_match={GEMINI_TOKEN == token_IF_Prediction}")
+
+                    current_valid_dates = get_valid_dates()
+                    use_cache = (
+                        GEMINI_TOKEN == token_IF_Prediction 
+                        and clean_date(date_IF_Prediction) in current_valid_dates 
+                        and status_IF_Prediction in ("Sucess", "Success")
+                        and cache_id_IF_Prediction
+                    )
+                    if use_cache:
+                        try:
+                            output_data_if = await Gemini_API_WITH_CACHE(output_data_summery, GEMINI_TOKEN, cache_id_IF_Prediction, session=session)
+                        except Exception as e_cache:
+                            logging.warning(f"⚠️ IF Prediction Cache failed ({e_cache}). Seamlessly falling back to direct Gemini_API_ASYNC for {domain}...")
+                            output_data_if = await Gemini_API_ASYNC(input_data_for_if, GEMINI_TOKEN, session=session)
+                    else:
+                        output_data_if = await Gemini_API_ASYNC(input_data_for_if, GEMINI_TOKEN, session=session)
+
+                    if isinstance(output_data_if, dict) and not output_data_if.get("output"):
+                        logging.warning(f"⚠️ IF Prediction output empty. Retrying direct Gemini_API_ASYNC for {domain}...")
+                        output_data_if = await Gemini_API_ASYNC(input_data_for_if, GEMINI_TOKEN, session=session)
+
+                    # output_data_if = await Gemini_API_WITH_CACHE(output_data_summery,GEMINI_TOKEN,cache_id_IF_Prediction)
+                    
+                    if isinstance(output_data_if, dict):
+                        output_data_if_input_Token = output_data_if.get("input_Token","")
+                        output_data_if_thought_Token = output_data_if.get("thinking_Token","")
+                        output_data_if_cache_Token = output_data_if.get("cached_Token","")
+                        output_data_if_output_Token = output_data_if.get("output_Token","")
+                        output_data_if_total_Token = output_data_if.get("total_Token","")
+                        output_data_if_llm_model = output_data_if.get("model","")
+                        output_data_if = output_data_if.get("output","")
+                    else:
+                        output_data_if = ""
+
+                except Exception as e:
+                    logging.error(f"Gemini API (IF) failed: {e}")
+                    output_data_if = ""
+                    output_data_if_input_Token = ""
+                    output_data_if_thought_Token = ""
+                    output_data_if_cache_Token = ""
+                    output_data_if_output_Token = ""
+                    output_data_if_total_Token = ""
+                    output_data_if_llm_model = ""
+
             except Exception as error:
-                logging.error(f"Issue during NIM IF Prediction for domain {domain}: {error}")
-                output_data_if = ""
+                logging.error(f"Issue is coming with this IF Prediction result: {error}")
 
             # logging.info(f"Second Gemini Result OUTPUT IF - {output_data_if}")
 
@@ -4286,72 +4234,43 @@ async def Extract_AI_Engine_Output(
         
         try:
             try:
-                output_data_feed = ""
-                if Nvidia_Feed_Model:
-                    rotator_feed = token_rotator_feed or token_rotator_if or token_rotator
-                    nim_feed_raw = await Nvidia_API_ASYNC(
-                        input_data_for_feed,
-                        token_rotator=rotator_feed,
-                        max_attempts=5,
-                        session=session,
-                        is_classification=True,
-                        max_tokens=1000,
-                        model=Nvidia_Feed_Model,
-                        system_instruction=(
-                            "You are an expert market research analyst. "
-                            "Classify the company into the predefined feed serial number from the prompt. "
-                            "Do not repeat or echo the prompt text. "
-                            "Provide concise, direct reasoning comparing candidate feeds against the company description, then conclude and output strictly the Serial Number of the feed (e.g. \"1\")."
-                        ),
-                    )
-                    if isinstance(nim_feed_raw, dict):
-                        output_data_feed = nim_feed_raw.get("output", "")
-                    else:
-                        output_data_feed = str(nim_feed_raw or "").strip()
-                    if output_data_feed:
-                        logging.info(f"NIM {Nvidia_Feed_Model} Feed prediction raw output for {domain}: '{output_data_feed}'")
-                        output_data_feed_llm_model = Nvidia_Feed_Model
+                # output_data_feed = Gemini_API(input_data_for_feed)
+                current_valid_dates = get_valid_dates()
+                use_feed_cache = (
+                    GEMINI_TOKEN == token_for_feed_cache_id 
+                    and clean_date(date_prompt_for_feed_cache_id) in current_valid_dates 
+                    and status_for_feed_cache_id in ("Sucess", "Success")
+                    and base_prompt_for_feed_cache_id
+                )
+                if use_feed_cache:
+                    try:
+                        output_data_feed = await Gemini_API_WITH_CACHE(input_sumry_for_feed, GEMINI_TOKEN, base_prompt_for_feed_cache_id, session=session)
+                    except Exception as e_fcache:
+                        logging.warning(f"⚠️ Feed Prediction Cache failed ({e_fcache}). Seamlessly falling back to direct Gemini_API_ASYNC for {domain}...")
+                        output_data_feed = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
+                else:
+                    output_data_feed = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
 
-                if not output_data_feed:
-                    if Nvidia_Feed_Model:
-                        logging.warning(f"⚠️ NIM Feed Prediction ({Nvidia_Feed_Model}) returned empty for {domain}. Seamlessly falling back to Gemini API...")
-                    current_valid_dates = get_valid_dates()
-                    use_feed_cache = (
-                        GEMINI_TOKEN == token_for_feed_cache_id 
-                        and clean_date(date_prompt_for_feed_cache_id) in current_valid_dates 
-                        and status_for_feed_cache_id in ("Sucess", "Success")
-                        and base_prompt_for_feed_cache_id
-                    )
-                    gem_res = None
-                    if use_feed_cache:
-                        try:
-                            gem_res = await Gemini_API_WITH_CACHE(input_sumry_for_feed, GEMINI_TOKEN, base_prompt_for_feed_cache_id, session=session)
-                        except Exception as e_fcache:
-                            logging.warning(f"⚠️ Feed Prediction Cache failed ({e_fcache}). Seamlessly falling back to direct Gemini_API_ASYNC for {domain}...")
-                            gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
-                    else:
-                        gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
+                if isinstance(output_data_feed, dict) and not output_data_feed.get("output"):
+                    logging.warning(f"⚠️ Feed Prediction output empty. Retrying direct Gemini_API_ASYNC for {domain}...")
+                    output_data_feed = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
 
-                    if isinstance(gem_res, dict) and not gem_res.get("output"):
-                        logging.warning(f"⚠️ Feed Prediction output empty. Retrying direct Gemini_API_ASYNC for {domain}...")
-                        gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
-
-                    if isinstance(gem_res, dict):
-                        output_data_feed_input_Token = gem_res.get("input_Token","")
-                        output_data_feed_thought_Token = gem_res.get("thinking_Token","")
-                        output_data_feed_cache_Token = gem_res.get("cached_Token","")
-                        output_data_feed_output_Token = gem_res.get("output_Token","")
-                        output_data_feed_total_Token = gem_res.get("total_Token","")
-                        output_data_feed_llm_model = gem_res.get("model","")
-                        output_data_feed = gem_res.get("output","")
-                    else:
-                        output_data_feed = str(gem_res or "").strip()
+                if isinstance(output_data_feed, dict):
+                    output_data_feed_input_Token = output_data_feed.get("input_Token","")
+                    output_data_feed_thought_Token = output_data_feed.get("thinking_Token","")
+                    output_data_feed_cache_Token = output_data_feed.get("cached_Token","")
+                    output_data_feed_output_Token = output_data_feed.get("output_Token","")
+                    output_data_feed_total_Token = output_data_feed.get("total_Token","")
+                    output_data_feed_llm_model = output_data_feed.get("model","")
+                    output_data_feed = output_data_feed.get("output","")
+                else:
+                    output_data_feed = ""
 
                 print("output_data_feed - ")
                 print(output_data_feed)
 
             except Exception as e:
-                logging.error(f"Prediction API (Feed) failed: {e}")
+                logging.error(f"Gemini API (Feed) failed: {e}")
                 output_data_feed = ""
                 output_data_feed_input_Token = ""
                 output_data_feed_thought_Token = ""
@@ -4361,7 +4280,7 @@ async def Extract_AI_Engine_Output(
                 output_data_feed_llm_model = ""
 
         except Exception as error:
-            logging.error(f"Issue is coming with this Feed Prediction result: {error}")
+            logging.error(f"Issue is coming with this IF Prediction result: {error}")
 
     # logging.info(f"Fourth Gemini Result Feed - {output_data_feed}")
 
@@ -4441,9 +4360,7 @@ async def Extract_AI_Engine_Output(
 
     #********************************************* Write API - Industry Funnel ************************************************
 
-    if skip_movement:
-        logging.info(f"🛡️ [Skip Movement Flag] Bypassing Tracxn Movement write API for {domain}.")
-    elif mode not in ("phase2", "phase3"):
+    if mode not in ("phase2", "phase3"):
         if 'TRACXN_CLIENT' in globals() and TRACXN_CLIENT is not None:
             token = await TRACXN_CLIENT._acquire_token()
         elif 'TRACXN_KEY_MANAGER' in globals() and TRACXN_KEY_MANAGER is not None:
@@ -4591,10 +4508,7 @@ async def Integrated_Process_domain(
     created_timestamp=None,
     mode="full",
     write_to_sheet=True,
-    precomputed_summary=None,
-    token_rotator_if=None,
-    skip_movement=False,
-    token_rotator_feed=None,
+    precomputed_summary=None
 ):
     async with semaphore:
         try:
@@ -4865,13 +4779,10 @@ async def Integrated_Process_domain(
                 config_funnel_id_prompt, config_funnel_name_prompt,
                 config_funnel_name_Feed_Cached_prompt, config_funnel_name_Feed_Cached_API_Token,
                 config_funnel_name_Feed_Cached_Model, config_funnel_name_Feed_Cached_Gen_Date,
-                config_funnel_name_Feed_Cached_Final_Status, token_rotator,
+                config_funnel_name_Feed_Cached_Final_Status,token_rotator,
                 mode=mode,
                 session=session,
-                precomputed_summary=precomputed_summary,
-                token_rotator_if=token_rotator_if,
-                skip_movement=skip_movement,
-                token_rotator_feed=token_rotator_feed,
+                precomputed_summary=precomputed_summary
             )
 
             # Unpack AI Engine Outputs (Col AN receives summary_status, Col AO receives output_data_summery)
@@ -5148,10 +5059,6 @@ async def reconcile_existing_tech_crawler_jobs(
 
     if not candidates:
         return []
-
-    pre_tc_scraped = sum(1 for r in rows if (len(r) > 23 and safe_str(r[23]).strip().upper() == "SUCCESS") or (len(r) > 29 and safe_str(r[29]).strip()))
-    pre_tc_failed = sum(1 for r in rows if len(r) > 23 and safe_str(r[23]).strip().upper() in ("FAILED", "DEAD", "NO_CONTENT", "HTTP_404", "TIMEOUT"))
-    pre_tc_completed = min(len(rows), pre_tc_scraped + pre_tc_failed)
 
     total_candidates = len(candidates)
     logging.info(f"🔄 Startup Sweep: Reconciling {total_candidates} pending Tech Crawler jobs in batches of {batch_size}...")
@@ -5801,28 +5708,16 @@ async def Integrated_Extract_domains(
 
         writer_task = asyncio.create_task(sheet_writer_worker())
 
-        # Decoupled SEDA Architecture with NIM Key Allocation:
-        # If Nvidia_Feed_Model is active, 3-way equal split (Summary / IF / Feed).
-        # Otherwise 60/40 split between Summary and IF.
-        raw_keys = token_rotator.keys if token_rotator else list(NIM_HARDCODED_KEYS)
-        if Nvidia_Feed_Model:
-            summary_keys, if_keys, feed_keys = split_nim_keys_for_3_stages(raw_keys)
-            feed_rotator = NIMKeyManager(feed_keys)
-        else:
-            summary_keys, if_keys = split_nim_keys_for_stages(raw_keys, summary_ratio=0.6)
-            feed_rotator = None
-        summary_rotator = NIMKeyManager(summary_keys)
-        if_rotator = NIMKeyManager(if_keys)
-        logging.info(
-            f"⚡ [NIM Key Allocation] Stage 1 Summary Keys: {len(summary_keys)} | "
-            f"Stage 2 IF Prediction Keys: {len(if_keys)} | "
-            f"Stage 3 Feed Prediction Keys: {len(feed_rotator.keys) if feed_rotator else 0}"
-        )
-
-        default_nim_workers = max(2, len(summary_keys) * 2)
+        # Decoupled SEDA Two-Stage Architecture
+        # Stage 1: Fast Dedicated NIM Summarizer Producer Pool (2 in-flight requests per sharded key)
+        # Stage 2: High-Throughput Gemini Predictions & Tracxn Movements Consumer Pool
+        sharded_key_count = token_rotator.get_total_keys() if token_rotator else 17
+        default_nim_workers = max(2, sharded_key_count * 2)
         num_nim_workers = min(int(os.getenv("MAX_NIM_WORKERS", str(default_nim_workers))), max(1, len(pf_data)))
         
         # Dynamic Gemini Downstream Concurrency:
+        # Each NIM summary takes ~2s while Gemini downstream takes ~4s (IF + Feed calls).
+        # Downstream concurrency dynamically scales to 2x NIM workers to match throughput when NIM keys change.
         max_gemini_allowed = int(os.getenv("MAX_GEMINI_WORKERS", "50"))
         num_downstream_workers = calculate_dynamic_downstream_workers(
             num_nim_workers=num_nim_workers,
@@ -6029,12 +5924,10 @@ async def Integrated_Extract_domains(
                                 config_funnel_name_Feed_Cached_Model,
                                 config_funnel_name_Feed_Cached_Gen_Date,
                                 config_funnel_name_Feed_Cached_Final_Status,
-                                summary_rotator,
+                                token_rotator,
                                 mode=stage1_mode,
                                 write_to_sheet=False,
                                 precomputed_summary=None,
-                                token_rotator_if=if_rotator,
-                                token_rotator_feed=feed_rotator,
                             )
                         finally:
                             if is_wf_run and norm_d:
@@ -6180,12 +6073,10 @@ async def Integrated_Extract_domains(
                             config_funnel_name_Feed_Cached_Model,
                             config_funnel_name_Feed_Cached_Gen_Date,
                             config_funnel_name_Feed_Cached_Final_Status,
-                            summary_rotator,
+                            token_rotator,
                             mode="full",
                             write_to_sheet=False,
                             precomputed_summary=precomputed_sum,
-                            token_rotator_if=if_rotator,
-                            token_rotator_feed=feed_rotator,
                         )
 
                         if isinstance(full_res, Exception) or full_res is None:
@@ -6664,9 +6555,7 @@ async def Integrated_Extract_domains(
                                 config_funnel_name_Feed_Cached_Final_Status,
                                 token_rotator,
                                 created_timestamp=c_ts,
-                                mode=mode,
-                                token_rotator_if=if_rotator,
-                                token_rotator_feed=feed_rotator,
+                                mode=mode
                             )
                             processed += 1
                             success_count += 1

@@ -274,7 +274,7 @@ if [[ "${FLEET_SHEETS:-4}" == "1" ]]; then
     PORTS=(${SHEET1_PORT:-8769})
     NAMES=("discovery-cf1")
     TITLES=("CF-1")
-    SHEET_IDS=("${SHEET1_ID:-${CF_SHEET_ID:-1XT_GlvBf2BGO4cEiskpUsK2Fzc5PzB-tcRHFMubDXbk}}")
+    SHEET_IDS=("${SHEET1_ID:-${CF_SHEET_ID:-1UX93IIAloSeGB-pIedxQnHZgR-aCQRtGLqCmq-QsXiA}}")
 fi
 
 if [[ "$HOSTNAME_LOWER" == *"9048"* || "$HOSTNAME_LOWER" == *"048"* || "$USER_LOWER" == *"9048"* || "$USER_LOWER" == *"048"* || "${FLEET_HOST_ID:-}" == "9048" ]]; then
