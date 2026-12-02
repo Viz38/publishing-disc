@@ -64,12 +64,18 @@ INVALID_SR_VALUES = {"", "NO_DATA", "PARKED_LLM", "FAILED", "NONE", "NULL"}
 
 
 def prep_summary_input(domain: str, nim_summary: str) -> str:
-    """Builds Col AK (Industry Prediction Summary Input) from Col AJ (NIM Summary)."""
+    """Builds Col AK (Industry Prediction Summary Input) from Col AJ (NIM Summary) without duplicating prefixes."""
     summary_clean = str(nim_summary or "").strip()
     if not summary_clean:
         return ""
+    summary_clean = re.sub(
+        r"^(?:Domain URL\s*:[^\n]*\n+Company Description\s*:\s*\n*)+",
+        "",
+        summary_clean,
+        flags=re.IGNORECASE,
+    ).strip()
     dom_clean = str(domain or "").strip()
-    if dom_clean and not summary_clean.lower().startswith("domain url"):
+    if dom_clean:
         return f"Domain URL : {dom_clean}\n\nCompany Description: \n{summary_clean}"
     return summary_clean
 
