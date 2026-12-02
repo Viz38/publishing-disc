@@ -1,6 +1,17 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-02] Fix macOS certifi SSL Verification for aiohttp Gemini & Tracxn Sessions
+Files changed:
+- `common/pipeline_engine.py`:
+  - Configured `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` from `certifi.where()` when available and updated `get_nim_ssl_context()` to load `certifi.where()`.
+  - Passed `ssl=get_nim_ssl_context()` to `aiohttp.TCPConnector` instances and standalone `Gemini_API_ASYNC` / `Gemini_API_WITH_CACHE` sessions so macOS Python 3.13 runtimes verify `generativelanguage.googleapis.com` certificates without `SSLCertVerificationError`.
+Reason:
+macOS Python 3.13 `aiohttp` sessions failed with `SSLCertVerificationError: unable to get local issuer certificate` on all Gemini API calls (`SD/LD`, `IF`, `Feed`), blocking Stage 2 predictions after NIM summaries succeeded.
+Related tests:
+- `Temp_Test/test_operations_sr_integration.py`
+- `Temp_Test/test_full_webpage_scraping.py`
+
 ## [2026-12-02] Enable Full-Webpage (Multi-Page) Scraping for Waterfall & Tech Crawler on Operations
 Files changed:
 - `common/waterfall_scraper.py`:

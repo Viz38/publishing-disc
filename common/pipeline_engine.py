@@ -98,6 +98,12 @@ import concurrent.futures
 import requests
 from multiprocessing import Pool, TimeoutError
 import os
+try:
+    import certifi
+    os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+    os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())
+except ImportError:
+    certifi = None
 import datetime
 try:
     import zoneinfo
@@ -975,6 +981,8 @@ def Mark_Error_Domains(Raw_Data):
 
 def get_nim_ssl_context() -> ssl.SSLContext:
     try:
+        if certifi is not None:
+            return ssl.create_default_context(cafile=certifi.where())
         ctx = ssl.create_default_context()
         return ctx
     except Exception:
@@ -1323,7 +1331,7 @@ async def Gemini_API_ASYNC(promptMsg, Gemini_Token=GEMINI_TOKEN, timeout_limit=6
     close_sess = False
     active_sess = session
     if active_sess is None:
-        active_sess = aiohttp.ClientSession(timeout=timeout)
+        active_sess = aiohttp.ClientSession(timeout=timeout, connector=aiohttp.TCPConnector(ssl=get_nim_ssl_context()))
         close_sess = True
     try:
         async with active_sess.post(url, headers=headers, json=formData, timeout=timeout) as response:
@@ -1390,7 +1398,7 @@ async def Gemini_API_WITH_CACHE(user_input_msg, Gemini_Token, cache_name, timeou
     close_sess = False
     active_sess = session
     if active_sess is None:
-        active_sess = aiohttp.ClientSession(timeout=timeout)
+        active_sess = aiohttp.ClientSession(timeout=timeout, connector=aiohttp.TCPConnector(ssl=get_nim_ssl_context()))
         close_sess = True
     try:
         for attempt in range(1, max_retries + 1):
@@ -5696,7 +5704,8 @@ async def Integrated_Extract_domains(
     connector = aiohttp.TCPConnector(
         limit=100,
         limit_per_host=30,
-        ttl_dns_cache=300
+        ttl_dns_cache=300,
+        ssl=get_nim_ssl_context(),
     )
     FLUSH_FILE = os.path.join(os.path.dirname(__file__), ".flush_requested")
     async with aiohttp.ClientSession(headers=mainheaders, connector=connector) as session:
@@ -6865,7 +6874,8 @@ async def Process_Review_Caller(client, mainheaders, SHEET_ID, EXTRACTING_SHEET_
     connector = aiohttp.TCPConnector(
         limit=100,
         limit_per_host=25,
-        ttl_dns_cache=300
+        ttl_dns_cache=300,
+        ssl=get_nim_ssl_context(),
     )
     async with aiohttp.ClientSession(headers=mainheaders, connector=connector) as session:
         for batch_index, batch in enumerate(domains_batches):
@@ -6992,7 +7002,7 @@ async def Execute_Phase4_Ingestion_Write_APIs(client, mainheaders, SHEET_ID, EXT
         tracxn_count=base_tracxn
     )
 
-    connector = aiohttp.TCPConnector(limit=100, limit_per_host=25, ttl_dns_cache=300)
+    connector = aiohttp.TCPConnector(limit=100, limit_per_host=25, ttl_dns_cache=300, ssl=get_nim_ssl_context())
     async with aiohttp.ClientSession(headers=mainheaders, connector=connector) as session:
         for b_idx, batch in enumerate(batches):
             if is_5am_ist_cutoff():
