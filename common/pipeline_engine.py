@@ -73,6 +73,7 @@ from common.sr_integration import (
     merge_sr_and_discovery_hashtags,
     is_operations_row_eligible_for_cpt,
     sync_sr_profile_descriptions_async,
+    load_consolidated_prompts,
 )
 
 import asyncio
@@ -2020,6 +2021,27 @@ def Return_Base_Prompt_FunnelWise(client, funnel_id="", funnel_name=""):
             result_map["inputResult"] = funnel_name_prompt_map[funnel_name]
     except Exception as e:
         logging.warning(f"Failed to fetch funnel prompts from Config_Sheet_ID ({Config_Sheet_ID}): {e}")
+
+    # Overlay prompts from the consolidated prompt repository (1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k)
+    try:
+        consolidated = load_consolidated_prompts(gc)
+        disc_prompts = consolidated.get("discovery", {})
+        sum_p = disc_prompts.get("summarization", "")
+        val_p = disc_prompts.get("if_validation", "")
+        feed_map = disc_prompts.get("feed_by_industry", {})
+        for f_name, f_prompt in feed_map.items():
+            existing = list(result_map["FunnelNamePromptMap"].get(f_name, []))
+            while len(existing) < 6:
+                existing.append("")
+            if sum_p:
+                existing[3] = sum_p
+            if val_p:
+                existing[4] = val_p
+            if f_prompt:
+                existing[5] = f_prompt
+            result_map["FunnelNamePromptMap"][f_name] = existing
+    except Exception as ce:
+        logging.warning(f"Consolidated prompt overlay skipped: {ce}")
 
     return result_map
 

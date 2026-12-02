@@ -4,8 +4,10 @@ All notable changes to this project are documented here.
 ## [2026-12-02] Integrate SR Engine (SD/LD, Combined Hashtags & CPT Eligibility) into Operations Branch
 Files changed:
 - `common/sr_integration.py`:
+  - Migrated default prompt repository to `CONSOLIDATED_PROMPTS_SHEET_ID` (`1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`), adding `parse_consolidated_prompts()` and `load_consolidated_prompts()` for `'Discovery - Prompts'` and `'SR - Prompts'`.
   - Added 55-column Operations schema indices (`A`–`BC`), `prep_summary_input()` (Col `AK`), `extract_descriptions()`, `generate_sr_sd_ld_async()` (Col `AL` SD & Col `AM` LD using Col `AK` and Main Fleet Gemini API), `merge_sr_and_discovery_hashtags()` (Col `BB`), `is_operations_row_eligible_for_cpt()` (Col `BC` requiring `SD` & `LD` in addition to `CF->IF == DONE`, `IF->PF == DONE`, and Publishing Funnel), and `sync_sr_profile_descriptions_async()`.
 - `common/pipeline_engine.py`:
+  - Wired `load_consolidated_prompts()` overlay into `Return_Base_Prompt_FunnelWise()` on `Operations`.
   - Integrated Col `AK` prep, SR `SD`/`LD` generation (`AL`/`AM`), 55-column writeback (`AN`–`AY` Discovery predictions, `AZ` CF->IF, `BA` IF->PF, `BB` combined SR + Discovery hashtags, `BC` Eligible for CPT? `Yes`/`No`), and updated `is_row_tracxn_movement_completed()` for the 55-col Operations layout.
 - `Temp_Test/test_operations_sr_integration.py`:
   - Added unit tests covering Col `AK` prep, SD/LD extraction & generation, hashtag merging, CPT eligibility with SD/LD requirement, and 55-col movement completion.

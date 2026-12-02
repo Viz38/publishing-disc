@@ -43,9 +43,10 @@ OP_IDX_HASHTAGS_ADDED = 53      # BB: Hashtags Added
 OP_IDX_ELIGIBLE_CPT = 54        # BC: Eligible for CPT?
 
 DEFAULT_SR_PROMPTS_SHEET_ID = os.getenv(
-    "SR_PROMPTS_SHEET_ID",
-    "1N9GgEXIiR7QwEpzpJCvGbXlZ_kCgN9ev8fj0Ynv98MU",
+    "CONSOLIDATED_PROMPTS_SHEET_ID",
+    os.getenv("SR_PROMPTS_SHEET_ID", "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k"),
 )
+CONSOLIDATED_PROMPTS_SHEET_ID = DEFAULT_SR_PROMPTS_SHEET_ID
 
 _FALLBACK_SD_LD_PROMPT = (
     "You are a professional company profile writer for a business intelligence database.\n"
@@ -57,6 +58,7 @@ _FALLBACK_SD_LD_PROMPT = (
 )
 
 _CACHED_SD_LD_PROMPT: Optional[str] = None
+_CACHED_CONSOLIDATED_PROMPTS: Optional[Dict[str, Any]] = None
 
 INVALID_SR_VALUES = {"", "NO_DATA", "PARKED_LLM", "FAILED", "NONE", "NULL"}
 
@@ -188,22 +190,86 @@ def is_valid_sd_ld(sd: Any, ld: Any) -> bool:
     )
 
 
+def parse_consolidated_prompts(
+    discovery_rows: Sequence[Sequence[Any]],
+    sr_rows: Sequence[Sequence[Any]],
+) -> Dict[str, Any]:
+    """Parses 'Discovery - Prompts' and 'SR - Prompts' tab rows into a structured dict."""
+    result: Dict[str, Any] = {
+        "discovery": {
+            "summarization": "",
+            "industry_prediction": "",
+            "if_validation": "",
+            "feed_by_industry": {},
+        },
+        "sr": {},
+    }
+    for r in discovery_rows[1:] if discovery_rows else []:
+        if len(r) < 4:
+            continue
+        step = str(r[1] or "").strip().lower()
+        industry = str(r[2] or "").strip()
+        prompt = str(r[3] or "").strip()
+        if not prompt:
+            continue
+        if step == "summarization":
+            result["discovery"]["summarization"] = prompt
+        elif step == "industry prediction":
+            result["discovery"]["industry_prediction"] = prompt
+        elif step == "if validation":
+            result["discovery"]["if_validation"] = prompt
+        elif step == "feed prediction" and industry:
+            result["discovery"]["feed_by_industry"][industry] = prompt
+
+    for r in sr_rows[1:] if sr_rows else []:
+        if len(r) < 3:
+            continue
+        step = str(r[1] or "").strip()
+        prompt = str(r[2] or "").strip()
+        if step and prompt:
+            result["sr"][step] = prompt
+            if step.lower() == "gemini prompt sd ld":
+                result["sr"]["sd_ld"] = prompt
+
+    return result
+
+
+def load_consolidated_prompts(gc: Any = None, sheet_id: Optional[str] = None) -> Dict[str, Any]:
+    """Loads and caches Discovery & SR prompts from the consolidated prompt repository."""
+    global _CACHED_CONSOLIDATED_PROMPTS, _CACHED_SD_LD_PROMPT
+    if _CACHED_CONSOLIDATED_PROMPTS is not None:
+        return _CACHED_CONSOLIDATED_PROMPTS
+
+    sid = sheet_id or CONSOLIDATED_PROMPTS_SHEET_ID
+    if gc is None or not sid:
+        return {"discovery": {"summarization": "", "industry_prediction": "", "if_validation": "", "feed_by_industry": {}}, "sr": {}}
+
+    try:
+        sh = gc.open_by_key(sid)
+        disc_rows = sh.worksheet("Discovery - Prompts").get_all_values()
+        sr_rows = sh.worksheet("SR - Prompts").get_all_values()
+        parsed = parse_consolidated_prompts(disc_rows, sr_rows)
+        _CACHED_CONSOLIDATED_PROMPTS = parsed
+        if parsed["sr"].get("sd_ld"):
+            _CACHED_SD_LD_PROMPT = parsed["sr"]["sd_ld"]
+        return parsed
+    except Exception as e:
+        logger.warning(f"Could not load consolidated prompts from {sid}: {e}")
+        return {"discovery": {"summarization": "", "industry_prediction": "", "if_validation": "", "feed_by_industry": {}}, "sr": {}}
+
+
 def load_sr_sd_ld_prompt(gc: Any = None, prompts_sheet_id: Optional[str] = None) -> str:
-    """Loads SR SD/LD prompt (prompts[0]) from PROMPTS_SHEET_ID and caches in memory."""
+    """Loads SR SD/LD prompt from consolidated 'SR - Prompts' ('Gemini Prompt SD LD') and caches it."""
     global _CACHED_SD_LD_PROMPT
     if _CACHED_SD_LD_PROMPT:
         return _CACHED_SD_LD_PROMPT
 
-    sheet_id = prompts_sheet_id or DEFAULT_SR_PROMPTS_SHEET_ID
-    if gc is not None and sheet_id:
-        try:
-            ws = gc.open_by_key(sheet_id).worksheet("Prompts")
-            vals = ws.get_values()
-            if len(vals) > 1 and len(vals[1]) > 1 and str(vals[1][1]).strip():
-                _CACHED_SD_LD_PROMPT = str(vals[1][1]).strip()
-                return _CACHED_SD_LD_PROMPT
-        except Exception as e:
-            logger.warning(f"Could not load SR SD/LD prompt from {sheet_id}: {e}")
+    if gc is not None:
+        data = load_consolidated_prompts(gc, sheet_id=prompts_sheet_id)
+        sd_ld = data.get("sr", {}).get("sd_ld", "")
+        if sd_ld:
+            _CACHED_SD_LD_PROMPT = sd_ld
+            return _CACHED_SD_LD_PROMPT
 
     return _FALLBACK_SD_LD_PROMPT
 
