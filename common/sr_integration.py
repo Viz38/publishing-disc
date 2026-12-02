@@ -1,0 +1,361 @@
+"""
+SR Engine Integration Module for Operations Branch (55-Column Schema: Cols A-BC).
+
+Ports Short Description (SD) & Long Description (LD) generation, parsing,
+Tracxn profile description/hashtag syncing, and Operations CPT eligibility
+from publishing-sr into Discovery Engine while using Main Fleet Gemini models.
+"""
+
+import logging
+import os
+import re
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger("SRIntegration")
+
+# --- Operations 55-Column Schema Indices (0-based) ---
+OP_SCHEMA_COL_COUNT = 55  # Cols A (0) through BC (54)
+
+OP_IDX_DOMAIN = 0
+OP_IDX_PROFILE_ID = 10
+OP_IDX_HASHTAG_INPUT = 13
+OP_IDX_RAW_DATA = 29
+OP_IDX_NIM_STATUS = 34          # AI
+OP_IDX_NIM_SUMMARY = 35         # AJ
+OP_IDX_SUMMARY_INPUT = 36       # AK: Industry Prediction Summary Input
+OP_IDX_SD = 37                  # AL: SD
+OP_IDX_LD = 38                  # AM: LD
+OP_IDX_IF_NUM = 39              # AN: Industry Prediction (Industry Funnel Number)
+OP_IDX_IF_NAME = 40             # AO: Industry Prediction (Industry Funnel Name)
+OP_IDX_IF_ID = 41               # AP: Industry Funnel ID
+OP_IDX_IF_NAME_2 = 42           # AQ: Industry Funnel Name
+OP_IDX_IF_VALIDATION = 43       # AR: Flag - IF Verification
+OP_IDX_FEED_NUM = 44            # AS: Feed Prediction
+OP_IDX_FEED_NAME = 45           # AT: Feed Name
+OP_IDX_FEED_ID = 46             # AU: Feed ID
+OP_IDX_FEED_VERIFICATION = 47   # AV: Feed Verification (SR Prompts)
+OP_IDX_PUB_FUNNEL_NAME = 48     # AW: Publish Funnel Name
+OP_IDX_PUB_FUNNEL_ID = 49       # AX: Publish Funnel ID
+OP_IDX_FUNNEL_RECHECK = 50      # AY: Funnel Recheck
+OP_IDX_CF_IF_STATUS = 51        # AZ: CF->IF Movement
+OP_IDX_IF_PF_STATUS = 52        # BA: IF->PF Movement
+OP_IDX_HASHTAGS_ADDED = 53      # BB: Hashtags Added
+OP_IDX_ELIGIBLE_CPT = 54        # BC: Eligible for CPT?
+
+DEFAULT_SR_PROMPTS_SHEET_ID = os.getenv(
+    "SR_PROMPTS_SHEET_ID",
+    "1N9GgEXIiR7QwEpzpJCvGbXlZ_kCgN9ev8fj0Ynv98MU",
+)
+
+_FALLBACK_SD_LD_PROMPT = (
+    "You are a professional company profile writer for a business intelligence database.\n"
+    "Using ONLY the provided Company Description / Website Extraction, generate:\n"
+    "Short Description: <concise 8-12 word one-line summary of what the company does, no trailing period>\n"
+    "Long Description: <clear 2-4 sentence factual paragraph describing the company's products, services, and target market>\n\n"
+    "If the provided text lacks enough information, output strictly: Content insufficient for generating SD or LD.\n\n"
+    "Input:\nXX"
+)
+
+_CACHED_SD_LD_PROMPT: Optional[str] = None
+
+INVALID_SR_VALUES = {"", "NO_DATA", "PARKED_LLM", "FAILED", "NONE", "NULL"}
+
+
+def prep_summary_input(domain: str, nim_summary: str) -> str:
+    """Builds Col AK (Industry Prediction Summary Input) from Col AJ (NIM Summary)."""
+    summary_clean = str(nim_summary or "").strip()
+    if not summary_clean:
+        return ""
+    dom_clean = str(domain or "").strip()
+    if dom_clean and not summary_clean.lower().startswith("domain url"):
+        return f"Domain URL : {dom_clean}\n\nCompany Description: \n{summary_clean}"
+    return summary_clean
+
+
+def extract_descriptions(text: str) -> Tuple[str, str]:
+    """
+    Parses Short Description (SD) and Long Description (LD) from Gemini output.
+    Ported from publishing-sr/sr_common/utils.py.
+    """
+    if not text or len(text) < 10:
+        return "", ""
+
+    json_sd = re.search(
+        r'["\']\*?\*?(?:Short Description|SD)\*?\*?["\']:\s*["\'](.*?)["\']',
+        text,
+        re.IGNORECASE | re.DOTALL,
+    )
+    json_ld = re.search(
+        r'["\']\*?\*?(?:Long Description|LD)\*?\*?["\']:\s*["\'](.*?)["\']',
+        text,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if json_sd and json_ld:
+        sd, ld = json_sd.group(1).strip(), json_ld.group(1).strip()
+    else:
+        sd_matches = re.findall(
+            r'\*?\*?(?:Short Description|SD)\*?\*?:\*?\*?\s*(.*?)(?=\n\*?\*?(?:Long Description|LD)\*?\*?:|\n\n|\Z)',
+            text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        ld_matches = re.findall(
+            r'\*?\*?(?:Long Description|LD)\*?\*?:\*?\*?\s*(.*?)(?=\n\*?\*?(?:Short Description|SD)\*?\*?:|\Z)',
+            text,
+            re.IGNORECASE | re.DOTALL,
+        )
+
+        valid_sds = [
+            s.strip()
+            for s in sd_matches
+            if s.strip()
+            and not (
+                s.strip().startswith(("<", "["))
+                or any(
+                    ph in s.lower()
+                    for ph in (
+                        "[your",
+                        "<exactly",
+                        "<10-word",
+                        "do not end with a period",
+                        "high-performance vl3",
+                        "example output",
+                    )
+                )
+            )
+        ]
+        valid_lds = [
+            l.strip()
+            for l in ld_matches
+            if l.strip()
+            and not (
+                l.strip().startswith(("<", "["))
+                or any(
+                    ph in l.lower()
+                    for ph in (
+                        "[the exact same",
+                        "<maximum",
+                        "<same",
+                        "word for word",
+                        "high-performance vl3",
+                        "example output",
+                    )
+                )
+            )
+        ]
+
+        sd = valid_sds[-1] if valid_sds else ""
+        ld = valid_lds[-1] if valid_lds else ""
+
+    sd = " ".join(sd.split()).rstrip(".")
+    ld = " ".join(ld.split())
+
+    if sd and ld:
+        return sd, ld
+
+    text_lower = text.strip().lower()
+    if "content insufficient for generating sd or ld" in text_lower[-500:]:
+        return "NO_DATA", "NO_DATA"
+
+    refusal_signals = (
+        "i cannot",
+        "not available",
+        "no information",
+        "insufficient data",
+        "cannot provide",
+        "don't have access",
+        "does not contain",
+    )
+    if any(sig in text_lower[-300:] for sig in refusal_signals):
+        return "NO_DATA", "NO_DATA"
+
+    if "parked" in text_lower[-500:] and any(
+        w in text_lower[-500:] for w in ("domain", "site", "page")
+    ):
+        return "PARKED_LLM", "PARKED_LLM"
+
+    return sd, ld
+
+
+def is_valid_sd_ld(sd: Any, ld: Any) -> bool:
+    """Returns True if both SD and LD are non-empty and not terminal refusal tokens."""
+    sd_s = str(sd or "").strip()
+    ld_s = str(ld or "").strip()
+    return (
+        bool(sd_s)
+        and bool(ld_s)
+        and sd_s.upper() not in INVALID_SR_VALUES
+        and ld_s.upper() not in INVALID_SR_VALUES
+    )
+
+
+def load_sr_sd_ld_prompt(gc: Any = None, prompts_sheet_id: Optional[str] = None) -> str:
+    """Loads SR SD/LD prompt (prompts[0]) from PROMPTS_SHEET_ID and caches in memory."""
+    global _CACHED_SD_LD_PROMPT
+    if _CACHED_SD_LD_PROMPT:
+        return _CACHED_SD_LD_PROMPT
+
+    sheet_id = prompts_sheet_id or DEFAULT_SR_PROMPTS_SHEET_ID
+    if gc is not None and sheet_id:
+        try:
+            ws = gc.open_by_key(sheet_id).worksheet("Prompts")
+            vals = ws.get_values()
+            if len(vals) > 1 and len(vals[1]) > 1 and str(vals[1][1]).strip():
+                _CACHED_SD_LD_PROMPT = str(vals[1][1]).strip()
+                return _CACHED_SD_LD_PROMPT
+        except Exception as e:
+            logger.warning(f"Could not load SR SD/LD prompt from {sheet_id}: {e}")
+
+    return _FALLBACK_SD_LD_PROMPT
+
+
+async def generate_sr_sd_ld_async(
+    domain: str,
+    col_ak_input: str,
+    gemini_fn: Callable[..., Any],
+    gemini_token: str = "",
+    prompt_template: Optional[str] = None,
+    session: Any = None,
+) -> Tuple[str, str]:
+    """
+    Generates SR Short Description (SD) and Long Description (LD) using Col AK
+    (`Industry Prediction Summary Input`) and Main Fleet Gemini API.
+    """
+    content = str(col_ak_input or "").strip()
+    if not content:
+        return "", ""
+
+    tpl = prompt_template or _CACHED_SD_LD_PROMPT or _FALLBACK_SD_LD_PROMPT
+    if "XX" in tpl:
+        prompt_msg = tpl.replace("XX", content)
+    else:
+        prompt_msg = f"{tpl}\n\n{content}"
+
+    try:
+        res = await gemini_fn(prompt_msg, gemini_token, session=session)
+        raw_text = res.get("output", "") if isinstance(res, dict) else str(res or "")
+        return extract_descriptions(raw_text)
+    except Exception as e:
+        logger.error(f"SR SD/LD Gemini generation failed for {domain}: {e}")
+        return "", ""
+
+
+def merge_sr_and_discovery_hashtags(
+    existing_hashtags: Sequence[str],
+    sd: str,
+    ld: str,
+    cf_if_status: str,
+    if_pf_status: str,
+    tag_status_if: str = "",
+    tag_status_pf: str = "",
+    tag_status_discovery: str = "",
+    is_low_webscrap: bool = False,
+    is_incorrect_pred: bool = False,
+) -> List[str]:
+    """
+    Combines SR and Discovery hashtags into a deduplicated ordered list for Col BB.
+    Applies all existing Discovery hashtag conditions plus SR SD/LD tags.
+    """
+    seen = set()
+    merged: List[str] = []
+
+    def _add(tag: str) -> None:
+        t = str(tag or "").strip()
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            merged.append(t)
+
+    for t in existing_hashtags or []:
+        _add(t)
+
+    valid_sr = is_valid_sd_ld(sd, ld)
+    if valid_sr:
+        _add("bu_llm_sd_ld")
+    elif is_incorrect_pred:
+        _add("bu_llm_sr_incorrectprediction")
+    elif is_low_webscrap:
+        _add("bu_llm_sr_lowwebscrap")
+
+    cf_done = str(cf_if_status or "").strip().upper() == "DONE"
+    pf_done = str(if_pf_status or "").strip().upper() == "DONE"
+
+    if str(tag_status_if or "").strip().upper() in ("YES", "TRUE") or cf_done:
+        _add("bu_llm_industry_prediction")
+    if str(tag_status_pf or "").strip().upper() in ("YES", "TRUE") or pf_done:
+        _add("bu_llm_feed_prediction")
+    if cf_done and pf_done and str(tag_status_discovery or "").strip().upper() in ("YES", "TRUE", ""):
+        if str(tag_status_discovery or "").strip().upper() in ("YES", "TRUE"):
+            _add("bu_llm_discovery_processing")
+
+    return merged
+
+
+def is_operations_row_eligible_for_cpt(row: Sequence[Any]) -> bool:
+    """
+    Returns True iff all previous CPT eligibility conditions hold on the Operations
+    55-column schema AND both SD (Col AL / idx 37) and LD (Col AM / idx 38) are present:
+      - Col AZ (idx 51, CF->IF Movement) == 'DONE'
+      - Col BA (idx 52, IF->PF Movement) == 'DONE'
+      - Col AW (idx 48, Publish Funnel Name) starts with 'publishing funnel'
+      - Col AL (idx 37, SD) and Col AM (idx 38, LD) are valid & non-empty
+    """
+    if not row or len(row) <= OP_IDX_IF_PF_STATUS:
+        return False
+    az = str(row[OP_IDX_CF_IF_STATUS] or "").strip().upper()
+    ba = str(row[OP_IDX_IF_PF_STATUS] or "").strip().upper()
+    aw = str(row[OP_IDX_PUB_FUNNEL_NAME] or "").strip().lower()
+    sd = row[OP_IDX_SD] if len(row) > OP_IDX_SD else ""
+    ld = row[OP_IDX_LD] if len(row) > OP_IDX_LD else ""
+    return (
+        az == "DONE"
+        and ba == "DONE"
+        and aw.startswith("publishing funnel")
+        and is_valid_sd_ld(sd, ld)
+    )
+
+
+async def sync_sr_profile_descriptions_async(
+    domain_profile_id: str,
+    sd: str,
+    ld: str,
+    hashtags: Sequence[str],
+    token: str,
+    session: Any = None,
+) -> bool:
+    """
+    Writes SD, LD, and combined hashtags to Tracxn domain-profile API (2.0).
+    """
+    if not domain_profile_id or not token or not is_valid_sd_ld(sd, ld):
+        return False
+
+    import aiohttp
+
+    url = "https://platform.tracxn.com/data/entities/2.0/domain-profile"
+    headers = {
+        "Content-Type": "application/json",
+        "accessToken": token,
+        "X-Request-Source": "vishnu.bhagirathan@tracxn.com | Python | SR Profile Update | Discovery-Engine",
+    }
+    payload: Dict[str, Any] = {
+        "id": domain_profile_id,
+        "description": {"value": ld},
+        "shortDescription": {"value": sd},
+        "keywords": {"value": {"HASHTAGS": list(hashtags)}},
+        "publishingDepth": {"value": "Pub 2 - Partial"},
+    }
+    close_sess = False
+    active_sess = session
+    if active_sess is None:
+        active_sess = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+        close_sess = True
+    try:
+        async with active_sess.post(url, json=payload, headers=headers) as resp:
+            if resp.status == 200:
+                return True
+            logger.warning(f"SR profile update returned HTTP {resp.status} for {domain_profile_id}")
+            return False
+    except Exception as e:
+        logger.warning(f"SR profile update failed for {domain_profile_id}: {e}")
+        return False
+    finally:
+        if close_sess:
+            await active_sess.close()

@@ -54,6 +54,26 @@ from common import (
     bulk_sync_cache_to_sheet,
     clean_tc_markdown,
 )
+from common.sr_integration import (
+    OP_SCHEMA_COL_COUNT,
+    OP_IDX_SD,
+    OP_IDX_LD,
+    OP_IDX_IF_NUM,
+    OP_IDX_IF_NAME,
+    OP_IDX_IF_ID,
+    OP_IDX_FEED_NUM,
+    OP_IDX_PUB_FUNNEL_NAME,
+    OP_IDX_CF_IF_STATUS,
+    OP_IDX_IF_PF_STATUS,
+    OP_IDX_HASHTAGS_ADDED,
+    OP_IDX_ELIGIBLE_CPT,
+    prep_summary_input,
+    is_valid_sd_ld,
+    generate_sr_sd_ld_async,
+    merge_sr_and_discovery_hashtags,
+    is_operations_row_eligible_for_cpt,
+    sync_sr_profile_descriptions_async,
+)
 
 import asyncio
 import aiohttp
@@ -313,11 +333,11 @@ def is_row_tracxn_movement_completed(row: list) -> bool:
             return True
         return False
 
-    cf_done = (len(row) > 49 and str(row[49]).strip().upper() in valid_statuses) or (len(row) > 50 and _is_valid_timestamp(str(row[50])))
-    pf_done = (len(row) > 51 and str(row[51]).strip().upper() in valid_statuses) or (len(row) > 52 and _is_valid_timestamp(str(row[52])))
+    cf_done = len(row) > OP_IDX_CF_IF_STATUS and str(row[OP_IDX_CF_IF_STATUS]).strip().upper() in valid_statuses
+    pf_done = len(row) > OP_IDX_IF_PF_STATUS and str(row[OP_IDX_IF_PF_STATUS]).strip().upper() in valid_statuses
 
-    feed_val = str(row[43]).strip() if len(row) > 43 else ""
-    if_val = str(row[37]).strip().upper() if len(row) > 37 else ""
+    feed_val = str(row[OP_IDX_FEED_NUM]).strip() if len(row) > OP_IDX_FEED_NUM else ""
+    if_val = str(row[OP_IDX_IF_NUM]).strip().upper() if len(row) > OP_IDX_IF_NUM else ""
 
     # If domain has a feed number, both CF->IF and IF->PF must be completed
     if feed_val:
@@ -3919,22 +3939,35 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
     final_pub_funnel_name = ""
     final_pub_funnel_id = ""
 
+    col_ak_input = prep_summary_input(domain, output_data_summery)
+    sr_sd = safe_str(row[OP_IDX_SD]).strip() if len(row) > OP_IDX_SD else ""
+    sr_ld = safe_str(row[OP_IDX_LD]).strip() if len(row) > OP_IDX_LD else ""
+
+    if mode != "phase2" and col_ak_input and not is_valid_sd_ld(sr_sd, sr_ld):
+        sr_sd, sr_ld = await generate_sr_sd_ld_async(
+            domain,
+            col_ak_input,
+            Gemini_API_ASYNC,
+            gemini_token=GEMINI_TOKEN,
+            session=session,
+        )
+
     if EXTRACTING_SHEET_NAME != IF_EXTRACTING_SHEET_NAME:
 
         # ******************************* Gemini output for - IF ***********************
-        input_data_for_if = output_data_summery  # Summery Input will be the Input for Second Query
-        base_prompt_for_if = row[41]
+        input_data_for_if = col_ak_input or output_data_summery  # Col AK is the input for further predictions
+        base_prompt_for_if = row[41] if len(row) > 41 else ""
         output_data_if = ""
         output_data_if_name = ""
         output_data_if_id = ""
 
-        if len(row) > 37 and safe_str(row[37]).strip():
-            # 57-column schema: Col AL (idx 37) is IF Status, Col AM (idx 38) is IF Name, Col AN (idx 39) is IF ID
-            output_data_if = safe_str(row[37]).strip()
-            if len(row) > 38 and safe_str(row[38]).strip():
-                output_data_if_name = safe_str(row[38]).strip()
-            if len(row) > 39 and safe_str(row[39]).strip():
-                output_data_if_id = safe_str(row[39]).strip()
+        if len(row) > OP_IDX_IF_NUM and safe_str(row[OP_IDX_IF_NUM]).strip():
+            # Operations 55-col schema: Col AN (idx 39) is IF Number, Col AO (idx 40) is IF Name, Col AP (idx 41) is IF ID
+            output_data_if = safe_str(row[OP_IDX_IF_NUM]).strip()
+            if len(row) > OP_IDX_IF_NAME and safe_str(row[OP_IDX_IF_NAME]).strip():
+                output_data_if_name = safe_str(row[OP_IDX_IF_NAME]).strip()
+            if len(row) > OP_IDX_IF_ID and safe_str(row[OP_IDX_IF_ID]).strip():
+                output_data_if_id = safe_str(row[OP_IDX_IF_ID]).strip()
             if not output_data_if_name or not output_data_if_id:
                 res_name, res_id = _resolve_if_output_dynamically(
                     output_data_if,
@@ -4218,7 +4251,7 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
 
             # base_prompt_for_feed = config_funnel_id_prompt[output_data_if_id][5]
 
-        input_sumry_for_feed = output_data_summery
+        input_sumry_for_feed = col_ak_input or output_data_summery
         summary_candidate_tokens = [replacable_char, "YYYY", "[Domain_Extraction]", "[Extract_Summary]"]
         domain_candidate_tokens = [replacable_char_Domain, "XXXX", "[Extract_Domain]", "[Domain]"]
         input_data_for_feed = Utility_Replace_Response(input_sumry_for_feed, base_prompt_for_feed, summary_candidate_tokens)
@@ -4346,14 +4379,16 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
     cf_if_action = "MOVED_OUT"
     publish_funnel_id = final_pub_funnel_id
     if_pf_action = "MOVED_OUT"
-    cf_if_status = safe_str(row[49]).strip() if len(row) > 49 else ""
-    cf_if_time = safe_str(row[50]).strip() if len(row) > 50 else ""
-    if_pf_status = safe_str(row[51]).strip() if len(row) > 51 else ""
-    if_pf_time = safe_str(row[52]).strip() if len(row) > 52 else ""
-    tag_status_if = safe_str(row[53]).strip() if len(row) > 53 else ""
-    tag_status_pf = safe_str(row[54]).strip() if len(row) > 54 else ""
-    tag_status_review = safe_str(row[55]).strip() if len(row) > 55 else ""
-    tag_status_discovery = safe_str(row[56]).strip() if len(row) > 56 else ""
+    cf_if_status = safe_str(row[OP_IDX_CF_IF_STATUS]).strip() if len(row) > OP_IDX_CF_IF_STATUS else ""
+    cf_if_time = ""
+    if_pf_status = safe_str(row[OP_IDX_IF_PF_STATUS]).strip() if len(row) > OP_IDX_IF_PF_STATUS else ""
+    if_pf_time = ""
+    existing_bb_tags = [t.strip() for t in safe_str(row[OP_IDX_HASHTAGS_ADDED]).split(",") if t.strip()] if len(row) > OP_IDX_HASHTAGS_ADDED else []
+    existing_input_tags = [t.strip() for t in safe_str(row[13]).split(",") if t.strip()] if len(row) > 13 else []
+    tag_status_if = ""
+    tag_status_pf = ""
+    tag_status_review = ""
+    tag_status_discovery = ""
     tag_name_if = "bu_llm_industry_prediction"
     tag_name_pf = "bu_llm_feed_prediction"
 
@@ -4439,6 +4474,40 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
             session=session,
         )
 
+        combined_hashtags_list = merge_sr_and_discovery_hashtags(
+            existing_bb_tags or existing_input_tags,
+            sr_sd,
+            sr_ld,
+            cf_if_status,
+            if_pf_status,
+            tag_status_if=tag_status_if,
+            tag_status_pf=tag_status_pf,
+            tag_status_discovery=tag_status_discovery,
+            is_low_webscrap=(not is_valid_sd_ld(sr_sd, sr_ld) and sr_sd in ("NO_DATA", "PARKED_LLM", "")),
+        )
+        if domain_profile_id and token and is_valid_sd_ld(sr_sd, sr_ld):
+            await sync_sr_profile_descriptions_async(
+                domain_profile_id,
+                sr_sd,
+                sr_ld,
+                combined_hashtags_list,
+                token,
+                session=session,
+            )
+    else:
+        combined_hashtags_list = merge_sr_and_discovery_hashtags(
+            existing_bb_tags or existing_input_tags,
+            sr_sd,
+            sr_ld,
+            cf_if_status,
+            if_pf_status,
+            tag_status_if=tag_status_if,
+            tag_status_pf=tag_status_pf,
+            tag_status_discovery=tag_status_discovery,
+        )
+
+    combined_hashtags_str = ", ".join(combined_hashtags_list)
+
     # inbetween_sheet.update_acell("B7", dstart + i) #Save point for next execution.
 
     #******************************************** Prepare Output ******************************************************************
@@ -4448,7 +4517,7 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
                     input_data_for_if, output_data_if, output_data_if_name, output_data_if_id,
                     input_sumry_for_if_validation, base_prompt_for_if_validation, input_data_for_if_validation,
                     output_data_if_validation, input_sumry_for_feed, base_prompt_for_feed, input_data_for_feed,
-                    output_data_feed, final_feed_name, final_feed_id, final_pub_funnel_name, final_pub_funnel_id,cf_if_status, cf_if_time, if_pf_status, if_pf_time, tag_status_if, tag_status_pf, tag_status_discovery, summary_input_Token, summary_thought_Token, summary_cache_Token, summary_output_Token, summary_total_Token, summary_llm_model, output_data_if_input_Token, output_data_if_thought_Token, output_data_if_cache_Token, output_data_if_output_Token, output_data_if_total_Token, output_data_if_llm_model, validation_if_input_Token, validation_if_thought_Token, validation_if_cache_Token, validation_if_output_Token, validation_if_total_Token, validation_if_llm_model, output_data_feed_input_Token, output_data_feed_thought_Token, output_data_feed_cache_Token, output_data_feed_output_Token, output_data_feed_total_Token, output_data_feed_llm_model]
+                    output_data_feed, final_feed_name, final_feed_id, final_pub_funnel_name, final_pub_funnel_id,cf_if_status, cf_if_time, if_pf_status, if_pf_time, tag_status_if, tag_status_pf, tag_status_discovery, summary_input_Token, summary_thought_Token, summary_cache_Token, summary_output_Token, summary_total_Token, summary_llm_model, output_data_if_input_Token, output_data_if_thought_Token, output_data_if_cache_Token, output_data_if_output_Token, output_data_if_total_Token, output_data_if_llm_model, validation_if_input_Token, validation_if_thought_Token, validation_if_cache_Token, validation_if_output_Token, validation_if_total_Token, validation_if_llm_model, output_data_feed_input_Token, output_data_feed_thought_Token, output_data_feed_cache_Token, output_data_feed_output_Token, output_data_feed_total_Token, output_data_feed_llm_model, col_ak_input, sr_sd, sr_ld, combined_hashtags_str]
 
 
     final_map[domain] = [final_raw_data, base_prompt_for_summery, input_data_summery, output_data_summery, base_prompt_for_if,
@@ -4910,12 +4979,24 @@ async def Integrated_Process_domain(
 
             # Prepare sheet write array
             raw_soup_49k = str(scrappingBeautySoup)[:49000]
-            tag_status_review = safe_str(rowData[55]).strip() if len(rowData) > 55 else ""
+            col_ak_input = AI_Engine_Output_Result[52] if len(AI_Engine_Output_Result) > 52 else prep_summary_input(domain, output_data_summery)
+            sr_sd = AI_Engine_Output_Result[53] if len(AI_Engine_Output_Result) > 53 else ""
+            sr_ld = AI_Engine_Output_Result[54] if len(AI_Engine_Output_Result) > 54 else ""
+            combined_hashtags_str = AI_Engine_Output_Result[55] if len(AI_Engine_Output_Result) > 55 else ""
 
-            # 57-column optimized layout: Cols 18-57 (40 columns)
-            # Raw data (scrappingBeautySoup) is capped at 49,000 chars per user specification
+            # Build full 55-col preview row (Cols A-BC) to evaluate Operations CPT eligibility (Col BC / idx 54)
+            preview_55_row = (list(rowData) + [""] * OP_SCHEMA_COL_COUNT)[:OP_SCHEMA_COL_COUNT]
+            preview_55_row[36] = col_ak_input
+            preview_55_row[37] = sr_sd
+            preview_55_row[38] = sr_ld
+            preview_55_row[48] = final_pub_funnel_name
+            preview_55_row[51] = cf_if_status
+            preview_55_row[52] = if_pf_status
+            eligible_cpt_str = "Yes" if is_operations_row_eligible_for_cpt(preview_55_row) else "No"
+
+            # Operations 55-column layout: Cols 18-55 (R through BC, 38 columns)
             full_write_row = [
-                safe_str(rowData[17]) or enginePickedTime, # Col 18 (R): Database Added Time
+                safe_str(rowData[17]) or enginePickedTime,  # Col 18 (R): Database Added Time
                 enginePickedTime,                           # Col 19 (S): Engine Pick Time
                 engineClearedTime,                          # Col 20 (T): Engine Clear Time
                 engineClearedStatus or "DONE",              # Col 21 (U): Crawling Status
@@ -4934,27 +5015,25 @@ async def Integrated_Process_domain(
                 tc_error_reason,                            # Col 34 (AH): Error Reason
                 summary_status,                             # Col 35 (AI): NIM Status
                 output_data_summery,                        # Col 36 (AJ): NIM Summary
-                output_data_summery,                        # Col 37 (AK): Domain Summary Query
-                output_data_if,                             # Col 38 (AL): Gemini IF Number
-                output_data_if_name,                        # Col 39 (AM): IF Name
-                output_data_if_id,                          # Col 40 (AN): IF ID
-                output_data_if_name,                        # Col 41 (AO): IF Context
-                output_data_if_validation,                  # Col 42 (AP): IF Validation Flag
-                output_data_feed,                           # Col 43 (AQ): Feed Context
-                output_data_feed,                           # Col 44 (AR): Feed Number
-                final_feed_name,                            # Col 45 (AS): Feed Name
-                final_feed_id,                              # Col 46 (AT): Feed ID
-                final_pub_funnel_name,                      # Col 47 (AU): Publish Funnel Name
-                final_pub_funnel_id,                        # Col 48 (AV): Publish Funnel ID
-                "",                                         # Col 49 (AW): Funnel Recheck
-                cf_if_status,                               # Col 50 (AX): Write API Status CF -> IF
-                cf_if_time,                                 # Col 51 (AY): Movement Time
-                if_pf_status,                               # Col 52 (AZ): Write API Status Publish Funnel
-                if_pf_time,                                 # Col 53 (BA): Movement Time
-                tag_status_if,                              # Col 54 (BB): Tag Status IF
-                tag_status_pf,                              # Col 55 (BC): Tag Status PF
-                tag_status_review,                          # Col 56 (BD): Review Tag
-                discovery_bq                                # Col 57 (BE): Hashtag bu_llm_discovery_processing
+                col_ak_input,                               # Col 37 (AK): Industry Prediction Summary Input
+                sr_sd,                                      # Col 38 (AL): SD (SR Process)
+                sr_ld,                                      # Col 39 (AM): LD (SR Process)
+                output_data_if,                             # Col 40 (AN): Industry Prediction (Number)
+                output_data_if_name,                        # Col 41 (AO): Industry Prediction (Name)
+                output_data_if_id,                          # Col 42 (AP): Industry Funnel ID
+                output_data_if_name,                        # Col 43 (AQ): Industry Funnel Name
+                output_data_if_validation,                  # Col 44 (AR): Flag - IF Verification
+                output_data_feed,                           # Col 45 (AS): Feed Prediction
+                final_feed_name,                            # Col 46 (AT): Feed Name
+                final_feed_id,                              # Col 47 (AU): Feed ID
+                "",                                         # Col 48 (AV): Feed Verification (SR Prompts)
+                final_pub_funnel_name,                      # Col 49 (AW): Publish Funnel Name
+                final_pub_funnel_id,                        # Col 50 (AX): Publish Funnel ID
+                "",                                         # Col 51 (AY): Funnel Recheck
+                cf_if_status,                               # Col 52 (AZ): CF->IF Movement
+                if_pf_status,                               # Col 53 (BA): IF->PF Movement
+                combined_hashtags_str,                      # Col 54 (BB): Hashtags Added (SR + Discovery)
+                eligible_cpt_str,                           # Col 55 (BC): Eligible for CPT? (Yes/No)
             ]
             AI_Engine_Result_Array.append(full_write_row)
             write_start_col = 18
