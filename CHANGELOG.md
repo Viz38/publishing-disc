@@ -1,6 +1,21 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-03] Enforce Cost-Ordered CDP Waterfall (LinkedIn+Railway -> Website -> CompanyEnrich/DDGS/Serper)
+Files changed:
+- `common/cdp_integration.py`:
+  - Reordered `run_cdp_for_domain_async()` to prioritize:
+    1. Tier 1 (Lowest Cost): SMCP SQLite/API + Website HTML LinkedIn -> Railway LinkedIn-profile scrape.
+    2. Tier 2: Website HTML + Text + Gemini extraction for remaining blanks.
+    3. Tier 3 (Higher Cost): CompanyEnrich -> DDGS -> Serper (+ Railway if a new LinkedIn URL is found).
+Reason:
+Maximize data extraction at the lowest-cost tiers before invoking paid APIs (CompanyEnrich, Serper).
+Related tests:
+- `Temp_Test/test_cdp_integration.py`
+- `Temp_Test/test_website_classifier.py`
+- `Temp_Test/test_operations_sr_integration.py`
+- `Temp_Test/test_full_webpage_scraping.py`
+
 ## [2026-12-03] Add Company Name & Address Post-Processing to CDP Integration
 Files changed:
 - `common/cdp_integration.py`:

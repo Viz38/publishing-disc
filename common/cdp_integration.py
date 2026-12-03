@@ -498,7 +498,7 @@ async def run_cdp_for_domain_async(
     contact_details = _existing(60)
     published_status = _existing(61)
 
-    # 1. Free local SMCP SQLite lookup -> SMCP Read API fallback
+    # Tier 1 (Lowest Cost): SMCP SQLite/API + Website HTML LinkedIn -> Railway LinkedIn-profile scrape
     smcp = lookup_smcp_sqlite(domain)
     if not smcp and tracxn_token and session is not None:
         smcp = await query_smcp_api_async(domain, session, tracxn_token=tracxn_token)
@@ -510,43 +510,14 @@ async def run_cdp_for_domain_async(
         logo = logo or smcp.get("logo", "")
         address = address or smcp.get("address", "")
 
-    # 2. Raw HTML + text extraction for Logo, Company Name, Social Media & Contact Details
     html_sig = extract_html_signals(raw_html, domain=domain) if raw_html else {}
-    company_name = company_name or html_sig.get("company_name", "")
-    logo = logo or html_sig.get("logo", "")
-
     socials, contacts = extract_social_and_contact_from_raw(raw_data, domain=domain)
     for k, v in (html_sig.get("socials") or {}).items():
         if k not in socials:
             socials[k] = v
-    if html_sig.get("emails"):
-        contacts["emails"] = _clean_list_dedup(contacts["emails"] + html_sig["emails"], limit=3)
-    if html_sig.get("phones"):
-        contacts["phones"] = _clean_list_dedup(contacts["phones"] + html_sig["phones"], limit=3)
     if smcp.get("linkedin") and "LinkedIn" not in socials:
         socials["LinkedIn"] = smcp["linkedin"]
-    if not social_media:
-        social_media = format_social_media(socials)
-    if not contact_details:
-        contact_details = format_contact_details(contacts)
 
-    # 3. CompanyEnrich API fallback if key fields are still missing
-    if (not company_name or not fy or not address or not logo) and session is not None:
-        ce = await query_companyenrich_async(domain, session)
-        company_name = company_name or ce.get("company_name", "")
-        fy = fy or ce.get("fy", "")
-        address = address or ce.get("address", "")
-        logo = logo or ce.get("logo", "")
-        if ce.get("linkedin") and "LinkedIn" not in socials:
-            socials["LinkedIn"] = ce["linkedin"]
-
-    # 4. External LinkedIn search fallback (Serper / DDGS) if LinkedIn still missing
-    if "LinkedIn" not in socials and session is not None:
-        li_found = await search_linkedin_url_async(domain, session)
-        if li_found:
-            socials["LinkedIn"] = li_found
-
-    # 4b. Railway LinkedIn-profile scraping fallback for FY, Address, Company Name, Logo
     if socials.get("LinkedIn") and gc is not None and (not company_name or not fy or not address or not logo):
         rw = await fetch_railway_linkedin_data_async(domain, socials["LinkedIn"], gc=gc)
         if rw.get("mismatch") == VAL_MISMATCH:
@@ -557,12 +528,14 @@ async def run_cdp_for_domain_async(
             address = address or rw.get("address", "")
             logo = logo or rw.get("logo", "")
 
-    if not social_media or social_media == VAL_NOT_FOUND:
-        social_media = format_social_media(socials)
-    if not contact_details:
-        contact_details = format_contact_details(contacts)
+    # Tier 2: Website HTML + Text + Gemini extraction for remaining blanks
+    company_name = company_name or html_sig.get("company_name", "")
+    logo = logo or html_sig.get("logo", "")
+    if html_sig.get("emails"):
+        contacts["emails"] = _clean_list_dedup(contacts["emails"] + html_sig["emails"], limit=3)
+    if html_sig.get("phones"):
+        contacts["phones"] = _clean_list_dedup(contacts["phones"] + html_sig["phones"], limit=3)
 
-    # 5. Gemini extraction on already-scraped raw_data for any remaining blanks
     if raw_data and (not company_name or not fy or not address or not logo):
         gem = await extract_cdp_with_gemini_async(
             domain, raw_data, gemini_fn, gemini_token=gemini_token, session=session
@@ -575,6 +548,33 @@ async def run_cdp_for_domain_async(
             address = gem["address"]
         if not logo and gem.get("logo"):
             logo = gem["logo"]
+
+    # Tier 3 (Higher Cost): CompanyEnrich -> DDGS -> Serper (+ Railway if new LinkedIn found)
+    if (not company_name or not fy or not address or not logo or "LinkedIn" not in socials) and session is not None:
+        ce = await query_companyenrich_async(domain, session)
+        company_name = company_name or ce.get("company_name", "")
+        fy = fy or ce.get("fy", "")
+        address = address or ce.get("address", "")
+        logo = logo or ce.get("logo", "")
+        if ce.get("linkedin") and "LinkedIn" not in socials:
+            socials["LinkedIn"] = ce["linkedin"]
+
+    if "LinkedIn" not in socials and session is not None:
+        li_found = await search_linkedin_url_async(domain, session)
+        if li_found:
+            socials["LinkedIn"] = li_found
+            if gc is not None and (not company_name or not fy or not address or not logo):
+                rw = await fetch_railway_linkedin_data_async(domain, li_found, gc=gc)
+                if rw.get("mismatch") != VAL_MISMATCH:
+                    company_name = company_name or rw.get("company_name", "")
+                    fy = fy or rw.get("fy", "")
+                    address = address or rw.get("address", "")
+                    logo = logo or rw.get("logo", "")
+
+    if not social_media or social_media == VAL_NOT_FOUND:
+        social_media = format_social_media(socials)
+    if not contact_details:
+        contact_details = format_contact_details(contacts)
 
     # 6. Validate candidate logo URL & upload to Tracxn S3 if token provided
     if logo and logo not in (VAL_NOT_FOUND, VAL_MISMATCH) and session is not None:
