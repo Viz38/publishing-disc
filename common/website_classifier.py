@@ -10,11 +10,13 @@ Classifies candidate domains into four categories before Tech Crawler / Waterfal
 
 import asyncio
 import logging
+import re
 import socket
-from typing import Any, Optional, Tuple
-from urllib.parse import urlparse
+from typing import Any, List, Optional, Set, Tuple
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
+from bs4 import BeautifulSoup
 
 logger = logging.getLogger("WebsiteClassifier")
 
@@ -220,3 +222,80 @@ async def classify_website(
     finally:
         if close_sess:
             await active_sess.close()
+
+
+_NOISE_PATH_RE = re.compile(
+    r"(?:/(?:page/\d+|tag|category|author|wp-json|wp-content|login|signin|signup|register|cart|checkout|feed|rss|20\d{2}/\d{2})|\.(?:pdf|jpg|jpeg|png|gif|svg|webp|zip|xml|css|js)$)",
+    re.I,
+)
+
+
+def _is_valid_company_url(url: str, root_domain: str) -> bool:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if extract_registrable_domain(parsed.hostname or "") != root_domain:
+        return False
+    if parsed.query and any(q in parsed.query.lower() for q in ("page=", "sort=", "filter=", "replytocom=")):
+        return False
+    path = (parsed.path or "/").rstrip("/")
+    if _NOISE_PATH_RE.search(path):
+        return False
+    depth = len([p for p in path.split("/") if p])
+    return depth <= 2
+
+
+async def discover_site_urls(
+    domain: str,
+    home_html: str = "",
+    session: Optional[aiohttp.ClientSession] = None,
+    max_urls: int = 15,
+) -> List[str]:
+    """
+    Language-agnostic structural URL discovery:
+    1. Homepage URL
+    2. All <header>, <nav>, and <footer> internal links from homepage HTML
+    3. Shallow /sitemap.xml URLs (excluding blog/pagination/asset noise)
+    Capped at max_urls.
+    """
+    clean_dom = extract_registrable_domain(domain)
+    if not clean_dom:
+        return []
+    base_url = f"https://{clean_dom}"
+    ordered: List[str] = [base_url]
+    seen: Set[str] = {base_url.rstrip("/")}
+
+    def _add(u: str) -> None:
+        norm = u.split("#")[0].rstrip("/")
+        if norm and norm not in seen and _is_valid_company_url(norm, clean_dom):
+            seen.add(norm)
+            ordered.append(norm)
+
+    if home_html:
+        soup = BeautifulSoup(home_html, "html.parser")
+        for container in soup.find_all(["header", "nav", "footer"]):
+            for a in container.find_all("a", href=True):
+                _add(urljoin(base_url, str(a["href"]).strip()))
+                if len(ordered) >= max_urls:
+                    return ordered[:max_urls]
+        for a in soup.find_all("a", href=True):
+            _add(urljoin(base_url, str(a["href"]).strip()))
+            if len(ordered) >= max_urls:
+                return ordered[:max_urls]
+
+    if session is not None and len(ordered) < max_urls:
+        try:
+            async with session.get(
+                f"{base_url}/sitemap.xml",
+                timeout=aiohttp.ClientTimeout(total=4),
+            ) as resp:
+                if resp.status == 200:
+                    xml_text = await resp.text()
+                    for loc in re.findall(r"<loc>\s*(https?://[^<\s]+)\s*</loc>", xml_text, re.I):
+                        _add(loc.strip())
+                        if len(ordered) >= max_urls:
+                            break
+        except Exception:
+            pass
+
+    return ordered[:max_urls]

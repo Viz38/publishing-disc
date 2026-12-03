@@ -370,22 +370,22 @@ class TechCrawlerClient:
         Contact, Privacy, T&C) from homepage HTML/markdown, submits them to Tech
         Crawler, and clubs all page markdowns together with the primary Job ID.
         """
+        from common.website_classifier import discover_site_urls
         from common.waterfall_scraper import (
-            clean_html_to_text,
             extract_internal_urls_from_markdown,
-            select_priority_internal_urls,
         )
 
-        candidate_urls: List[str] = []
+        home_html = ""
         if s3_html_url and is_valid_s3_url(s3_html_url):
             signed_html = await self.get_signed_s3_url(session, s3_html_url)
             if signed_html:
-                home_html = await self.fetch_raw_markdown(session, signed_html)
-                if home_html:
-                    _, html_links = clean_html_to_text(home_html, base_url)
-                    candidate_urls = select_priority_internal_urls(
-                        html_links, base_url, max_pages=max_subpages
-                    )
+                home_html = await self.fetch_raw_markdown(session, signed_html) or ""
+
+        discovered = await discover_site_urls(
+            base_url, home_html=home_html, session=session, max_urls=max_subpages + 1
+        )
+        base_norm = base_url.rstrip("/").lower()
+        candidate_urls = [u for u in discovered if u.rstrip("/").lower() != base_norm][:max_subpages]
 
         if not candidate_urls and home_markdown:
             candidate_urls = extract_internal_urls_from_markdown(
@@ -398,7 +398,7 @@ class TechCrawlerClient:
 
         job_ids: List[str] = [primary_job_id.strip()] if primary_job_id and primary_job_id.strip() else []
         if not candidate_urls:
-            return ("\n\n".join(sections) if sections else home_markdown), ", ".join(job_ids)
+            return ("\n\n".join(sections) if sections else home_markdown), "\n".join(job_ids)
 
         sem = asyncio.Semaphore(4)
 
