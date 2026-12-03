@@ -71,6 +71,33 @@ def _clean_list_dedup(items: List[str], limit: int = 5) -> List[str]:
     return out
 
 
+_LEGAL_SUFFIX_RE = re.compile(
+    r",?\s*\b(?:Pvt\.?\s*Ltd\.?|Private\s+Limited|Limited|Ltd\.?|Inc\.?|Incorporated|LLC|L\.L\.C\.|LLP|Corp\.?|Corporation|GmbH|S\.A\.|B\.V\.|Pty\.?\s*Ltd\.?)\b\.?$",
+    re.I,
+)
+
+
+def clean_company_name(name: str) -> str:
+    """Normalizes company name by stripping taglines and trailing legal suffixes."""
+    s = str(name or "").strip()
+    if not s or s in (VAL_NOT_FOUND, VAL_MISMATCH):
+        return s
+    for sep in (" | ", " - ", " — ", " – ", ": "):
+        if sep in s:
+            left = s.split(sep, 1)[0].strip()
+            if len(left) >= 2:
+                s = left
+                break
+    s = _LEGAL_SUFFIX_RE.sub("", s).strip(" ,.-")
+    return s or VAL_NOT_FOUND
+
+
+def normalize_address(addr: str) -> str:
+    """Normalizes headquarters/address string."""
+    s = " ".join(str(addr or "").split()).strip(" ,;|")
+    return s if s else VAL_NOT_FOUND
+
+
 def extract_social_and_contact_from_raw(raw_data: str, domain: str = "") -> Tuple[Dict[str, str], Dict[str, List[str]]]:
     """Extracts Social Media URLs and Contact Details (emails, phones) from already-scraped raw_data."""
     text = str(raw_data or "")
@@ -549,9 +576,15 @@ async def run_cdp_for_domain_async(
         if not logo and gem.get("logo"):
             logo = gem["logo"]
 
-    # 6. Validate candidate logo URL
+    # 6. Validate candidate logo URL & upload to Tracxn S3 if token provided
     if logo and logo not in (VAL_NOT_FOUND, VAL_MISMATCH) and session is not None:
         logo = await validate_logo_url_async(logo, session)
+
+    # 7. Post-processing: clean Company Name & normalize Address
+    if company_name and company_name not in (VAL_NOT_FOUND, VAL_MISMATCH):
+        company_name = clean_company_name(company_name)
+    if address and address not in (VAL_NOT_FOUND, VAL_MISMATCH):
+        address = normalize_address(address)
 
     return {
         "company_name": company_name or VAL_NOT_FOUND,

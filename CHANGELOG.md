@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-03] Add Company Name & Address Post-Processing to CDP Integration
+Files changed:
+- `common/cdp_integration.py`:
+  - Added `clean_company_name()` (strips taglines and legal suffixes like `Inc.`, `Ltd.`, `Pvt. Ltd.`, `LLC`, `GmbH`) and `normalize_address()`, wired into `run_cdp_for_domain_async()`.
+Reason:
+Normalize extracted Company Name and Address fields before writing to `BD`/`BG`, while holding Tracxn Publish Write API (`BJ`) until end-to-end verification is complete.
+Related tests:
+- `Temp_Test/test_cdp_integration.py`
+- `Temp_Test/test_website_classifier.py`
+- `Temp_Test/test_operations_sr_integration.py`
+- `Temp_Test/test_full_webpage_scraping.py`
+
 ## [2026-12-03] Wire Railway LinkedIn-Profile Scraping into CDP Integration
 Files changed:
 - `common/cdp_integration.py`:
