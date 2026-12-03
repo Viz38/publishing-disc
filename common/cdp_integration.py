@@ -170,7 +170,10 @@ async def publish_cdp_to_tracxn_async(
     ):
         m = re.search(rf"{label}:\s*(\S+)", sm, re.I)
         if m:
-            hm[field] = {"value": m.group(1).strip()}
+            val = m.group(1).strip()
+            if field == "linkedInHandle" and "/company/" not in val.lower():
+                continue
+            hm[field] = {"value": val}
 
     cd = str(cdp_res.get("contact_details") or "")
     em_m = re.search(r"Email:\s*([^|]+)", cd, re.I)
@@ -180,9 +183,22 @@ async def publish_cdp_to_tracxn_async(
             hm["domainEmailList"] = {"value": {"others": emails}}
     ph_m = re.search(r"Phone:\s*([^|]+)", cd, re.I)
     if ph_m:
-        phones = [p.strip() for p in ph_m.group(1).split(",") if p.strip()]
-        if phones:
-            hm["domainPhoneList"] = {"value": phones}
+        phones_out = []
+        for p in ph_m.group(1).split(","):
+            t = p.strip()
+            if not t:
+                continue
+            if "-" in t and len(t.split("-")) >= 2:
+                hy = t.split("-")
+                phones_out.append({"countryCode": "+" + hy[0].strip().lstrip("+"), "number": "-".join(hy[1:]).strip()})
+            elif " " in t and len(t.split()) >= 2:
+                sp = t.split()
+                cc = sp[0].strip()
+                if not cc.startswith("+"):
+                    cc = "+" + cc
+                phones_out.append({"countryCode": cc, "number": " ".join(sp[1:]).strip()})
+        if phones_out:
+            hm["domainPhoneList"] = {"value": phones_out}
 
     headers = {
         "Content-Type": "application/json",
