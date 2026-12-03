@@ -53,25 +53,19 @@ _CACHED_CDP_PROMPTS: Optional[Dict[str, str]] = None
 
 
 def load_cdp_prompts(gc: Any = None, sheet_id: Optional[str] = None) -> Dict[str, str]:
-    """Loads CDP prompts from 'Companies Data - Prompts' in the centralized prompt sheet."""
+    """Loads CDP prompts from 'Companies Data - Prompts' (with CSV fallback)."""
     global _CACHED_CDP_PROMPTS
     if _CACHED_CDP_PROMPTS is not None:
         return _CACHED_CDP_PROMPTS
-    sid = (sheet_id or CONSOLIDATED_PROMPTS_SHEET_ID).strip()
-    if gc is None or not sid:
-        return {}
-    try:
-        ws = gc.open_by_key(sid).worksheet("Companies Data - Prompts")
-        rows = ws.get_all_values()
-        parsed: Dict[str, str] = {}
-        for r in rows[1:]:
-            if len(r) >= 3 and r[1].strip():
-                parsed[r[1].strip()] = r[2]
+    from common.prompt_store import sync_prompts_from_sheet
+    rows, _ = sync_prompts_from_sheet(gc, sheet_id=sheet_id)
+    parsed: Dict[str, str] = {}
+    for r in rows:
+        if r.get("tab") == "Companies Data - Prompts" and r.get("process_step"):
+            parsed[r["process_step"]] = r.get("prompt", "")
+    if parsed:
         _CACHED_CDP_PROMPTS = parsed
-        return parsed
-    except Exception as e:
-        logger.debug(f"Could not load CDP prompts from {sid}: {e}")
-        return {}
+    return parsed
 
 _SOCIAL_PATTERNS = {
     "LinkedIn": re.compile(r"https?://(?:[a-z]{2,3}\.)?linkedin\.com/(?:company|in|school)/[A-Za-z0-9\-_%]+", re.I),
