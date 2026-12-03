@@ -4794,6 +4794,22 @@ async def Integrated_Process_domain(
                     tc_signals = f"WATERFALL_FAILED_{scrape_method}"
                     logging.warning(f"❌ Both Tech Crawler and Waterfall Scraper failed for {domain} ({scrape_method}). Marking Phase 1 FAILED.")
 
+            if not scrappingBeautySoup or len(str(scrappingBeautySoup).strip()) < 400:
+                logging.info(
+                    f"Skipping downstream predictions for {domain}: final raw_data < 400 chars ({len(str(scrappingBeautySoup or '').strip())})."
+                )
+                return {
+                    "tc_status": tc_status or "FAILED",
+                    "domain": domain,
+                    "row": row,
+                    "tc_job_id": tc_job_id,
+                    "summary_status": "NO_CONTENT",
+                    "summary": "",
+                    "rowData": rowData,
+                    "write_data": [tc_status or "FAILED"],
+                    "start_col": 24,
+                }
+
             body_results = home_body if home_body else ""
 
             if mode == "phase1":
