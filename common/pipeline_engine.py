@@ -4783,7 +4783,7 @@ async def Integrated_Process_domain(
                 if wf_body and len(wf_body.strip()) >= 50:
                     home_body = wf_body
                     scrappingBeautySoup = wf_body
-                    tc_status = "SUCCESS"
+                    tc_status = f"SUCCESS: {len(scrappingBeautySoup)}"
                     tc_signals = f"WATERFALL_{scrape_method}"
                     tc_error_code = ""
                     tc_error_reason = ""
