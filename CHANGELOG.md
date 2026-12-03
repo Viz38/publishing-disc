@@ -1,6 +1,21 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-03] Add Pre-Scrape Website Classifier (Working / Parked / Redirection / Not Working)
+Files changed:
+- `common/website_classifier.py`:
+  - Added async `classify_website()`, `check_dns_status()`, and `extract_registrable_domain()` to classify domains before scraping into `"DONE"` (Working, including `www.` and inner-page redirects), `"PARKED"` (DNS NS/CNAME parking indicators), `"REDIRECTION"` (redirects to a different registrable domain), and `"NOT WORKING"` (DNS/HTTP unreachable).
+- `common/pipeline_engine.py`:
+  - Wired `classify_website()` into `Integrated_Process_domain` prior to Tech Crawler job generation and Waterfall scraping; `"PARKED"`, `"REDIRECTION"`, and `"NOT WORKING"` are written to Col U and halt further processing without sending to TC.
+- `Temp_Test/test_website_classifier.py`:
+  - Added unit tests covering all 4 classifications and registrable domain extraction.
+Reason:
+Avoid wasting Tech Crawler / Waterfall / LLM capacity on parked, external-redirecting, or non-working websites, while marking their status in Col U.
+Related tests:
+- `Temp_Test/test_website_classifier.py`
+- `Temp_Test/test_operations_sr_integration.py`
+- `Temp_Test/test_full_webpage_scraping.py`
+
 ## [2026-12-02] Fix Operations 55-Column Mapping & Stale Cache Header Shift
 Files changed:
 - `common/local_cache.py`:

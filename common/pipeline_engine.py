@@ -54,6 +54,7 @@ from common import (
     bulk_sync_cache_to_sheet,
     clean_tc_markdown,
 )
+from common.website_classifier import classify_website, TERMINAL_SKIP_STATUSES
 from common.sr_integration import (
     OP_SCHEMA_COL_COUNT,
     OP_IDX_SD,
@@ -4673,7 +4674,42 @@ async def Integrated_Process_domain(
                 home_body = existing_raw_data
                 scrappingBeautySoup = existing_raw_data
                 status_code = ""
-            elif tc_error_code or tc_error_reason:
+            elif engineClearedStatus.strip().upper() in TERMINAL_SKIP_STATUSES:
+                logging.info(f"Skipping {domain} (Col U already marked {engineClearedStatus.strip().upper()}).")
+                return {
+                    "tc_status": "SKIPPED",
+                    "domain": domain,
+                    "row": row,
+                    "summary_status": "",
+                    "summary": "",
+                    "rowData": rowData,
+                    "write_data": [engineClearedStatus.strip().upper()],
+                    "start_col": 21,
+                }
+            elif not tc_job_id and tc_status.strip().upper() not in ("SUCCESS", "FAILED") and domain:
+                cls_status, cls_reason, cls_final_url = await classify_website(domain, session=session)
+                engineClearedStatus = cls_status
+                if cls_status in TERMINAL_SKIP_STATUSES:
+                    logging.info(f"Pre-scrape classification for {domain}: {cls_status} ({cls_reason}). Skipping TC/Waterfall and downstream processing.")
+                    LOCAL_CACHE.save_record(domain, {
+                        "engineClearedStatus": cls_status,
+                        "tc_final_url": cls_final_url,
+                        "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
+                    })
+                    if write_to_sheet:
+                        await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [[cls_status]], row, 21)
+                    return {
+                        "tc_status": "SKIPPED",
+                        "domain": domain,
+                        "row": row,
+                        "summary_status": "",
+                        "summary": "",
+                        "rowData": rowData,
+                        "write_data": [cls_status],
+                        "start_col": 21,
+                    }
+            if not home_body and engineClearedStatus.strip().upper() not in TERMINAL_SKIP_STATUSES:
+              if tc_error_code or tc_error_reason:
                 # Per architectural rule: cases with terminal TC error code/reason in Col AG/AH
                 # need not be retried via TC, but only via waterfall scraper!
                 logging.info(f"Skipping TC network check for {domain} (TC Error {tc_error_code}: {tc_error_reason} in Col AG/AH). Proceeding directly to Waterfall Scraper.")

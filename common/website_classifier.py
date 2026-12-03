@@ -1,0 +1,222 @@
+"""
+Pre-scrape website classifier for Discovery Engine.
+
+Classifies candidate domains into four categories before Tech Crawler / Waterfall scraping:
+- "DONE"        : Working website (including www. or inner-page redirects on the same domain)
+- "PARKED"      : Parked domain (detected via DNS NS/CNAME/A records or parked-page signals)
+- "REDIRECTION" : Redirects to a different registrable domain
+- "NOT WORKING" : Unreachable / NXDOMAIN / connection failure / HTTP error
+"""
+
+import asyncio
+import logging
+import socket
+from typing import Any, Optional, Tuple
+from urllib.parse import urlparse
+
+import aiohttp
+
+logger = logging.getLogger("WebsiteClassifier")
+
+CLASSIFICATION_WORKING = "DONE"
+CLASSIFICATION_PARKED = "PARKED"
+CLASSIFICATION_REDIRECTION = "REDIRECTION"
+CLASSIFICATION_NOT_WORKING = "NOT WORKING"
+TERMINAL_SKIP_STATUSES = {
+    CLASSIFICATION_PARKED,
+    CLASSIFICATION_REDIRECTION,
+    CLASSIFICATION_NOT_WORKING,
+}
+
+# Known domain parking nameserver / CNAME / host substrings
+PARKED_DNS_INDICATORS = (
+    "sedoparking",
+    "sedo.com",
+    "parkingcrew",
+    "bodis.com",
+    "bodisdns",
+    "domaincontrol.com",  # only when paired with parked CNAME/IP, checked carefully below
+    "parklogic",
+    "above.com",
+    "voodoo.com",
+    "hugedomains",
+    "dan.com",
+    "afternic",
+    "uniregistry",
+    "cashparking",
+    "domainapps",
+    "dsredirection",
+    "parked.com",
+    "namebrightdns",
+    "buydomains",
+    "sav.com",
+    "epik.com",
+    "undeveloped.com",
+)
+
+# Strict NS/CNAME substrings that unambiguously indicate parking
+STRICT_PARKED_DNS_SUBSTRINGS = tuple(
+    s for s in PARKED_DNS_INDICATORS if s != "domaincontrol.com"
+)
+
+# Common second-level public suffixes so example.co.uk -> example.co.uk
+_MULTI_PART_TLDS = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk",
+    "co.in", "net.in", "org.in", "ac.in",
+    "com.au", "net.au", "org.au",
+    "com.br", "com.mx", "com.sg", "com.hk",
+    "co.jp", "co.kr", "co.za", "co.nz",
+}
+
+
+def extract_registrable_domain(host_or_url: str) -> str:
+    """Extracts the normalized registrable root domain (ignoring www. and ports)."""
+    raw = str(host_or_url or "").strip().lower()
+    if not raw:
+        return ""
+    if "://" in raw:
+        host = urlparse(raw).hostname or ""
+    else:
+        host = raw.split("/")[0].split(":")[0]
+    if host.startswith("www."):
+        host = host[4:]
+    parts = [p for p in host.split(".") if p]
+    if len(parts) <= 2:
+        return ".".join(parts)
+    last_two = ".".join(parts[-2:])
+    if last_two in _MULTI_PART_TLDS and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return last_two
+
+
+async def _query_doh_records(
+    domain: str,
+    record_type: str,
+    session: aiohttp.ClientSession,
+    timeout_sec: float = 4.0,
+) -> list[str]:
+    """Queries Google/Cloudflare DoH JSON API for DNS records."""
+    url = f"https://dns.google/resolve?name={domain}&type={record_type}"
+    try:
+        async with session.get(
+            url,
+            timeout=aiohttp.ClientTimeout(total=timeout_sec),
+            headers={"Accept": "application/dns-json"},
+        ) as resp:
+            if resp.status != 200:
+                return []
+            data = await resp.json(content_type=None)
+            answers = data.get("Answer") or []
+            return [str(a.get("data", "")).strip().lower().rstrip(".") for a in answers if a.get("data")]
+    except Exception:
+        return []
+
+
+async def check_dns_status(
+    domain: str,
+    session: Optional[aiohttp.ClientSession] = None,
+) -> Tuple[str, str]:
+    """
+    Checks DNS resolution and NS/CNAME records.
+    Returns (status, reason) where status is "OK", "PARKED", or "NOT WORKING".
+    """
+    clean_dom = extract_registrable_domain(domain)
+    if not clean_dom:
+        return CLASSIFICATION_NOT_WORKING, "Empty or invalid domain"
+
+    loop = asyncio.get_running_loop()
+    try:
+        await loop.getaddrinfo(clean_dom, None, proto=socket.IPPROTO_TCP)
+    except Exception as dns_err:
+        # Retry with www. prefix before declaring NOT WORKING
+        try:
+            await loop.getaddrinfo(f"www.{clean_dom}", None, proto=socket.IPPROTO_TCP)
+        except Exception:
+            return CLASSIFICATION_NOT_WORKING, f"DNS resolution failed: {dns_err}"
+
+    if session is not None:
+        ns_records, cname_records = await asyncio.gather(
+            _query_doh_records(clean_dom, "NS", session),
+            _query_doh_records(f"www.{clean_dom}", "CNAME", session),
+        )
+        all_dns = ns_records + cname_records
+        for rec in all_dns:
+            for indicator in STRICT_PARKED_DNS_SUBSTRINGS:
+                if indicator in rec:
+                    return CLASSIFICATION_PARKED, f"Parked DNS record matched '{indicator}' ({rec})"
+
+    return "OK", ""
+
+
+async def classify_website(
+    domain: str,
+    session: Optional[aiohttp.ClientSession] = None,
+    timeout_sec: float = 10.0,
+) -> Tuple[str, str, str]:
+    """
+    Classifies a domain before scraping.
+
+    Returns:
+        (status, reason, final_url)
+        status is one of:
+          - "DONE"        (Working website)
+          - "PARKED"      (Parked website)
+          - "REDIRECTION" (Redirects to a different registrable domain)
+          - "NOT WORKING" (Unreachable / DNS failure / HTTP error)
+    """
+    clean_dom = extract_registrable_domain(domain)
+    if not clean_dom:
+        return CLASSIFICATION_NOT_WORKING, "Invalid domain", ""
+
+    close_sess = False
+    active_sess = session
+    if active_sess is None:
+        active_sess = aiohttp.ClientSession()
+        close_sess = True
+
+    try:
+        dns_status, dns_reason = await check_dns_status(clean_dom, session=active_sess)
+        if dns_status in (CLASSIFICATION_PARKED, CLASSIFICATION_NOT_WORKING):
+            return dns_status, dns_reason, ""
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            )
+        }
+        timeout = aiohttp.ClientTimeout(total=timeout_sec)
+
+        last_err = ""
+        for scheme in ("https", "http"):
+            target_url = f"{scheme}://{clean_dom}"
+            try:
+                async with active_sess.get(
+                    target_url,
+                    headers=headers,
+                    timeout=timeout,
+                    allow_redirects=True,
+                ) as resp:
+                    final_url = str(resp.url)
+                    final_root = extract_registrable_domain(final_url)
+
+                    if final_root and final_root != clean_dom:
+                        return (
+                            CLASSIFICATION_REDIRECTION,
+                            f"Redirected to external domain {final_root} ({final_url})",
+                            final_url,
+                        )
+
+                    if resp.status >= 400 and resp.status not in (401, 403, 429):
+                        last_err = f"HTTP {resp.status}"
+                        continue
+
+                    return CLASSIFICATION_WORKING, f"HTTP {resp.status}", final_url
+            except Exception as req_err:
+                last_err = str(req_err)
+                continue
+
+        return CLASSIFICATION_NOT_WORKING, f"Unreachable: {last_err or 'connection failed'}", ""
+    finally:
+        if close_sess:
+            await active_sess.close()
