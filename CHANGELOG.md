@@ -1,6 +1,19 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-03] Wire Railway LinkedIn-Profile Scraping into CDP Integration
+Files changed:
+- `common/cdp_integration.py`:
+  - Added `fetch_railway_linkedin_data_async()` to read/submit LinkedIn company URLs to the Railway Google Sheet (`1kQp-v-nyAb-dxnR2QVuLozpkYLZC9CYWlFZp6LEwJXo`) and extract `companyName`, `HQ`, `FY`, and `Logo` (with domain mismatch validation -> `"MISMATCH"`).
+  - Wired `fetch_railway_linkedin_data_async()` into `run_cdp_for_domain_async()` when `LinkedIn` is present and `gc` is provided.
+Reason:
+Enable LinkedIn company profile scraping via Railway for `FY`, `Address`, `Company Name`, and `Logo` when not found on the company's own website or in SMCP.
+Related tests:
+- `Temp_Test/test_cdp_integration.py`
+- `Temp_Test/test_website_classifier.py`
+- `Temp_Test/test_operations_sr_integration.py`
+- `Temp_Test/test_full_webpage_scraping.py`
+
 ## [2026-12-03] Add HTML Signal Preservation, SMCP API, CompanyEnrich, LinkedIn Search & Logo Validation to CDP
 Files changed:
 - `common/waterfall_scraper.py`:

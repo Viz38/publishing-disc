@@ -17,6 +17,7 @@ Rules:
   - Missing values -> "NOT FOUND".
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -39,6 +40,10 @@ VAL_MISMATCH = "MISMATCH"
 DEFAULT_SMCP_DB_PATH = os.getenv(
     "SMCP_LOOKUP_DB",
     str(Path(__file__).resolve().parent.parent / "Temp_Test" / "cpt_pipeline_new" / "smcp_lookup.sqlite3"),
+)
+RAILWAY_SPREADSHEET_ID = os.getenv(
+    "RAILWAY_SPREADSHEET_ID",
+    "1kQp-v-nyAb-dxnR2QVuLozpkYLZC9CYWlFZp6LEwJXo",
 )
 
 _SOCIAL_PATTERNS = {
@@ -297,6 +302,62 @@ async def validate_logo_url_async(
     return VAL_NOT_FOUND
 
 
+async def fetch_railway_linkedin_data_async(
+    domain: str,
+    linkedin_url: str,
+    gc: Any = None,
+    railway_sheet_id: str = RAILWAY_SPREADSHEET_ID,
+    poll_timeout_sec: float = 30.0,
+) -> Dict[str, str]:
+    """
+    Reads or submits a LinkedIn company URL to the Railway Google Sheet
+    (1kQp-v-nyAb-dxnR2QVuLozpkYLZC9CYWlFZp6LEwJXo) and extracts companyName, HQ, FY, Logo.
+    """
+    clean_dom = extract_registrable_domain(domain)
+    if not clean_dom or not linkedin_url or gc is None or not railway_sheet_id:
+        return {}
+    if "/company/" not in linkedin_url.lower():
+        return {}
+
+    def _sync_lookup_or_submit() -> Tuple[Optional[Dict[str, str]], bool]:
+        sh = gc.open_by_key(railway_sheet_id)
+        ws = sh.get_worksheet(0)
+        rows = ws.get_all_values()
+        for r in rows[1:]:
+            r_dom = extract_registrable_domain(r[1] if len(r) > 1 else "")
+            r_li = str(r[2] if len(r) > 2 else "").strip().lower()
+            if r_dom == clean_dom or (r_li and r_li == linkedin_url.strip().lower()):
+                w_site = str(r[15] if len(r) > 15 else "").strip()
+                if w_site:
+                    w_root = extract_registrable_domain(w_site)
+                    if w_root and w_root != clean_dom:
+                        return {"mismatch": VAL_MISMATCH}, False
+                fy_raw = str(r[14] if len(r) > 14 else "").strip()
+                return {
+                    "company_name": str(r[5] if len(r) > 5 else "").strip(),
+                    "address": str(r[12] if len(r) > 12 else "").strip(),
+                    "fy": fy_raw if _YEAR_RE.fullmatch(fy_raw) else "",
+                    "logo": str(r[20] if len(r) > 20 else "").strip(),
+                }, False
+        ws.append_row(["", clean_dom, linkedin_url], value_input_option="RAW")
+        return None, True
+
+    try:
+        res, submitted = await asyncio.to_thread(_sync_lookup_or_submit)
+        if res is not None:
+            return res
+        if submitted and poll_timeout_sec > 0:
+            deadline = asyncio.get_running_loop().time() + poll_timeout_sec
+            while asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(5.0)
+                res2, _ = await asyncio.to_thread(_sync_lookup_or_submit)
+                if res2 and any(res2.get(k) for k in ("company_name", "fy", "address", "logo", "mismatch")):
+                    return res2
+    except Exception as e:
+        logger.debug(f"Railway LinkedIn lookup failed for {domain}: {e}")
+    return {}
+
+
 def format_social_media(socials: Dict[str, str]) -> str:
     parts = [f"{k}: {v}" for k, v in socials.items() if v and v not in (VAL_NOT_FOUND, VAL_MISMATCH)]
     return " | ".join(parts) if parts else VAL_NOT_FOUND
@@ -392,6 +453,7 @@ async def run_cdp_for_domain_async(
     existing_row: Optional[List[Any]] = None,
     raw_html: str = "",
     tracxn_token: str = "",
+    gc: Any = None,
 ) -> Dict[str, str]:
     """
     Runs the full CDP (Company Data Points) extraction for a single domain
@@ -456,6 +518,17 @@ async def run_cdp_for_domain_async(
         li_found = await search_linkedin_url_async(domain, session)
         if li_found:
             socials["LinkedIn"] = li_found
+
+    # 4b. Railway LinkedIn-profile scraping fallback for FY, Address, Company Name, Logo
+    if socials.get("LinkedIn") and gc is not None and (not company_name or not fy or not address or not logo):
+        rw = await fetch_railway_linkedin_data_async(domain, socials["LinkedIn"], gc=gc)
+        if rw.get("mismatch") == VAL_MISMATCH:
+            company_name = company_name or VAL_MISMATCH
+        else:
+            company_name = company_name or rw.get("company_name", "")
+            fy = fy or rw.get("fy", "")
+            address = address or rw.get("address", "")
+            logo = logo or rw.get("logo", "")
 
     if not social_media or social_media == VAL_NOT_FOUND:
         social_media = format_social_media(socials)
