@@ -190,13 +190,17 @@ async def publish_cdp_to_tracxn_async(
                 continue
             if "-" in t and len(t.split("-")) >= 2:
                 hy = t.split("-")
-                phones_out.append({"countryCode": "+" + hy[0].strip().lstrip("+"), "number": "-".join(hy[1:]).strip()})
+                num_digits = re.sub(r"\D", "", "-".join(hy[1:]))
+                if num_digits:
+                    phones_out.append({"countryCode": "+" + hy[0].strip().lstrip("+"), "number": num_digits})
             elif " " in t and len(t.split()) >= 2:
                 sp = t.split()
                 cc = sp[0].strip()
                 if not cc.startswith("+"):
                     cc = "+" + cc
-                phones_out.append({"countryCode": cc, "number": " ".join(sp[1:]).strip()})
+                num_digits = re.sub(r"\D", "", " ".join(sp[1:]))
+                if num_digits:
+                    phones_out.append({"countryCode": cc, "number": num_digits})
         if phones_out:
             hm["domainPhoneList"] = {"value": phones_out}
 
