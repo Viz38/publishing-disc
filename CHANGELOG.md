@@ -1,6 +1,19 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-03] Add Railway countryCode & LLM Post-Formatting for Company Name and Address
+Files changed:
+- `common/cdp_integration.py`:
+  - Included Railway `countryCode` (`Col M`) when building `headquarters` (`Col L`).
+  - Added LLM post-formatting in `run_cdp_for_domain_async()` to standardize `Company Name` (no legal suffixes/taglines) and `Address` (`City, State, Country`).
+Reason:
+Match `cpt_pipeline_new`'s LLM-standardized `Company Name` and `City, State, Country` address formatting.
+Related tests:
+- `Temp_Test/test_cdp_integration.py`
+- `Temp_Test/test_website_classifier.py`
+- `Temp_Test/test_operations_sr_integration.py`
+- `Temp_Test/test_full_webpage_scraping.py`
+
 ## [2026-12-03] Defer 'NOT FOUND' Assignment Until All CDP Waterfall Tiers Complete
 Files changed:
 - `common/cdp_integration.py`:

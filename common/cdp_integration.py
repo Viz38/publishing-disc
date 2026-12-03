@@ -428,9 +428,13 @@ async def fetch_railway_linkedin_data_async(
                     if w_root and w_root != clean_dom:
                         return {"mismatch": VAL_MISMATCH}, False
                 fy_raw = str(r[13] if len(r) > 13 else "").strip()
+                hq_raw = str(r[11] if len(r) > 11 else "").strip()
+                cc_raw = str(r[12] if len(r) > 12 else "").strip().upper()
+                if hq_raw and cc_raw and cc_raw not in hq_raw.upper():
+                    hq_raw = f"{hq_raw}, {cc_raw}"
                 return {
                     "company_name": str(r[4] if len(r) > 4 else "").strip(),
-                    "address": str(r[11] if len(r) > 11 else "").strip(),
+                    "address": hq_raw,
                     "fy": fy_raw if _YEAR_RE.fullmatch(fy_raw) else "",
                     "logo": str(r[19] if len(r) > 19 else "").strip(),
                 }, False
@@ -643,7 +647,31 @@ async def run_cdp_for_domain_async(
     if logo and logo not in (VAL_NOT_FOUND, VAL_MISMATCH) and session is not None:
         logo = await validate_logo_url_async(logo, session, domain=domain, tracxn_token=tracxn_token)
 
-    # 7. Post-processing: clean Company Name & normalize Address
+    # 7. Post-processing: LLM formatting for Company Name & Address (City, State, Country)
+    if gemini_fn is not None and (
+        (company_name and company_name not in (VAL_NOT_FOUND, VAL_MISMATCH))
+        or (address and address not in (VAL_NOT_FOUND, VAL_MISMATCH))
+    ):
+        try:
+            fmt_prompt = (
+                "Format the following company profile fields cleanly and return ONLY valid JSON with keys "
+                '"company_name" and "address":\n'
+                "- company_name: official brand name without legal suffixes (Inc, Ltd, Pvt Ltd, LLC) or taglines.\n"
+                "- address: standardized 'City, State, Country' (expand country codes like IN->India, NG->Nigeria, US->United States, GB->United Kingdom).\n\n"
+                f"Input: company_name={company_name!r}, address={address!r}"
+            )
+            fmt_res = await gemini_fn(fmt_prompt, gemini_token, session=session)
+            fmt_raw = fmt_res.get("output", "") if isinstance(fmt_res, dict) else str(fmt_res or "")
+            m = re.search(r"\{.*\}", fmt_raw, re.DOTALL)
+            if m:
+                fmt_data = json.loads(m.group(0))
+                if company_name and company_name not in (VAL_NOT_FOUND, VAL_MISMATCH) and fmt_data.get("company_name"):
+                    company_name = str(fmt_data["company_name"]).strip()
+                if address and address not in (VAL_NOT_FOUND, VAL_MISMATCH) and fmt_data.get("address"):
+                    address = str(fmt_data["address"]).strip()
+        except Exception as e:
+            logger.debug(f"CDP LLM post-formatting skipped for {domain}: {e}")
+
     if company_name and company_name not in (VAL_NOT_FOUND, VAL_MISMATCH):
         company_name = clean_company_name(company_name)
     if address and address not in (VAL_NOT_FOUND, VAL_MISMATCH):
