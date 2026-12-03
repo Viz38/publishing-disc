@@ -55,7 +55,7 @@ from common import (
     clean_tc_markdown,
 )
 from common.website_classifier import classify_website, TERMINAL_SKIP_STATUSES
-from common.cdp_integration import is_cdp_ready_for_publish, run_cdp_for_domain_async
+from common.cdp_integration import is_cdp_ready_for_publish, publish_cdp_to_tracxn_async, run_cdp_for_domain_async
 from common.sr_integration import (
     OP_SCHEMA_COL_COUNT,
     OP_IDX_SD,
@@ -5085,22 +5085,25 @@ async def Integrated_Process_domain(
             preview_55_row[51] = cf_if_status
             preview_55_row[52] = if_pf_status
             eligible_cpt_str = "Yes" if is_operations_row_eligible_for_cpt(preview_55_row) else "No"
-            cdp_pub_status = cdp_res.get("published_status") or (
-                "READY"
-                if is_cdp_ready_for_publish(
-                    output_data_if,
-                    output_data_feed,
-                    sr_sd,
-                    sr_ld,
-                    final_pub_funnel_name,
-                    cf_if_status,
-                    if_pf_status,
-                    combined_hashtags_str,
-                    eligible_cpt_str,
-                    cdp_res,
-                )
-                else "SKIPPED"
-            )
+            if cdp_res.get("published_status") == "PUBLISHED":
+                cdp_pub_status = "PUBLISHED"
+            elif is_cdp_ready_for_publish(
+                output_data_if,
+                output_data_feed,
+                sr_sd,
+                sr_ld,
+                final_pub_funnel_name,
+                cf_if_status,
+                if_pf_status,
+                combined_hashtags_str,
+                eligible_cpt_str,
+                cdp_res,
+            ):
+                dpid = safe_str(rowData[10]).strip() if len(rowData) > 10 else ""
+                pub_tok = TRACXN_KEY_MANAGER.get_token() if 'TRACXN_KEY_MANAGER' in globals() else Tracxn_API_Token
+                cdp_pub_status = await publish_cdp_to_tracxn_async(domain, dpid, cdp_res, pub_tok, session=session)
+            else:
+                cdp_pub_status = "SKIPPED"
 
             # Operations 62-column layout: Cols 18-62 (R through BJ, 45 columns)
             full_write_row = [

@@ -130,6 +130,96 @@ def is_cdp_ready_for_publish(
     return other_valid >= 2
 
 
+async def publish_cdp_to_tracxn_async(
+    domain: str,
+    domain_profile_id: str,
+    cdp_res: Dict[str, str],
+    token: str,
+    session: Optional[aiohttp.ClientSession] = None,
+) -> str:
+    """
+    Executes the Tracxn Publishing Write API (PUT /data/entities/2.0/domain-profile)
+    to publish a company profile with its CDP data points.
+    Returns 'PUBLISHED' on success, or an error/status string.
+    """
+    if not domain_profile_id or not token:
+        return "SKIPPED_NO_TOKEN"
+
+    invalid = {"", VAL_NOT_FOUND, VAL_MISMATCH}
+    hm: Dict[str, Any] = {
+        "id": domain_profile_id,
+        "domain": {"value": domain},
+        "status": {"value": "PUBLISHED"},
+    }
+    cn = str(cdp_res.get("company_name") or "").strip()
+    if cn.upper() not in invalid:
+        hm["companyName"] = {"value": cn}
+    fy = str(cdp_res.get("fy") or "").strip()
+    if fy.upper() not in invalid:
+        hm["foundedYear"] = {"value": fy}
+    logo = str(cdp_res.get("logo") or "").strip()
+    if logo.upper() not in invalid:
+        hm["companyLogo"] = {"value": logo}
+
+    sm = str(cdp_res.get("social_media") or "")
+    for label, field in (
+        ("LinkedIn", "linkedInHandle"),
+        ("Twitter", "twitterHandle"),
+        ("Facebook", "facebookHandle"),
+        ("Blog", "blogUrl"),
+    ):
+        m = re.search(rf"{label}:\s*(\S+)", sm, re.I)
+        if m:
+            hm[field] = {"value": m.group(1).strip()}
+
+    cd = str(cdp_res.get("contact_details") or "")
+    em_m = re.search(r"Email:\s*([^|]+)", cd, re.I)
+    if em_m:
+        emails = [e.strip() for e in em_m.group(1).split(",") if e.strip()]
+        if emails:
+            hm["domainEmailList"] = {"value": {"others": emails}}
+    ph_m = re.search(r"Phone:\s*([^|]+)", cd, re.I)
+    if ph_m:
+        phones = [p.strip() for p in ph_m.group(1).split(",") if p.strip()]
+        if phones:
+            hm["domainPhoneList"] = {"value": phones}
+
+    headers = {
+        "Content-Type": "application/json",
+        "accessToken": token,
+        "cache-control": "no-cache",
+        "X-Request-Source": "vishnu.bhagirathan@tracxn.com | Python | CDP Publish Write API | Discovery-Engine",
+    }
+    close_sess = False
+    active_sess = session
+    if active_sess is None:
+        active_sess = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+        close_sess = True
+    try:
+        async with active_sess.put(
+            "https://platform.tracxn.com/data/entities/2.0/domain-profile",
+            json=hm,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as resp:
+            text = await resp.text()
+            try:
+                rj = json.loads(text)
+            except Exception:
+                rj = {}
+            if resp.status == 200 or rj.get("message") in (
+                "Successfully updated the object",
+                "Successfully created the object",
+            ):
+                return "PUBLISHED"
+            return f"FAILED: HTTP {resp.status} {text[:120]}"
+    except Exception as e:
+        return f"FAILED: {str(e)[:120]}"
+    finally:
+        if close_sess:
+            await active_sess.close()
+
+
 def _clean_list_dedup(items: List[str], limit: int = 5) -> List[str]:
     seen = set()
     out: List[str] = []
