@@ -3975,10 +3975,11 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
     sr_sd = safe_str(row[OP_IDX_SD]).strip() if len(row) > OP_IDX_SD else ""
     sr_ld = safe_str(row[OP_IDX_LD]).strip() if len(row) > OP_IDX_LD else ""
 
-    if mode != "phase2" and col_ak_input and not is_valid_sd_ld(sr_sd, sr_ld):
+    sd_ld_input = final_raw_data or col_ak_input
+    if mode != "phase2" and sd_ld_input and not is_valid_sd_ld(sr_sd, sr_ld):
         sr_sd, sr_ld = await generate_sr_sd_ld_async(
             domain,
-            col_ak_input,
+            sd_ld_input,
             Gemini_API_ASYNC,
             gemini_token=GEMINI_TOKEN,
             session=session,
