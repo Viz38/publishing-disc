@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-03] Add Tracxn S3 Logo Upload to CDP Integration
+Files changed:
+- `common/cdp_integration.py`:
+  - Added `upload_logo_to_s3_async()` using Tracxn's `/fm/upload/multi-part` + `/complete` endpoints and wired it into `validate_logo_url_async()` when `tracxn_token` is provided.
+Reason:
+Host validated company logos on Tracxn S3 (matching `logo_new_pipeline.py`), while keeping Tracxn Publish Write API pending.
+Related tests:
+- `Temp_Test/test_cdp_integration.py`
+- `Temp_Test/test_website_classifier.py`
+- `Temp_Test/test_operations_sr_integration.py`
+- `Temp_Test/test_full_webpage_scraping.py`
+
 ## [2026-12-03] Poll Railway Sheet Until Col C Status Becomes 'closed'
 Files changed:
 - `common/cdp_integration.py`:

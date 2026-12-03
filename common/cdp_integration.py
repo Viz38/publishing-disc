@@ -308,11 +308,68 @@ async def search_linkedin_url_async(
     return ""
 
 
+async def upload_logo_to_s3_async(
+    img_bytes: bytes,
+    domain: str,
+    mime_type: str,
+    session: aiohttp.ClientSession,
+    tracxn_token: str,
+) -> str:
+    """Uploads validated logo bytes to Tracxn S3 via multipart upload and returns s3Url."""
+    if not img_bytes or not tracxn_token or not session:
+        return ""
+    ext = "png" if "png" in mime_type else ("svg" if "svg" in mime_type else "jpg")
+    file_name = f"{extract_registrable_domain(domain) or 'logo'}.{ext}"
+    headers = {
+        "Content-Type": "application/json",
+        "accessToken": tracxn_token,
+        "cache-control": "no-cache",
+        "X-Request-Source": "vishnu.bhagirathan@tracxn.com | Python | CDP Logo S3 | Discovery-Engine",
+    }
+    try:
+        init_payload = {
+            "metadata": {"fileName": file_name, "contentLength": len(img_bytes), "contentType": mime_type or "image/png"},
+            "maxChunkSize": 5 * 1024 * 1024,
+            "data": {},
+        }
+        async with session.post(
+            "https://platform.tracxn.com/fm/upload/multi-part",
+            json=init_payload, headers=headers, timeout=aiohttp.ClientTimeout(total=15),
+        ) as resp:
+            init_data = await resp.json()
+        upload_id = init_data.get("uploadId")
+        signed_urls = init_data.get("uploadPartSignedUrls") or []
+        if not upload_id or not signed_urls:
+            return ""
+        part_url = signed_urls[0].get("signedUrl") if isinstance(signed_urls[0], dict) else signed_urls[0]
+        async with session.put(part_url, data=img_bytes, timeout=aiohttp.ClientTimeout(total=20)) as put_resp:
+            if put_resp.status not in (200, 204):
+                return ""
+            etag = put_resp.headers.get("ETag", "").strip('"')
+        comp_payload = {
+            "uploadedParts": [{"partNumber": 1, "eTag": etag}],
+            "uploadId": upload_id,
+            "key": init_data.get("key", ""),
+            "bucket": init_data.get("bucket", ""),
+        }
+        async with session.post(
+            "https://platform.tracxn.com/fm/upload/multi-part/complete",
+            json=comp_payload, headers=headers, timeout=aiohttp.ClientTimeout(total=15),
+        ) as comp_resp:
+            comp_data = await comp_resp.json()
+        return str(comp_data.get("s3Url") or "").strip()
+    except Exception as e:
+        logger.debug(f"Tracxn S3 logo upload failed for {domain}: {e}")
+        return ""
+
+
 async def validate_logo_url_async(
     logo_url: str,
     session: Optional[aiohttp.ClientSession],
+    domain: str = "",
+    tracxn_token: str = "",
 ) -> str:
-    """Validates that a candidate logo URL is reachable and returns an image."""
+    """Validates that a candidate logo URL is reachable and uploads to Tracxn S3 if token provided."""
     if not logo_url or logo_url in (VAL_NOT_FOUND, VAL_MISMATCH) or not session:
         return logo_url
     try:
@@ -323,7 +380,13 @@ async def validate_logo_url_async(
         ) as resp:
             ctype = str(resp.headers.get("Content-Type", "")).lower()
             if resp.status == 200 and ("image/" in ctype or logo_url.lower().endswith((".png", ".jpg", ".jpeg", ".svg", ".webp"))):
-                return str(resp.url)
+                final_u = str(resp.url)
+                if tracxn_token:
+                    img_bytes = await resp.read()
+                    s3_url = await upload_logo_to_s3_async(img_bytes, domain, ctype or "image/png", session, tracxn_token)
+                    if s3_url:
+                        return s3_url
+                return final_u
     except Exception:
         pass
     return VAL_NOT_FOUND
@@ -577,7 +640,7 @@ async def run_cdp_for_domain_async(
 
     # 6. Validate candidate logo URL & upload to Tracxn S3 if token provided
     if logo and logo not in (VAL_NOT_FOUND, VAL_MISMATCH) and session is not None:
-        logo = await validate_logo_url_async(logo, session)
+        logo = await validate_logo_url_async(logo, session, domain=domain, tracxn_token=tracxn_token)
 
     # 7. Post-processing: clean Company Name & normalize Address
     if company_name and company_name not in (VAL_NOT_FOUND, VAL_MISMATCH):
