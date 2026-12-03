@@ -4769,18 +4769,17 @@ async def Integrated_Process_domain(
                             scrappingBeautySoup = home_body
 
             # 4. Mandatory Waterfall Scraper Fallback:
-            # If home_body is still empty or unusable (whether TC was skipped due to AG/AH, in PROCESSING, FAILED, or SUCCESS with empty S3),
-            # Waterfall Scraper MUST attempt scraping at least once!
-            if not home_body or len(home_body.strip()) < 50:
+            # If home_body is empty or < 400 chars (sparse/JS shell), reattempt with Waterfall Scraper.
+            if not home_body or len(home_body.strip()) < 400:
                 logging.info(
-                    f"Tech Crawler yielded no usable raw data for {domain} (TC Status: {tc_status}). "
-                    "Executing mandatory Waterfall Scraper fallback..."
+                    f"Tech Crawler yielded < 400 chars for {domain} ({len(home_body.strip()) if home_body else 0} chars, TC Status: {tc_status}). "
+                    "Executing Waterfall Scraper fallback..."
                 )
                 waterfall_scraper = WaterfallScraper()
                 wf_sem = get_waterfall_semaphore()
                 async with wf_sem:
                     wf_body, scrape_method = await waterfall_scraper.scrape_domain(session, domain)
-                if wf_body and len(wf_body.strip()) >= 50:
+                if wf_body and len(wf_body.strip()) >= 50 and len(wf_body.strip()) >= len((home_body or "").strip()):
                     home_body = wf_body
                     scrappingBeautySoup = wf_body
                     tc_status = f"SUCCESS: {len(scrappingBeautySoup)}"
