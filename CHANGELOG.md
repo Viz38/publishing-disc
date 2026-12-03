@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-03] Poll Railway Sheet Until Col C Status Becomes 'closed'
+Files changed:
+- `common/cdp_integration.py`:
+  - Updated `fetch_railway_linkedin_data_async()` to poll the Railway sheet until Col C status becomes `"closed"` (instead of timing out after 30s) before proceeding to the next CDP waterfall tier.
+Reason:
+Railway LinkedIn-profile scraping has variable completion times; downstream waterfall steps should only run after Col C transitions from `"open"` to `"closed"`.
+Related tests:
+- `Temp_Test/test_cdp_integration.py`
+- `Temp_Test/test_website_classifier.py`
+- `Temp_Test/test_operations_sr_integration.py`
+- `Temp_Test/test_full_webpage_scraping.py`
+
 ## [2026-12-03] Enforce Cost-Ordered CDP Waterfall (LinkedIn+Railway -> Website -> CompanyEnrich/DDGS/Serper)
 Files changed:
 - `common/cdp_integration.py`:

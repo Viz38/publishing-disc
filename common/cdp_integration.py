@@ -334,11 +334,12 @@ async def fetch_railway_linkedin_data_async(
     linkedin_url: str,
     gc: Any = None,
     railway_sheet_id: str = RAILWAY_SPREADSHEET_ID,
-    poll_timeout_sec: float = 30.0,
+    poll_interval_sec: float = 10.0,
 ) -> Dict[str, str]:
     """
     Reads or submits a LinkedIn company URL to the Railway Google Sheet
-    (1kQp-v-nyAb-dxnR2QVuLozpkYLZC9CYWlFZp6LEwJXo) and extracts companyName, HQ, FY, Logo.
+    (1kQp-v-nyAb-dxnR2QVuLozpkYLZC9CYWlFZp6LEwJXo) and polls until Col C
+    status becomes 'closed' (not 'open'), then returns companyName, HQ, FY, Logo.
     """
     clean_dom = extract_registrable_domain(domain)
     if not clean_dom or not linkedin_url or gc is None or not railway_sheet_id:
@@ -354,6 +355,9 @@ async def fetch_railway_linkedin_data_async(
             r_dom = extract_registrable_domain(r[1] if len(r) > 1 else "")
             r_li = str(r[2] if len(r) > 2 else "").strip().lower()
             if r_dom == clean_dom or (r_li and r_li == linkedin_url.strip().lower()):
+                col_c_status = str(r[2] if len(r) > 2 else "").strip().lower()
+                if col_c_status != "closed":
+                    return None, False
                 w_site = str(r[15] if len(r) > 15 else "").strip()
                 if w_site:
                     w_root = extract_registrable_domain(w_site)
@@ -370,16 +374,11 @@ async def fetch_railway_linkedin_data_async(
         return None, True
 
     try:
-        res, submitted = await asyncio.to_thread(_sync_lookup_or_submit)
-        if res is not None:
-            return res
-        if submitted and poll_timeout_sec > 0:
-            deadline = asyncio.get_running_loop().time() + poll_timeout_sec
-            while asyncio.get_running_loop().time() < deadline:
-                await asyncio.sleep(5.0)
-                res2, _ = await asyncio.to_thread(_sync_lookup_or_submit)
-                if res2 and any(res2.get(k) for k in ("company_name", "fy", "address", "logo", "mismatch")):
-                    return res2
+        res, _ = await asyncio.to_thread(_sync_lookup_or_submit)
+        while res is None:
+            await asyncio.sleep(poll_interval_sec)
+            res, _ = await asyncio.to_thread(_sync_lookup_or_submit)
+        return res
     except Exception as e:
         logger.debug(f"Railway LinkedIn lookup failed for {domain}: {e}")
     return {}
