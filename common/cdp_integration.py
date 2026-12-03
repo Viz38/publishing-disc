@@ -45,6 +45,33 @@ RAILWAY_SPREADSHEET_ID = os.getenv(
     "RAILWAY_SPREADSHEET_ID",
     "1JjUuskO6JUDAPace0-58azoGLrMltP1424fEVrAE-zY",
 )
+CONSOLIDATED_PROMPTS_SHEET_ID = os.getenv(
+    "CONSOLIDATED_PROMPTS_SHEET_ID",
+    "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k",
+)
+_CACHED_CDP_PROMPTS: Optional[Dict[str, str]] = None
+
+
+def load_cdp_prompts(gc: Any = None, sheet_id: Optional[str] = None) -> Dict[str, str]:
+    """Loads CDP prompts from 'Companies Data - Prompts' in the centralized prompt sheet."""
+    global _CACHED_CDP_PROMPTS
+    if _CACHED_CDP_PROMPTS is not None:
+        return _CACHED_CDP_PROMPTS
+    sid = (sheet_id or CONSOLIDATED_PROMPTS_SHEET_ID).strip()
+    if gc is None or not sid:
+        return {}
+    try:
+        ws = gc.open_by_key(sid).worksheet("Companies Data - Prompts")
+        rows = ws.get_all_values()
+        parsed: Dict[str, str] = {}
+        for r in rows[1:]:
+            if len(r) >= 3 and r[1].strip():
+                parsed[r[1].strip()] = r[2]
+        _CACHED_CDP_PROMPTS = parsed
+        return parsed
+    except Exception as e:
+        logger.debug(f"Could not load CDP prompts from {sid}: {e}")
+        return {}
 
 _SOCIAL_PATTERNS = {
     "LinkedIn": re.compile(r"https?://(?:[a-z]{2,3}\.)?linkedin\.com/(?:company|in|school)/[A-Za-z0-9\-_%]+", re.I),
@@ -512,15 +539,19 @@ async def extract_cdp_with_gemini_async(
     if not raw_data or not gemini_fn:
         return {}
     snippet = str(raw_data)[:14000]
-    prompt = (
-        f"Extract company profile data points for domain '{domain}' strictly from the website text below.\n"
-        "Return ONLY valid JSON with keys:\n"
-        '  "company_name": official company name (or "NOT FOUND"),\n'
-        '  "fy": 4-digit founded year like "2018" (or "NOT FOUND"),\n'
-        '  "address": headquarters city/state/country (or "NOT FOUND"),\n'
-        '  "logo": direct logo image URL if present (or "NOT FOUND")\n\n'
-        f"Website Text:\n{snippet}"
-    )
+    tpl = (_CACHED_CDP_PROMPTS or {}).get("CDP - Website Extraction", "")
+    if tpl:
+        prompt = tpl.replace("{domain}", str(domain)).replace("{raw_data}", snippet)
+    else:
+        prompt = (
+            f"Extract company profile data points for domain '{domain}' strictly from the website text below.\n"
+            "Return ONLY valid JSON with keys:\n"
+            '  "company_name": official company name (or "NOT FOUND"),\n'
+            '  "fy": 4-digit founded year like "2018" (or "NOT FOUND"),\n'
+            '  "address": headquarters city/state/country (or "NOT FOUND"),\n'
+            '  "logo": direct logo image URL if present (or "NOT FOUND")\n\n'
+            f"Website Text:\n{snippet}"
+        )
     try:
         res = await gemini_fn(prompt, gemini_token, session=session)
         raw_out = res.get("output", "") if isinstance(res, dict) else str(res or "")
@@ -554,6 +585,8 @@ async def run_cdp_for_domain_async(
     Runs the full CDP (Company Data Points) extraction for a single domain
     using already-scraped raw_data (zero re-scraping) + SMCP local lookup.
     """
+    if gc is not None and _CACHED_CDP_PROMPTS is None:
+        await asyncio.to_thread(load_cdp_prompts, gc)
     row = existing_row or []
     def _existing(idx: int) -> str:
         return str(row[idx]).strip() if len(row) > idx and str(row[idx]).strip() else ""
@@ -654,13 +687,17 @@ async def run_cdp_for_domain_async(
         or (address and address not in (VAL_NOT_FOUND, VAL_MISMATCH))
     ):
         try:
-            fmt_prompt = (
-                "Format the following company profile fields cleanly and return ONLY valid JSON with keys "
-                '"company_name" and "address":\n'
-                "- company_name: official brand name without legal suffixes (Inc, Ltd, Pvt Ltd, LLC) or taglines.\n"
-                "- address: standardized 'City, State, Country' (expand country codes like IN->India, NG->Nigeria, US->United States, GB->United Kingdom).\n\n"
-                f"Input: company_name={company_name!r}, address={address!r}"
-            )
+            fmt_tpl = (_CACHED_CDP_PROMPTS or {}).get("CDP - Post-Formatting", "")
+            if fmt_tpl:
+                fmt_prompt = fmt_tpl.replace("{company_name!r}", repr(company_name)).replace("{address!r}", repr(address))
+            else:
+                fmt_prompt = (
+                    "Format the following company profile fields cleanly and return ONLY valid JSON with keys "
+                    '"company_name" and "address":\n'
+                    "- company_name: official brand name without legal suffixes (Inc, Ltd, Pvt Ltd, LLC) or taglines.\n"
+                    "- address: standardized 'City, State, Country' (expand country codes like IN->India, NG->Nigeria, US->United States, GB->United Kingdom).\n\n"
+                    f"Input: company_name={company_name!r}, address={address!r}"
+                )
             fmt_res = await gemini_fn(fmt_prompt, gemini_token, session=session)
             fmt_raw = fmt_res.get("output", "") if isinstance(fmt_res, dict) else str(fmt_res or "")
             m = re.search(r"\{.*\}", fmt_raw, re.DOTALL)
