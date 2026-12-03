@@ -415,25 +415,25 @@ async def fetch_railway_linkedin_data_async(
         ws = sh.get_worksheet(0)
         rows = ws.get_all_values()
         for r in rows[1:]:
-            r_dom = extract_registrable_domain(r[1] if len(r) > 1 else "")
-            r_li = str(r[2] if len(r) > 2 else "").strip().lower()
+            r_dom = extract_registrable_domain(r[0] if len(r) > 0 else "")
+            r_li = str(r[1] if len(r) > 1 else "").strip().lower()
             if r_dom == clean_dom or (r_li and r_li == linkedin_url.strip().lower()):
                 col_c_status = str(r[2] if len(r) > 2 else "").strip().lower()
                 if col_c_status != "closed":
                     return None, False
-                w_site = str(r[15] if len(r) > 15 else "").strip()
+                w_site = str(r[14] if len(r) > 14 else "").strip()
                 if w_site:
                     w_root = extract_registrable_domain(w_site)
                     if w_root and w_root != clean_dom:
                         return {"mismatch": VAL_MISMATCH}, False
-                fy_raw = str(r[14] if len(r) > 14 else "").strip()
+                fy_raw = str(r[13] if len(r) > 13 else "").strip()
                 return {
-                    "company_name": str(r[5] if len(r) > 5 else "").strip(),
-                    "address": str(r[12] if len(r) > 12 else "").strip(),
+                    "company_name": str(r[4] if len(r) > 4 else "").strip(),
+                    "address": str(r[11] if len(r) > 11 else "").strip(),
                     "fy": fy_raw if _YEAR_RE.fullmatch(fy_raw) else "",
-                    "logo": str(r[20] if len(r) > 20 else "").strip(),
+                    "logo": str(r[19] if len(r) > 19 else "").strip(),
                 }, False
-        ws.append_row(["", clean_dom, linkedin_url], value_input_option="RAW")
+        ws.append_row([clean_dom, linkedin_url, "open"], value_input_option="RAW")
         return None, True
 
     try:

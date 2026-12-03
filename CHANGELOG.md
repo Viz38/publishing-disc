@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-03] Fix Railway Sheet Column Indices (A=domain, B=linkedInUrl, C=Ticket)
+Files changed:
+- `common/cdp_integration.py`:
+  - Fixed `fetch_railway_linkedin_data_async()` to match the actual Railway sheet header (`r[0]=domain`, `r[1]=linkedInUrl`, `r[2]=Ticket`, `r[4]=companyName`, `r[11]=headquarters`, `r[13]=foundedYear`, `r[14]=website`, `r[19]=logo`) and append `[clean_dom, linkedin_url, "open"]`.
+Reason:
+Previous 1-based offset (`r[1]=domain`, `r[2]=linkedInUrl`) prevented Railway row matching and `Ticket="open"` submission.
+Related tests:
+- `Temp_Test/test_cdp_integration.py`
+- `Temp_Test/test_website_classifier.py`
+- `Temp_Test/test_operations_sr_integration.py`
+- `Temp_Test/test_full_webpage_scraping.py`
+
 ## [2026-12-03] Add Tracxn S3 Logo Upload to CDP Integration
 Files changed:
 - `common/cdp_integration.py`:
