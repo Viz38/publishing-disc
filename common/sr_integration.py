@@ -13,8 +13,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger("SRIntegration")
 
-# --- Operations 55-Column Schema Indices (0-based) ---
-OP_SCHEMA_COL_COUNT = 55  # Cols A (0) through BC (54)
+# --- Operations 62-Column Schema Indices (0-based) ---
+OP_SCHEMA_COL_COUNT = 62  # Cols A (0) through BJ (61)
 
 OP_IDX_DOMAIN = 0
 OP_IDX_PROFILE_ID = 10
@@ -41,6 +41,13 @@ OP_IDX_CF_IF_STATUS = 51        # AZ: CF->IF Movement
 OP_IDX_IF_PF_STATUS = 52        # BA: IF->PF Movement
 OP_IDX_HASHTAGS_ADDED = 53      # BB: Hashtags Added
 OP_IDX_ELIGIBLE_CPT = 54        # BC: Eligible for CPT?
+OP_IDX_COMPANY_NAME = 55        # BD: Company Name
+OP_IDX_FY = 56                  # BE: FY
+OP_IDX_LOGO = 57                # BF: Logo
+OP_IDX_ADDRESS = 58             # BG: Address
+OP_IDX_SOCIAL_MEDIA = 59        # BH: Social Media
+OP_IDX_CONTACT_DETAILS = 60     # BI: Contact Details
+OP_IDX_PUBLISHED_STATUS = 61    # BJ: Published Status
 
 DEFAULT_SR_PROMPTS_SHEET_ID = os.getenv(
     "CONSOLIDATED_PROMPTS_SHEET_ID",

@@ -1,6 +1,25 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-03] Integrate Parallel CDP (Company Data Points) & 62-Col Schema (BD-BJ)
+Files changed:
+- `common/cdp_integration.py`:
+  - Added async `run_cdp_for_domain_async()`, `lookup_smcp_sqlite()`, `extract_social_and_contact_from_raw()`, and `extract_cdp_with_gemini_async()` reusing already-scraped `raw_data` (no `tc_content.db`, no re-scraping).
+  - Enforced `"MISMATCH"` for rejected/mismatched matches and `"NOT FOUND"` for missing data points (no `LI Rejected` tab or `MIS Control Sheet`).
+- `common/sr_integration.py` & `common/local_cache.py`:
+  - Extended `OP_SCHEMA_COL_COUNT` to `62` (`A`–`BJ`), adding `BD`–`BJ` (`Company Name`, `FY`, `Logo`, `Address`, `Social Media`, `Contact Details`, `Published Status`) to `CSV_FIELDS`, `hydrate_row_from_cache()`, and `build_57col_write_row()`.
+- `common/pipeline_engine.py`:
+  - Wired `asyncio.gather(branch_a, branch_b)` in `Integrated_Process_domain` so `(Discovery + SR)` and `(CDP)` run in parallel on the same scraped `raw_data`, writing `45` columns (`R`–`BJ`) to `CF_IF_Engine_Database` and `LOCAL_CACHE`.
+- `Temp_Test/test_cdp_integration.py`:
+  - Added unit tests for 62-col indices, Social Media + Contact Details extraction, `"MISMATCH"`, and `"NOT FOUND"`.
+Reason:
+Consolidate CDP Company Data Points (`BD`–`BJ`) into the `Operations` pipeline in parallel with Discovery + SR without re-scraping or maintaining separate SQLite/control sheets.
+Related tests:
+- `Temp_Test/test_cdp_integration.py`
+- `Temp_Test/test_website_classifier.py`
+- `Temp_Test/test_operations_sr_integration.py`
+- `Temp_Test/test_full_webpage_scraping.py`
+
 ## [2026-12-03] Add Pre-Scrape Website Classifier (Working / Parked / Redirection / Not Working)
 Files changed:
 - `common/website_classifier.py`:

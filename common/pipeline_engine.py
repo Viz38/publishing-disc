@@ -55,6 +55,7 @@ from common import (
     clean_tc_markdown,
 )
 from common.website_classifier import classify_website, TERMINAL_SKIP_STATUSES
+from common.cdp_integration import run_cdp_for_domain_async
 from common.sr_integration import (
     OP_SCHEMA_COL_COUNT,
     OP_IDX_SD,
@@ -4918,18 +4919,32 @@ async def Integrated_Process_domain(
             geminiRawDataInput = geminiRawDataInput[:49000]
             geminiRevQuerySum = geminiRevQuerySum[:49000]
 
-            AI_Engine_Output_Result = await Extract_AI_Engine_Output(
+            # Parallel Fan-Out: Branch A (Discovery + SR) & Branch B (CDP) sharing scraped raw_data
+            branch_a = Extract_AI_Engine_Output(
                 rowData, scrappingBeautySoup, SHEET_ID, EXTRACTING_SHEET_NAME,
                 cache_id_IF_Prediction, token_IF_Prediction, date_IF_Prediction,
                 status_IF_Prediction, exp_date_IF_Prediction, config_funnel_prompt,
                 config_funnel_id_prompt, config_funnel_name_prompt,
                 config_funnel_name_Feed_Cached_prompt, config_funnel_name_Feed_Cached_API_Token,
                 config_funnel_name_Feed_Cached_Model, config_funnel_name_Feed_Cached_Gen_Date,
-                config_funnel_name_Feed_Cached_Final_Status,token_rotator,
+                config_funnel_name_Feed_Cached_Final_Status, token_rotator,
                 mode=mode,
                 session=session,
                 precomputed_summary=precomputed_summary
             )
+            if mode == "full":
+                branch_b = run_cdp_for_domain_async(
+                    domain,
+                    scrappingBeautySoup,
+                    gemini_fn=Gemini_API_ASYNC,
+                    gemini_token=GEMINI_TOKEN,
+                    session=session,
+                    existing_row=rowData,
+                )
+                AI_Engine_Output_Result, cdp_res = await asyncio.gather(branch_a, branch_b)
+            else:
+                AI_Engine_Output_Result = await branch_a
+                cdp_res = {}
 
             # Unpack AI Engine Outputs (Col AN receives summary_status, Col AO receives output_data_summery)
             final_raw_data = AI_Engine_Output_Result[0]
@@ -5070,8 +5085,9 @@ async def Integrated_Process_domain(
             preview_55_row[51] = cf_if_status
             preview_55_row[52] = if_pf_status
             eligible_cpt_str = "Yes" if is_operations_row_eligible_for_cpt(preview_55_row) else "No"
+            cdp_pub_status = cdp_res.get("published_status") or ("READY" if eligible_cpt_str == "Yes" else "SKIPPED")
 
-            # Operations 55-column layout: Cols 18-55 (R through BC, 38 columns)
+            # Operations 62-column layout: Cols 18-62 (R through BJ, 45 columns)
             full_write_row = [
                 safe_str(rowData[17]) or enginePickedTime,  # Col 18 (R): Database Added Time
                 enginePickedTime,                           # Col 19 (S): Engine Pick Time
@@ -5111,6 +5127,13 @@ async def Integrated_Process_domain(
                 if_pf_status,                               # Col 53 (BA): IF->PF Movement
                 combined_hashtags_str,                      # Col 54 (BB): Hashtags Added (SR + Discovery)
                 eligible_cpt_str,                           # Col 55 (BC): Eligible for CPT? (Yes/No)
+                cdp_res.get("company_name", ""),            # Col 56 (BD): Company Name
+                cdp_res.get("fy", ""),                      # Col 57 (BE): FY
+                cdp_res.get("logo", ""),                    # Col 58 (BF): Logo
+                cdp_res.get("address", ""),                 # Col 59 (BG): Address
+                cdp_res.get("social_media", ""),            # Col 60 (BH): Social Media
+                cdp_res.get("contact_details", ""),         # Col 61 (BI): Contact Details
+                cdp_pub_status,                             # Col 62 (BJ): Published Status
             ]
             AI_Engine_Result_Array.append(full_write_row)
             write_start_col = 18
@@ -5155,6 +5178,13 @@ async def Integrated_Process_domain(
                 "discovery_bq": discovery_bq,
                 "combined_hashtags": combined_hashtags_str,
                 "eligible_cpt": eligible_cpt_str,
+                "cdp_company_name": cdp_res.get("company_name", ""),
+                "cdp_fy": cdp_res.get("fy", ""),
+                "cdp_logo": cdp_res.get("logo", ""),
+                "cdp_address": cdp_res.get("address", ""),
+                "cdp_social_media": cdp_res.get("social_media", ""),
+                "cdp_contact_details": cdp_res.get("contact_details", ""),
+                "cdp_published_status": cdp_pub_status,
                 "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
             })
 
@@ -5738,7 +5768,7 @@ async def Integrated_Extract_domains(
         expected_cols = 7
     else:
         target_start_col = 18
-        expected_cols = 38
+        expected_cols = 45
 
     sheet_write_queue = asyncio.Queue(maxsize=2000)
 
