@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-03] Add Blog URL Detection to Social Media Extraction
+Files changed:
+- `common/cdp_integration.py`:
+  - Added `Blog` pattern to `_SOCIAL_PATTERNS` so `BH` (`Social Media`) extracts `LinkedIn`, `Twitter`, `Facebook`, `Instagram`, and `Blog` URLs matching `console_write_api.py`.
+Reason:
+Match all social/web fields (`linkedInHandle`, `twitterHandle`, `facebookHandle`, `blogUrl`) supported by `cpt_pipeline_new`.
+Related tests:
+- `Temp_Test/test_cdp_integration.py`
+- `Temp_Test/test_website_classifier.py`
+- `Temp_Test/test_operations_sr_integration.py`
+- `Temp_Test/test_full_webpage_scraping.py`
+
 ## [2026-12-03] Add Railway countryCode & LLM Post-Formatting for Company Name and Address
 Files changed:
 - `common/cdp_integration.py`:

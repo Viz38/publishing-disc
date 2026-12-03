@@ -51,6 +51,7 @@ _SOCIAL_PATTERNS = {
     "Twitter": re.compile(r"https?://(?:www\.)?(?:twitter\.com|x\.com)/[A-Za-z0-9_]{2,30}", re.I),
     "Facebook": re.compile(r"https?://(?:www\.)?facebook\.com/[A-Za-z0-9.\-_]{2,60}", re.I),
     "Instagram": re.compile(r"https?://(?:www\.)?instagram\.com/[A-Za-z0-9._]{2,40}", re.I),
+    "Blog": re.compile(r"https?://(?:blog\.[A-Za-z0-9.\-]+|(?:www\.)?[A-Za-z0-9.\-]+\.[A-Za-z]{2,10}/blog(?:/[A-Za-z0-9\-_]*)?)", re.I),
 }
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,10}\b")
 _PHONE_RE = re.compile(r"(?:\+?\d{1,3}[\s\-.]?)?(?:\(?\d{2,4}\)?[\s\-.]?)\d{3,4}[\s\-.]?\d{3,4}")
