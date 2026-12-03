@@ -1,6 +1,15 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-03] Update Default Railway Sheet ID
+Files changed:
+- `common/cdp_integration.py`:
+  - Updated `RAILWAY_SPREADSHEET_ID` default to `1JjUuskO6JUDAPace0-58azoGLrMltP1424fEVrAE-zY`.
+Reason:
+Previous Railway sheet (`1kQp-v-nyAb-dxnR2QVuLozpkYLZC9CYWlFZp6LEwJXo`) hit Google Sheets' document-size limit (`400: This document is too large to continue editing`).
+Related tests:
+- `Temp_Test/test_cdp_integration.py`
+
 ## [2026-12-03] Fix Railway Sheet Column Indices (A=domain, B=linkedInUrl, C=Ticket)
 Files changed:
 - `common/cdp_integration.py`:

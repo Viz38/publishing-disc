@@ -43,7 +43,7 @@ DEFAULT_SMCP_DB_PATH = os.getenv(
 )
 RAILWAY_SPREADSHEET_ID = os.getenv(
     "RAILWAY_SPREADSHEET_ID",
-    "1kQp-v-nyAb-dxnR2QVuLozpkYLZC9CYWlFZp6LEwJXo",
+    "1JjUuskO6JUDAPace0-58azoGLrMltP1424fEVrAE-zY",
 )
 
 _SOCIAL_PATTERNS = {
