@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-03] Resolve RAILWAY_SPREADSHEET_ID Dynamically at Call Time
+Files changed:
+- `common/cdp_integration.py`:
+  - Updated `fetch_railway_linkedin_data_async()` to resolve `os.getenv("RAILWAY_SPREADSHEET_ID")` dynamically at call time instead of locking the import-time default.
+Reason:
+Ensure `.env.main` updates (`RAILWAY_SPREADSHEET_ID=1JjUuskO6JUDAPace0-58azoGLrMltP1424fEVrAE-zY`) take effect even when `dotenv` is loaded after module import.
+Related tests:
+- `Temp_Test/test_cdp_integration.py`
+- `Temp_Test/test_website_classifier.py`
+- `Temp_Test/test_operations_sr_integration.py`
+- `Temp_Test/test_full_webpage_scraping.py`
+
 ## [2026-12-03] Update Default Railway Sheet ID
 Files changed:
 - `common/cdp_integration.py`:

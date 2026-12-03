@@ -396,22 +396,23 @@ async def fetch_railway_linkedin_data_async(
     domain: str,
     linkedin_url: str,
     gc: Any = None,
-    railway_sheet_id: str = RAILWAY_SPREADSHEET_ID,
+    railway_sheet_id: Optional[str] = None,
     poll_interval_sec: float = 10.0,
 ) -> Dict[str, str]:
     """
     Reads or submits a LinkedIn company URL to the Railway Google Sheet
-    (1kQp-v-nyAb-dxnR2QVuLozpkYLZC9CYWlFZp6LEwJXo) and polls until Col C
+    (1JjUuskO6JUDAPace0-58azoGLrMltP1424fEVrAE-zY) and polls until Col C
     status becomes 'closed' (not 'open'), then returns companyName, HQ, FY, Logo.
     """
+    sheet_id = (railway_sheet_id or os.getenv("RAILWAY_SPREADSHEET_ID") or RAILWAY_SPREADSHEET_ID).strip()
     clean_dom = extract_registrable_domain(domain)
-    if not clean_dom or not linkedin_url or gc is None or not railway_sheet_id:
+    if not clean_dom or not linkedin_url or gc is None or not sheet_id:
         return {}
     if "/company/" not in linkedin_url.lower():
         return {}
 
     def _sync_lookup_or_submit() -> Tuple[Optional[Dict[str, str]], bool]:
-        sh = gc.open_by_key(railway_sheet_id)
+        sh = gc.open_by_key(sheet_id)
         ws = sh.get_worksheet(0)
         rows = ws.get_all_values()
         for r in rows[1:]:
