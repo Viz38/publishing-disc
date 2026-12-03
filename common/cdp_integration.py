@@ -79,6 +79,57 @@ _PHONE_RE = re.compile(r"(?:\+?\d{1,3}[\s\-.]?)?(?:\(?\d{2,4}\)?[\s\-.]?)\d{3,4}
 _YEAR_RE = re.compile(r"\b(19\d{2}|20[0-2]\d)\b")
 
 
+def is_cdp_ready_for_publish(
+    if_num: str,
+    feed_num: str,
+    sd: str,
+    ld: str,
+    pub_funnel_name: str,
+    cf_if_status: str,
+    if_pf_status: str,
+    hashtags_added: str,
+    eligible_cpt: str,
+    cdp_res: Dict[str, str],
+) -> bool:
+    """
+    Returns True only when all 7 conditions for Published Status == 'READY' hold:
+      1. Industry (AN) and Feed (AS) present
+      2. Valid SD (AL), LD (AM), and Publishing Funnel (AW)
+      3. CF->IF Movement (AZ) == DONE
+      4. IF->PF Movement (BA) == DONE
+      5. Hashtags Added (BB) non-empty
+      6. Eligible for CPT? (BC) == Yes
+      7. Company Name (BD) valid AND >= 2 of (FY, Logo, Address, Social Media, Contact Details) valid
+    """
+    from common.sr_integration import is_valid_sd_ld
+
+    if not str(if_num or "").strip() or not str(feed_num or "").strip():
+        return False
+    if not is_valid_sd_ld(sd, ld):
+        return False
+    if not str(pub_funnel_name or "").strip().lower().startswith("publishing funnel"):
+        return False
+    if str(cf_if_status or "").strip().upper() != "DONE":
+        return False
+    if str(if_pf_status or "").strip().upper() != "DONE":
+        return False
+    if not str(hashtags_added or "").strip():
+        return False
+    if str(eligible_cpt or "").strip().lower() != "yes":
+        return False
+
+    invalid = {"", VAL_NOT_FOUND, VAL_MISMATCH}
+    cn = str(cdp_res.get("company_name") or "").strip()
+    if cn.upper() in invalid:
+        return False
+    other_valid = sum(
+        1
+        for k in ("fy", "logo", "address", "social_media", "contact_details")
+        if str(cdp_res.get(k) or "").strip().upper() not in invalid
+    )
+    return other_valid >= 2
+
+
 def _clean_list_dedup(items: List[str], limit: int = 5) -> List[str]:
     seen = set()
     out: List[str] = []

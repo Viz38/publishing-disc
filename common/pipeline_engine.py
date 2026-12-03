@@ -55,7 +55,7 @@ from common import (
     clean_tc_markdown,
 )
 from common.website_classifier import classify_website, TERMINAL_SKIP_STATUSES
-from common.cdp_integration import run_cdp_for_domain_async
+from common.cdp_integration import is_cdp_ready_for_publish, run_cdp_for_domain_async
 from common.sr_integration import (
     OP_SCHEMA_COL_COUNT,
     OP_IDX_SD,
@@ -5085,7 +5085,22 @@ async def Integrated_Process_domain(
             preview_55_row[51] = cf_if_status
             preview_55_row[52] = if_pf_status
             eligible_cpt_str = "Yes" if is_operations_row_eligible_for_cpt(preview_55_row) else "No"
-            cdp_pub_status = cdp_res.get("published_status") or ("READY" if eligible_cpt_str == "Yes" else "SKIPPED")
+            cdp_pub_status = cdp_res.get("published_status") or (
+                "READY"
+                if is_cdp_ready_for_publish(
+                    output_data_if,
+                    output_data_feed,
+                    sr_sd,
+                    sr_ld,
+                    final_pub_funnel_name,
+                    cf_if_status,
+                    if_pf_status,
+                    combined_hashtags_str,
+                    eligible_cpt_str,
+                    cdp_res,
+                )
+                else "SKIPPED"
+            )
 
             # Operations 62-column layout: Cols 18-62 (R through BJ, 45 columns)
             full_write_row = [
