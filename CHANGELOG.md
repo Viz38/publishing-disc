@@ -1,6 +1,20 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-03] Add HTML Signal Preservation, SMCP API, CompanyEnrich, LinkedIn Search & Logo Validation to CDP
+Files changed:
+- `common/waterfall_scraper.py`:
+  - Preserved clubbed homepage + subpage raw HTML on `WaterfallScraper.last_html` alongside cleaned text.
+- `common/cdp_integration.py`:
+  - Added `extract_html_signals()` (`og:site_name`, `og:image`/icon logo, social `href`s, `mailto:`/`tel:`), `query_smcp_api_async()`, `query_companyenrich_async()`, `search_linkedin_url_async()` (Serper / DuckDuckGo), and `validate_logo_url_async()`.
+Reason:
+Match `cpt_pipeline_new`'s multi-source enrichment waterfall and raw HTML metadata extraction so FY, Address, Logo, Social Media, and Contact Details are populated without losing HTML signals.
+Related tests:
+- `Temp_Test/test_cdp_integration.py`
+- `Temp_Test/test_website_classifier.py`
+- `Temp_Test/test_operations_sr_integration.py`
+- `Temp_Test/test_full_webpage_scraping.py`
+
 ## [2026-12-03] Integrate Parallel CDP (Company Data Points) & 62-Col Schema (BD-BJ)
 Files changed:
 - `common/cdp_integration.py`:

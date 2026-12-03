@@ -24,8 +24,10 @@ import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urljoin
 
 import aiohttp
+from bs4 import BeautifulSoup
 
 from common.website_classifier import extract_registrable_domain
 
@@ -88,6 +90,211 @@ def extract_social_and_contact_from_raw(raw_data: str, domain: str = "") -> Tupl
     phones = _clean_list_dedup(filtered_phones, limit=3)
 
     return socials, {"emails": emails, "phones": phones}
+
+
+def extract_html_signals(raw_html: str, domain: str = "") -> Dict[str, Any]:
+    """Extracts og:site_name, logo (og:image / icon), social hrefs, and mailto:/tel: from raw HTML."""
+    if not raw_html:
+        return {}
+    base_url = f"https://{extract_registrable_domain(domain) or domain}"
+    soup = BeautifulSoup(raw_html, "html.parser")
+
+    company_name = ""
+    og_site = soup.find("meta", attrs={"property": re.compile(r"^og:site_name$", re.I)})
+    if og_site and og_site.get("content"):
+        company_name = str(og_site["content"]).strip()
+
+    logo = ""
+    for attrs in (
+        {"property": re.compile(r"^og:image$", re.I)},
+        {"name": re.compile(r"^twitter:image$", re.I)},
+    ):
+        tag = soup.find("meta", attrs=attrs)
+        if tag and tag.get("content"):
+            logo = urljoin(base_url, str(tag["content"]).strip())
+            break
+    if not logo:
+        icon = soup.find("link", rel=lambda r: r and any("icon" in str(x).lower() for x in (r if isinstance(r, list) else [r])))
+        if icon and icon.get("href"):
+            logo = urljoin(base_url, str(icon["href"]).strip())
+
+    socials: Dict[str, str] = {}
+    emails: List[str] = []
+    phones: List[str] = []
+    for a in soup.find_all("a", href=True):
+        href = str(a["href"]).strip()
+        low = href.lower()
+        if low.startswith("mailto:"):
+            e = href[7:].split("?")[0].strip()
+            if "@" in e:
+                emails.append(e)
+        elif low.startswith("tel:"):
+            p = href[4:].strip()
+            if sum(ch.isdigit() for ch in p) >= 7:
+                phones.append(p)
+        else:
+            for label, rx in _SOCIAL_PATTERNS.items():
+                if label not in socials and rx.search(href):
+                    socials[label] = href
+
+    return {
+        "company_name": company_name,
+        "logo": logo,
+        "socials": socials,
+        "emails": _clean_list_dedup(emails, limit=3),
+        "phones": _clean_list_dedup(phones, limit=3),
+    }
+
+
+async def query_smcp_api_async(
+    domain: str,
+    session: Optional[aiohttp.ClientSession],
+    tracxn_token: str = "",
+) -> Dict[str, str]:
+    """Queries Tracxn socialmediainternal Read API as fallback when local SMCP SQLite misses."""
+    clean_dom = extract_registrable_domain(domain)
+    if not clean_dom or not session or not tracxn_token:
+        return {}
+    variants = [
+        f"{p}{w}{clean_dom}{s}"
+        for p in ("https://", "http://")
+        for w in ("", "www.")
+        for s in ("", "/")
+    ]
+    payload = {
+        "dataset": "search",
+        "filter": {"website": variants},
+        "sortField": [{"sortField": "createdDate", "order": "DESC"}],
+        "from": 0,
+        "size": 10,
+    }
+    headers = {
+        "accessToken": tracxn_token,
+        "Content-Type": "application/json",
+        "X-Request-Source": "vishnu.bhagirathan@tracxn.com | Python | CDP SMCP Fallback | Discovery-Engine",
+    }
+    try:
+        async with session.post(
+            "https://platform.tracxn.com/api/4.0/socialmediainternal",
+            json=payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=15),
+        ) as resp:
+            if resp.status != 200:
+                return {}
+            body = await resp.json()
+        for item in body.get("result", []):
+            w_root = extract_registrable_domain(item.get("website") or "")
+            if w_root and w_root == clean_dom:
+                fy = str(item.get("foundedYear") or "").strip()
+                return {
+                    "linkedin": str(item.get("linkedInUrl") or "").strip(),
+                    "company_name": str(item.get("companyName") or "").strip(),
+                    "address": str(item.get("headquarters") or "").strip(),
+                    "fy": fy if _YEAR_RE.fullmatch(fy) else "",
+                    "logo": str(item.get("logo") or "").strip(),
+                }
+    except Exception as e:
+        logger.debug(f"SMCP Read API fallback failed for {domain}: {e}")
+    return {}
+
+
+async def query_companyenrich_async(
+    domain: str,
+    session: Optional[aiohttp.ClientSession],
+    api_key: Optional[str] = None,
+) -> Dict[str, str]:
+    """Queries CompanyEnrich API for Company Name, FY, Address, Logo, and LinkedIn."""
+    key = (api_key or os.getenv("COMPANYENRICH_API_KEY", "")).strip()
+    clean_dom = extract_registrable_domain(domain)
+    if not key or not clean_dom or not session:
+        return {}
+    try:
+        async with session.get(
+            f"https://api.companyenrich.com/companies/enrich?domain={clean_dom}",
+            headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+            timeout=aiohttp.ClientTimeout(total=15),
+        ) as resp:
+            if resp.status != 200:
+                return {}
+            data = await resp.json()
+        loc = data.get("location") or {}
+        addr_parts = [loc.get("city") or "", loc.get("state") or "", loc.get("country") or ""]
+        addr = ", ".join(p for p in addr_parts if p)
+        fy = str(data.get("founded_year") or "").strip()
+        socials = data.get("socials") or {}
+        return {
+            "company_name": str(data.get("name") or "").strip(),
+            "fy": fy if _YEAR_RE.fullmatch(fy) else "",
+            "address": addr,
+            "logo": str(data.get("logo_url") or "").strip(),
+            "linkedin": str(socials.get("linkedin_url") or "").strip(),
+        }
+    except Exception as e:
+        logger.debug(f"CompanyEnrich lookup failed for {domain}: {e}")
+        return {}
+
+
+async def search_linkedin_url_async(
+    domain: str,
+    session: Optional[aiohttp.ClientSession],
+    serper_key: Optional[str] = None,
+) -> str:
+    """Searches Serper (if key set) or DuckDuckGo HTML for site:linkedin.com/company "<domain>"."""
+    clean_dom = extract_registrable_domain(domain)
+    if not clean_dom or not session:
+        return ""
+    s_key = (serper_key or os.getenv("SERPER_API_KEY", "")).strip()
+    query = f'site:linkedin.com/company "{clean_dom}"'
+    try:
+        if s_key:
+            async with session.post(
+                "https://google.serper.dev/search",
+                json={"q": query, "num": 5},
+                headers={"X-API-KEY": s_key, "Content-Type": "application/json"},
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    for item in data.get("organic", []):
+                        link = str(item.get("link") or "")
+                        if "linkedin.com/company/" in link.lower():
+                            return link.split("?")[0]
+        async with session.get(
+            "https://html.duckduckgo.com/html/",
+            params={"q": query},
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=aiohttp.ClientTimeout(total=12),
+        ) as resp:
+            if resp.status == 200:
+                html = await resp.text()
+                m = _SOCIAL_PATTERNS["LinkedIn"].search(html)
+                if m:
+                    return m.group(0)
+    except Exception as e:
+        logger.debug(f"LinkedIn search failed for {domain}: {e}")
+    return ""
+
+
+async def validate_logo_url_async(
+    logo_url: str,
+    session: Optional[aiohttp.ClientSession],
+) -> str:
+    """Validates that a candidate logo URL is reachable and returns an image."""
+    if not logo_url or logo_url in (VAL_NOT_FOUND, VAL_MISMATCH) or not session:
+        return logo_url
+    try:
+        async with session.get(
+            logo_url,
+            timeout=aiohttp.ClientTimeout(total=10),
+            allow_redirects=True,
+        ) as resp:
+            ctype = str(resp.headers.get("Content-Type", "")).lower()
+            if resp.status == 200 and ("image/" in ctype or logo_url.lower().endswith((".png", ".jpg", ".jpeg", ".svg", ".webp"))):
+                return str(resp.url)
+    except Exception:
+        pass
+    return VAL_NOT_FOUND
 
 
 def format_social_media(socials: Dict[str, str]) -> str:
@@ -183,6 +390,8 @@ async def run_cdp_for_domain_async(
     gemini_token: str = "",
     session: Any = None,
     existing_row: Optional[List[Any]] = None,
+    raw_html: str = "",
+    tracxn_token: str = "",
 ) -> Dict[str, str]:
     """
     Runs the full CDP (Company Data Points) extraction for a single domain
@@ -200,8 +409,10 @@ async def run_cdp_for_domain_async(
     contact_details = _existing(60)
     published_status = _existing(61)
 
-    # 1. Free local SMCP SQLite lookup
+    # 1. Free local SMCP SQLite lookup -> SMCP Read API fallback
     smcp = lookup_smcp_sqlite(domain)
+    if not smcp and tracxn_token and session is not None:
+        smcp = await query_smcp_api_async(domain, session, tracxn_token=tracxn_token)
     if smcp.get("mismatch") == VAL_MISMATCH:
         company_name = company_name or VAL_MISMATCH
     else:
@@ -210,8 +421,19 @@ async def run_cdp_for_domain_async(
         logo = logo or smcp.get("logo", "")
         address = address or smcp.get("address", "")
 
-    # 2. In-memory regex extraction for Social Media & Contact Details
+    # 2. Raw HTML + text extraction for Logo, Company Name, Social Media & Contact Details
+    html_sig = extract_html_signals(raw_html, domain=domain) if raw_html else {}
+    company_name = company_name or html_sig.get("company_name", "")
+    logo = logo or html_sig.get("logo", "")
+
     socials, contacts = extract_social_and_contact_from_raw(raw_data, domain=domain)
+    for k, v in (html_sig.get("socials") or {}).items():
+        if k not in socials:
+            socials[k] = v
+    if html_sig.get("emails"):
+        contacts["emails"] = _clean_list_dedup(contacts["emails"] + html_sig["emails"], limit=3)
+    if html_sig.get("phones"):
+        contacts["phones"] = _clean_list_dedup(contacts["phones"] + html_sig["phones"], limit=3)
     if smcp.get("linkedin") and "LinkedIn" not in socials:
         socials["LinkedIn"] = smcp["linkedin"]
     if not social_media:
@@ -219,7 +441,28 @@ async def run_cdp_for_domain_async(
     if not contact_details:
         contact_details = format_contact_details(contacts)
 
-    # 3. Gemini extraction on already-scraped raw_data for any remaining blanks
+    # 3. CompanyEnrich API fallback if key fields are still missing
+    if (not company_name or not fy or not address or not logo) and session is not None:
+        ce = await query_companyenrich_async(domain, session)
+        company_name = company_name or ce.get("company_name", "")
+        fy = fy or ce.get("fy", "")
+        address = address or ce.get("address", "")
+        logo = logo or ce.get("logo", "")
+        if ce.get("linkedin") and "LinkedIn" not in socials:
+            socials["LinkedIn"] = ce["linkedin"]
+
+    # 4. External LinkedIn search fallback (Serper / DDGS) if LinkedIn still missing
+    if "LinkedIn" not in socials and session is not None:
+        li_found = await search_linkedin_url_async(domain, session)
+        if li_found:
+            socials["LinkedIn"] = li_found
+
+    if not social_media or social_media == VAL_NOT_FOUND:
+        social_media = format_social_media(socials)
+    if not contact_details:
+        contact_details = format_contact_details(contacts)
+
+    # 5. Gemini extraction on already-scraped raw_data for any remaining blanks
     if raw_data and (not company_name or not fy or not address or not logo):
         gem = await extract_cdp_with_gemini_async(
             domain, raw_data, gemini_fn, gemini_token=gemini_token, session=session
@@ -232,6 +475,10 @@ async def run_cdp_for_domain_async(
             address = gem["address"]
         if not logo and gem.get("logo"):
             logo = gem["logo"]
+
+    # 6. Validate candidate logo URL
+    if logo and logo not in (VAL_NOT_FOUND, VAL_MISMATCH) and session is not None:
+        logo = await validate_logo_url_async(logo, session)
 
     return {
         "company_name": company_name or VAL_NOT_FOUND,

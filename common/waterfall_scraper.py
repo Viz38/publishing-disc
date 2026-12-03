@@ -432,6 +432,7 @@ class WaterfallScraper:
             return "", "FAILED"
 
         main_text, inner_links = clean_html_to_text(html, start_url)
+        html_sections: List[str] = [html]
 
         # Check for parked domain
         if is_parked_domain(html, main_text):
@@ -447,22 +448,25 @@ class WaterfallScraper:
             if sub_urls:
                 sem = asyncio.Semaphore(4)
 
-                async def _fetch_sub(u: str) -> Tuple[str, str]:
+                async def _fetch_sub(u: str) -> Tuple[str, str, str]:
                     async with sem:
                         sub_html, _ = await self.fetch(session, u)
                         if not sub_html:
-                            return u, ""
+                            return u, "", ""
                         sub_text, _ = clean_html_to_text(sub_html, u)
-                        return u, sub_text
+                        return u, sub_text, sub_html
 
                 sub_results = await asyncio.gather(*[_fetch_sub(u) for u in sub_urls], return_exceptions=True)
                 seen_texts = {main_text[:200]} if main_text else set()
                 for res in sub_results:
                     if isinstance(res, tuple):
-                        sub_u, sub_t = res
+                        sub_u, sub_t, sub_h = res
                         if sub_t and len(sub_t) >= 40 and sub_t[:200] not in seen_texts:
                             seen_texts.add(sub_t[:200])
                             sections.append(f"--- PAGE: {sub_u} ---\n{sub_t}")
+                            if sub_h:
+                                html_sections.append(sub_h)
 
+        self.last_html = "\n".join(html_sections)
         clubbed = "\n\n".join(sections) if sections else main_text
         return clubbed[: self.max_chars], method
