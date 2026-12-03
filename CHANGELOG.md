@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-03] Defer 'NOT FOUND' Assignment Until All CDP Waterfall Tiers Complete
+Files changed:
+- `common/cdp_integration.py`:
+  - Prevented Tier 2 Gemini extraction from setting `"NOT FOUND"` early, ensuring Tier 3 (`CompanyEnrich`, `DDGS`/`Serper`, `Railway`) still runs for any missing fields before `"NOT FOUND"` is assigned at the end.
+Reason:
+Setting `"NOT FOUND"` in Tier 2 caused Tier 3 to treat those fields as populated and skip enrichment.
+Related tests:
+- `Temp_Test/test_cdp_integration.py`
+- `Temp_Test/test_website_classifier.py`
+- `Temp_Test/test_operations_sr_integration.py`
+- `Temp_Test/test_full_webpage_scraping.py`
+
 ## [2026-12-03] Resolve RAILWAY_SPREADSHEET_ID Dynamically at Call Time
 Files changed:
 - `common/cdp_integration.py`:

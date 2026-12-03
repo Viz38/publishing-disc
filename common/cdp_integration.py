@@ -603,13 +603,13 @@ async def run_cdp_for_domain_async(
         gem = await extract_cdp_with_gemini_async(
             domain, raw_data, gemini_fn, gemini_token=gemini_token, session=session
         )
-        if not company_name and gem.get("company_name"):
+        if not company_name and gem.get("company_name") and gem["company_name"].upper() != VAL_NOT_FOUND:
             company_name = gem["company_name"]
-        if not fy and gem.get("fy"):
-            fy = gem["fy"] if _YEAR_RE.fullmatch(gem["fy"]) else VAL_NOT_FOUND
-        if not address and gem.get("address"):
+        if not fy and gem.get("fy") and _YEAR_RE.fullmatch(gem["fy"]):
+            fy = gem["fy"]
+        if not address and gem.get("address") and gem["address"].upper() != VAL_NOT_FOUND:
             address = gem["address"]
-        if not logo and gem.get("logo"):
+        if not logo and gem.get("logo") and gem["logo"].upper() != VAL_NOT_FOUND:
             logo = gem["logo"]
 
     # Tier 3 (Higher Cost): CompanyEnrich -> DDGS -> Serper (+ Railway if new LinkedIn found)
