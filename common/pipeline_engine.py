@@ -55,7 +55,7 @@ from common import (
     clean_tc_markdown,
 )
 from common.website_classifier import classify_website, TERMINAL_SKIP_STATUSES
-from common.cdp_integration import classify_manual_team, is_cdp_ready_for_publish, publish_cdp_to_tracxn_async, run_cdp_for_domain_async
+from common.cdp_integration import classify_manual_team_with_reason, is_cdp_ready_for_publish, publish_cdp_to_tracxn_async, run_cdp_for_domain_async
 from common.sr_integration import (
     OP_SCHEMA_COL_COUNT,
     OP_IDX_SD,
@@ -5120,7 +5120,7 @@ async def Integrated_Process_domain(
                 cdp_pub_status = await publish_cdp_to_tracxn_async(domain, dpid, cdp_res, pub_tok, session=session)
             else:
                 cdp_pub_status = "SKIPPED"
-            manual_team_str = classify_manual_team(
+            manual_team_str, manual_reason_str = classify_manual_team_with_reason(
                 engineClearedStatus or "DONE",
                 tc_status,
                 output_data_if,
@@ -5130,7 +5130,7 @@ async def Integrated_Process_domain(
                 cdp_res,
             )
 
-            # Operations 63-column layout: Cols 18-63 (R through BK, 46 columns)
+            # Operations 64-column layout: Cols 18-64 (R through BL, 47 columns)
             full_write_row = [
                 safe_str(rowData[17]) or enginePickedTime,  # Col 18 (R): Database Added Time
                 enginePickedTime,                           # Col 19 (S): Engine Pick Time
@@ -5178,6 +5178,7 @@ async def Integrated_Process_domain(
                 cdp_res.get("contact_details", ""),         # Col 61 (BI): Contact Details
                 cdp_pub_status,                             # Col 62 (BJ): Published Status
                 manual_team_str,                            # Col 63 (BK): Manual Team Routing
+                manual_reason_str,                          # Col 64 (BL): Manual Failure Reason
             ]
             AI_Engine_Result_Array.append(full_write_row)
             write_start_col = 18
@@ -5230,6 +5231,7 @@ async def Integrated_Process_domain(
                 "cdp_contact_details": cdp_res.get("contact_details", ""),
                 "cdp_published_status": cdp_pub_status,
                 "manual_team": manual_team_str,
+                "manual_reason": manual_reason_str,
                 "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
             })
 
@@ -5813,7 +5815,7 @@ async def Integrated_Extract_domains(
         expected_cols = 7
     else:
         target_start_col = 18
-        expected_cols = 46
+        expected_cols = 47
 
     sheet_write_queue = asyncio.Queue(maxsize=2000)
 

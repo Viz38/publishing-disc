@@ -133,6 +133,67 @@ def is_cdp_ready_for_publish(
     return other_valid >= 2
 
 
+def classify_manual_team_with_reason(
+    col_u: str,
+    col_x: str,
+    if_num: str,
+    feed_num: str,
+    sd: str,
+    ld: str,
+    cdp_res: Dict[str, str],
+) -> Tuple[str, str]:
+    """
+    Returns (team, reason) for Col BK and Col BL on failure:
+      - ('Discovery - Manual', <reason>)
+      - ('SR - Manual', <reason>)
+      - ('CPT - Manual', <reason>)
+      - ('', '') (no failure)
+    """
+    from common.sr_integration import is_valid_sd_ld
+
+    u_up = str(col_u or "").strip().upper()
+    x_up = str(col_x or "").strip().upper()
+    if_up = str(if_num or "").strip().upper()
+    feed_up = str(feed_num or "").strip().upper()
+
+    if u_up == "NOT WORKING":
+        return "Discovery - Manual", "Website not working (DNS/HTTP unreachable)"
+    if u_up == "PARKED":
+        return "Discovery - Manual", "Website parked"
+    if u_up == "REDIRECTION":
+        return "Discovery - Manual", "Website redirects to external domain"
+    if not x_up.startswith("SUCCESS"):
+        return "Discovery - Manual", f"Unable to scrape website (Col X: {col_x or 'empty'})"
+    if not if_up or if_up in ("ESCALATED", "MARKED_IRRELEVANT", "SNOOZED", "FAILED"):
+        return "Discovery - Manual", f"Industry Prediction failure/escalated ({if_num or 'empty'})"
+    if not feed_up or feed_up in ("ESCALATED", "FAILED"):
+        return "Discovery - Manual", f"Feed Prediction failure/escalated ({feed_num or 'empty'})"
+
+    if not is_valid_sd_ld(sd, ld):
+        return "SR - Manual", "SD/LD not generated"
+
+    invalid = {"", "-", VAL_NOT_FOUND, VAL_MISMATCH}
+    cn = str(cdp_res.get("company_name") or "").strip().upper()
+    missing_fields = [
+        label
+        for k, label in (
+            ("fy", "FY"),
+            ("logo", "Logo"),
+            ("address", "Address"),
+            ("social_media", "Social Media"),
+            ("contact_details", "Contact Details"),
+        )
+        if str(cdp_res.get(k) or "").strip().upper() in invalid
+    ]
+    found_count = 5 - len(missing_fields)
+    if cn in invalid:
+        return "CPT - Manual", f"Missing Company Name; missing CDP: {', '.join(missing_fields)}"
+    if found_count < 2:
+        return "CPT - Manual", f"Only {found_count}/5 secondary CDP fields found; missing: {', '.join(missing_fields)}"
+
+    return "", ""
+
+
 def classify_manual_team(
     col_u: str,
     col_x: str,
@@ -142,43 +203,8 @@ def classify_manual_team(
     ld: str,
     cdp_res: Dict[str, str],
 ) -> str:
-    """
-    Returns manual team routing for Col BK on failure:
-      - 'Discovery - Manual'
-      - 'SR - Manual'
-      - 'CPT - Manual'
-      - '' (no failure)
-    """
-    from common.sr_integration import is_valid_sd_ld
-
-    u_up = str(col_u or "").strip().upper()
-    x_up = str(col_x or "").strip().upper()
-    if_up = str(if_num or "").strip().upper()
-    feed_up = str(feed_num or "").strip().upper()
-
-    if u_up in ("NOT WORKING", "PARKED", "REDIRECTION"):
-        return "Discovery - Manual"
-    if not x_up.startswith("SUCCESS"):
-        return "Discovery - Manual"
-    if not if_up or if_up in ("ESCALATED", "MARKED_IRRELEVANT", "SNOOZED", "FAILED"):
-        return "Discovery - Manual"
-    if not feed_up or feed_up in ("ESCALATED", "FAILED"):
-        return "Discovery - Manual"
-
-    if not is_valid_sd_ld(sd, ld):
-        return "SR - Manual"
-
-    invalid = {"", "-", VAL_NOT_FOUND, VAL_MISMATCH}
-    cn = str(cdp_res.get("company_name") or "").strip().upper()
-    other_valid = sum(
-        1
-        for k in ("fy", "logo", "address", "social_media", "contact_details")
-        if str(cdp_res.get(k) or "").strip().upper() not in invalid
-    )
-    if cn in invalid or other_valid < 2:
-        return "CPT - Manual"
-
-    return ""
+    team, _ = classify_manual_team_with_reason(col_u, col_x, if_num, feed_num, sd, ld, cdp_res)
+    return team
 
 
 async def publish_cdp_to_tracxn_async(
