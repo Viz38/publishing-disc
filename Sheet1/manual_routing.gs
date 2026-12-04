@@ -50,7 +50,13 @@ function routeManualFailureRows() {
       .filter(r => !existingDomains.has(String(r[0] || '').trim().toLowerCase()))
       .map(r => r.concat(['Yet to Pick'])); // Col BM: default status
     if (freshRows.length) {
-      ws.getRange(existingLast + 1, 1, freshRows.length, freshRows[0].length).setValues(freshRows);
+      const startRow = existingLast + 1;
+      ws.getRange(startRow, 1, freshRows.length, freshRows[0].length).setValues(freshRows);
+      const dvRule = SpreadsheetApp.newDataValidation()
+        .requireValueInList(['Yet to Pick', 'WIP', 'Closed'], true)
+        .setAllowInvalid(false)
+        .build();
+      ws.getRange(startRow, 65, freshRows.length, 1).setDataValidation(dvRule);
     }
   });
 }
