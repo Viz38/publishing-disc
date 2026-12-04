@@ -99,7 +99,7 @@ def is_cdp_ready_for_publish(
       4. IF->PF Movement (BA) == DONE
       5. Hashtags Added (BB) non-empty
       6. Eligible for CPT? (BC) == Yes
-      7. Company Name (BD) valid AND >= 2 of (FY, Logo, Address, Social Media, Contact Details) valid
+      7. Company Name (BD) valid AND >= 2 of (FY, Logo, Address) valid
     """
     from common.sr_integration import is_valid_sd_ld
 
@@ -118,15 +118,18 @@ def is_cdp_ready_for_publish(
     if str(eligible_cpt or "").strip().lower() != "yes":
         return False
 
-    invalid = {"", VAL_NOT_FOUND, VAL_MISMATCH}
+    invalid = {"", "-", VAL_NOT_FOUND, VAL_MISMATCH}
     cn = str(cdp_res.get("company_name") or "").strip()
     if cn.upper() in invalid:
         return False
-    other_valid = sum(
-        1
-        for k in ("fy", "logo", "address", "social_media", "contact_details")
-        if str(cdp_res.get(k) or "").strip().upper() not in invalid
-    )
+    fy_val = str(cdp_res.get("fy") or "").strip()
+    logo_val = str(cdp_res.get("logo") or "").strip()
+    addr_val = str(cdp_res.get("address") or "").strip()
+    other_valid = sum([
+        1 if (fy_val.upper() not in invalid and bool(_YEAR_RE.fullmatch(fy_val))) else 0,
+        1 if (logo_val.upper() not in invalid and logo_val.startswith(("http://", "https://"))) else 0,
+        1 if (addr_val.upper() not in invalid and len(addr_val) >= 3) else 0,
+    ])
     return other_valid >= 2
 
 
