@@ -1122,6 +1122,36 @@ async def fleet_export_eligible_route(
         "message": f"Relay export started in background for node {target_num}"
     }
 
+@app.get("/discovery/csvs", dependencies=[Depends(verify_token)])
+def list_recent_csvs(days: int = 7):
+    import time
+    from pathlib import Path
+    repo_root = Path(BASE_DIR).resolve().parent
+    cutoff = time.time() - (max(1, days) * 86400)
+    files = []
+    for p in repo_root.rglob("*.csv"):
+        try:
+            rel = p.relative_to(repo_root)
+            if len(rel.parts) > 3:
+                continue
+            st = p.stat()
+            if st.st_mtime >= cutoff:
+                files.append({"path": str(rel), "size": st.st_size, "mtime": st.st_mtime})
+        except Exception:
+            continue
+    files.sort(key=lambda x: x["mtime"], reverse=True)
+    return {"files": files, "count": len(files)}
+
+@app.get("/discovery/csv-download", dependencies=[Depends(verify_token)])
+def download_csv_file(path: str):
+    from pathlib import Path
+    from fastapi.responses import FileResponse
+    repo_root = Path(BASE_DIR).resolve().parent
+    target = (repo_root / path).resolve()
+    if not str(target).startswith(str(repo_root)) or target.suffix.lower() != ".csv" or not target.is_file():
+        raise HTTPException(status_code=404, detail="CSV file not found")
+    return FileResponse(str(target), media_type="text/csv", filename=target.name)
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=settings.DISCOVERY_PORT)
