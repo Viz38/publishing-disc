@@ -134,7 +134,7 @@ class LocalSheetCache:
         "tag_status_if", "tag_status_pf", "discovery_bq", "gsheet_synced", "updated_at",
         "col_ak_input", "sr_sd", "sr_ld", "combined_hashtags", "eligible_cpt",
         "cdp_company_name", "cdp_fy", "cdp_logo", "cdp_address",
-        "cdp_social_media", "cdp_contact_details", "cdp_published_status"
+        "cdp_social_media", "cdp_contact_details", "cdp_published_status", "manual_team"
     ]
 
     def __init__(self, csv_path: Optional[str] = None, cache_dir: Optional[str] = None, filename: str = ".local_cache.csv"):
@@ -423,9 +423,9 @@ class LocalSheetCache:
         if not hydrated[54] and rec.get("eligible_cpt"):
             hydrated[54] = rec["eligible_cpt"]
 
-        # Section 6: Operations 62-col CDP / CPT Data Points (Cols 56-62 / BD-BJ / idx 55-61)
-        if len(hydrated) < 62:
-            hydrated.extend([""] * (62 - len(hydrated)))
+        # Section 6: Operations 63-col CDP / CPT Data Points (Cols 56-63 / BD-BK / idx 55-62)
+        if len(hydrated) < 63:
+            hydrated.extend([""] * (63 - len(hydrated)))
         if not hydrated[55] and rec.get("cdp_company_name"):
             hydrated[55] = rec["cdp_company_name"]
         if not hydrated[56] and rec.get("cdp_fy"):
@@ -440,6 +440,8 @@ class LocalSheetCache:
             hydrated[60] = rec["cdp_contact_details"]
         if not hydrated[61] and rec.get("cdp_published_status"):
             hydrated[61] = rec["cdp_published_status"]
+        if not hydrated[62] and rec.get("manual_team"):
+            hydrated[62] = rec["manual_team"]
 
         # Can directly write if fully completed in CSV but missing in sheet
         can_direct_write = self.is_fully_completed(domain) and (not str(row[19] if len(row) > 19 else "").strip() or not str(row[35] if len(row) > 35 else "").strip())
@@ -547,9 +549,9 @@ class LocalSheetCache:
         row_out[53] = rec.get("combined_hashtags") or in_row[53] or ""
         row_out[54] = rec.get("eligible_cpt") or in_row[54] or ""
 
-        # 6. Operations 62-col CDP / CPT Data Points (Cols 56-62 / BD-BJ / idx 55-61)
-        if len(row_out) < 62:
-            row_out.extend([""] * (62 - len(row_out)))
+        # 6. Operations 63-col CDP / CPT Data Points (Cols 56-63 / BD-BK / idx 55-62)
+        if len(row_out) < 63:
+            row_out.extend([""] * (63 - len(row_out)))
         row_out[55] = rec.get("cdp_company_name") or (in_row[55] if len(in_row) > 55 else "") or ""
         row_out[56] = rec.get("cdp_fy") or (in_row[56] if len(in_row) > 56 else "") or ""
         row_out[57] = rec.get("cdp_logo") or (in_row[57] if len(in_row) > 57 else "") or ""
@@ -557,8 +559,9 @@ class LocalSheetCache:
         row_out[59] = rec.get("cdp_social_media") or (in_row[59] if len(in_row) > 59 else "") or ""
         row_out[60] = rec.get("cdp_contact_details") or (in_row[60] if len(in_row) > 60 else "") or ""
         row_out[61] = rec.get("cdp_published_status") or (in_row[61] if len(in_row) > 61 else "") or ""
+        row_out[62] = rec.get("manual_team") or (in_row[62] if len(in_row) > 62 else "") or ""
 
-        return row_out[:62]
+        return row_out[:63]
 
 
 def is_pid_alive(pid: Optional[int]) -> bool:

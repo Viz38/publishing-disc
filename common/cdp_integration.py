@@ -133,6 +133,54 @@ def is_cdp_ready_for_publish(
     return other_valid >= 2
 
 
+def classify_manual_team(
+    col_u: str,
+    col_x: str,
+    if_num: str,
+    feed_num: str,
+    sd: str,
+    ld: str,
+    cdp_res: Dict[str, str],
+) -> str:
+    """
+    Returns manual team routing for Col BK on failure:
+      - 'Discovery - Manual'
+      - 'SR - Manual'
+      - 'CPT - Manual'
+      - '' (no failure)
+    """
+    from common.sr_integration import is_valid_sd_ld
+
+    u_up = str(col_u or "").strip().upper()
+    x_up = str(col_x or "").strip().upper()
+    if_up = str(if_num or "").strip().upper()
+    feed_up = str(feed_num or "").strip().upper()
+
+    if u_up in ("NOT WORKING", "PARKED", "REDIRECTION"):
+        return "Discovery - Manual"
+    if not x_up.startswith("SUCCESS"):
+        return "Discovery - Manual"
+    if not if_up or if_up in ("ESCALATED", "MARKED_IRRELEVANT", "SNOOZED", "FAILED"):
+        return "Discovery - Manual"
+    if not feed_up or feed_up in ("ESCALATED", "FAILED"):
+        return "Discovery - Manual"
+
+    if not is_valid_sd_ld(sd, ld):
+        return "SR - Manual"
+
+    invalid = {"", "-", VAL_NOT_FOUND, VAL_MISMATCH}
+    cn = str(cdp_res.get("company_name") or "").strip().upper()
+    other_valid = sum(
+        1
+        for k in ("fy", "logo", "address", "social_media", "contact_details")
+        if str(cdp_res.get(k) or "").strip().upper() not in invalid
+    )
+    if cn in invalid or other_valid < 2:
+        return "CPT - Manual"
+
+    return ""
+
+
 async def publish_cdp_to_tracxn_async(
     domain: str,
     domain_profile_id: str,
