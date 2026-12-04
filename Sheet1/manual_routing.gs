@@ -17,7 +17,7 @@ function routeManualFailureRows() {
   const lastRow = srcWs.getLastRow();
   if (lastRow < 3) return;
 
-  const data = srcWs.getRange(3, 1, lastRow - 2, 63).getValues(); // Cols A..BK
+  const data = srcWs.getRange(3, 1, lastRow - 2, 64).getValues(); // Cols A..BL
   const targetSs = SpreadsheetApp.openById(TARGET_SHEET_ID);
   const sheetsById = {};
   targetSs.getSheets().forEach(s => { sheetsById[s.getSheetId()] = s; });
