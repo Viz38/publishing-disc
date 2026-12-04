@@ -46,7 +46,9 @@ function routeManualFailureRows() {
       });
     }
 
-    const freshRows = rowsToCopy.filter(r => !existingDomains.has(String(r[0] || '').trim().toLowerCase()));
+    const freshRows = rowsToCopy
+      .filter(r => !existingDomains.has(String(r[0] || '').trim().toLowerCase()))
+      .map(r => r.concat(['Yet to Pick'])); // Col BM: default status
     if (freshRows.length) {
       ws.getRange(existingLast + 1, 1, freshRows.length, freshRows[0].length).setValues(freshRows);
     }
