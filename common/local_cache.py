@@ -483,10 +483,8 @@ class LocalSheetCache:
         rec = record or (cache_instance.get(domain) if cache_instance else {}) or {}
 
         in_row = list(hydrated_row)
-        if len(in_row) < 57:
-            in_row = in_row + [""] * (57 - len(in_row))
-        elif len(in_row) > 57:
-            in_row = in_row[:57]
+        if len(in_row) < 64:
+            in_row = in_row + [""] * (64 - len(in_row))
 
         row_out = [""] * 57
 

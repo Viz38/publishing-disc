@@ -703,10 +703,12 @@ async def fetch_railway_linkedin_data_async(
 
     try:
         res, _ = await asyncio.to_thread(_sync_lookup_or_submit)
-        while res is None:
+        polls = 0
+        while res is None and polls < 120:
             await asyncio.sleep(poll_interval_sec)
             res, _ = await asyncio.to_thread(_sync_lookup_or_submit)
-        return res
+            polls += 1
+        return res or {}
     except Exception as e:
         logger.debug(f"Railway LinkedIn lookup failed for {domain}: {e}")
     return {}
@@ -731,6 +733,7 @@ def lookup_smcp_sqlite(domain: str, db_path: str = DEFAULT_SMCP_DB_PATH) -> Dict
     clean_dom = extract_registrable_domain(domain)
     if not clean_dom or not os.path.exists(db_path):
         return {}
+    con = None
     try:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         cur = con.cursor()
@@ -740,7 +743,10 @@ def lookup_smcp_sqlite(domain: str, db_path: str = DEFAULT_SMCP_DB_PATH) -> Dict
             (clean_dom,),
         )
         row = cur.fetchone()
-        con.close()
+    finally:
+        if con is not None:
+            con.close()
+    try:
         if not row:
             return {}
         li_url, cname, hq, fy, logo, website = [str(x or "").strip() for x in row]

@@ -98,7 +98,7 @@ def flush_pending_backlog_to_sheet(sheet_dir: str, sheet_id: str, sheet_name: st
 
     try:
         from common.pipeline_engine import get_service_account_credentials
-        from common.dashboard_metrics import col_to_letter
+        from openpyxl.utils import get_column_letter as col_to_letter
         import googleapiclient.discovery
         creds = get_service_account_credentials(["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"])
         service = googleapiclient.discovery.build("sheets", "v4", credentials=creds, cache_discovery=False)
@@ -294,11 +294,11 @@ class GSheetCircuitBreaker:
         try:
             flushed_count = flush_fn()
             logging.info(f"Flushed {flushed_count} pending rows for {self.name}.")
+            self.reset()
+            return True
         except Exception as fe:
             logging.warning(f"Error during backlog flush for {self.name}: {fe}")
-
-        self.reset()
-        return True
+            return False
 
     def _recovery_worker(self) -> None:
         logging.info(f"🚀 [Recovery Watcher] Started for {self.name} (probe interval: {self.recovery_interval}s).")

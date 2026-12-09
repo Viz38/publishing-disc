@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, status, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(BASE_DIR)
@@ -828,6 +829,12 @@ async def run_clear_and_fetch_task(sheet_id: str):
     try:
         if "unittest" not in sys.modules:
             reload_all_common_modules()
+        try:
+            from common.mis_reporter import run_all_daily_mis_updates
+            mis_res = await asyncio.to_thread(run_all_daily_mis_updates)
+            logger.info(f"📊 Daily MIS updates completed: {mis_res}")
+        except Exception as mis_err:
+            logger.warning(f"⚠️ Daily MIS update error (continuing clear-and-fetch): {mis_err}")
 
         precrawl_csv = os.path.join(BASE_DIR, "next_day_pre_crawl.csv")
         folder_name = os.path.basename(BASE_DIR)
@@ -1133,35 +1140,16 @@ async def fleet_export_eligible_route(
         "message": f"Relay export started in background for node {target_num}"
     }
 
-@app.get("/discovery/csvs", dependencies=[Depends(verify_token)])
-def list_recent_csvs(days: int = 7):
-    import time
-    from pathlib import Path
-    repo_root = Path(BASE_DIR).resolve().parent
-    cutoff = time.time() - (max(1, days) * 86400)
-    files = []
-    for p in repo_root.rglob("*.csv"):
-        try:
-            rel = p.relative_to(repo_root)
-            if len(rel.parts) > 3:
-                continue
-            st = p.stat()
-            if st.st_mtime >= cutoff:
-                files.append({"path": str(rel), "size": st.st_size, "mtime": st.st_mtime})
-        except Exception:
-            continue
-    files.sort(key=lambda x: x["mtime"], reverse=True)
-    return {"files": files, "count": len(files)}
 
-@app.get("/discovery/csv-download", dependencies=[Depends(verify_token)])
-def download_csv_file(path: str):
-    from pathlib import Path
-    from fastapi.responses import FileResponse
-    repo_root = Path(BASE_DIR).resolve().parent
-    target = (repo_root / path).resolve()
-    if not str(target).startswith(str(repo_root)) or target.suffix.lower() != ".csv" or not target.is_file():
-        raise HTTPException(status_code=404, detail="CSV file not found")
-    return FileResponse(str(target), media_type="text/csv", filename=target.name)
+@app.get("/mis/published-domains", dependencies=[Depends(verify_token)])
+async def mis_published_domains_route(start_date: str, end_date: str):
+    """Live Tracxn API lookup for Unified_Engine_Processed published domains in [start_date, end_date] (DD-MM-YYYY)."""
+    from common.mis_reporter import fetch_published_domains_for_range
+    data = await asyncio.to_thread(fetch_published_domains_for_range, start_date, end_date)
+    return JSONResponse(
+        content=data,
+        headers={"Access-Control-Allow-Origin": "*"},
+    )
 
 if __name__ == "__main__":
     import uvicorn

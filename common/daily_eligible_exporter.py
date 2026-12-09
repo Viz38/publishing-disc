@@ -776,7 +776,7 @@ def trigger_next_relay_node(
         logger.info(f"🏁 No target URL for node {next_sheet_num}. End of relay chain.")
         return True
 
-    token = auth_token or os.getenv("SERVICE_AUTH_TOKEN", "Tracxn@SR")
+    token = auth_token or os.getenv("SERVICE_AUTH_TOKEN", "")
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     payload = {
         "sheet_num": next_sheet_num,

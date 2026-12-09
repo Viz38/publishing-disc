@@ -281,7 +281,7 @@ def fetch_fleet_peer_historical_domains(days: int = 7) -> Set[str]:
         "https://5321-sheet3.rajath.world/fleet/historical-domains",
         "https://5321-sheet4.rajath.world/fleet/historical-domains",
     ]
-    auth_header = {"Authorization": f"Bearer {os.getenv('SERVICE_AUTH_TOKEN', 'Tracxn@SR')}"}
+    auth_header = {"Authorization": f"Bearer {os.getenv('SERVICE_AUTH_TOKEN', '')}"}
     peer_domains: Set[str] = set()
 
     for ep in fleet_endpoints:

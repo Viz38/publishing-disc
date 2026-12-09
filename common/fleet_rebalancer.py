@@ -130,7 +130,7 @@ class FleetNIMRebalancer:
         self.poll_interval_sec = poll_interval_sec
         self.is_nim_done_fn = is_nim_done_fn
         self.current_active_sheets: List[int] = [1, 2, 3, 4]
-        self.auth_token = os.getenv("SERVICE_AUTH_TOKEN", "Tracxn@SR")
+        self.auth_token = os.getenv("SERVICE_AUTH_TOKEN", "")
         self._running = False
         self._task: Optional[asyncio.Task] = None
 

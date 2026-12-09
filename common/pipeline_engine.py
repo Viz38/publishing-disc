@@ -758,9 +758,9 @@ async def read_sheet_data(client, SHEET_ID, sheet_name, start_row=3, start_col=1
             padded_rows = []
             for r in rows:
                 if r and any(c.strip() for c in r):
-                    if len(r) < 57:
-                        r = r + [""] * (57 - len(r))
-                    padded_rows.append(r[:57])
+                    if len(r) < 64:
+                        r = r + [""] * (64 - len(r))
+                    padded_rows.append(r[:64])
             offset = max(0, start_row - 3)
             sliced = padded_rows[offset:]
             logging.info(f"📂 [CSV-Only Mode] Loaded {len(padded_rows)} total rows from {target_csv}. Sliced {len(sliced)} rows starting from row {start_row}.")
@@ -2825,7 +2825,7 @@ async def sync_post_movement_hashtags_async(
 
     if need_pf and need_disc:
         batch_res = await ensure_domain_hashtags_with_retry(
-            domain, [tag_name_pf, Discovery_Processing_TAG_NAME], token=token, session=session
+            domain, [tag_name_pf, Discovery_Processing_TAG_NAME, "Unified_Engine_Processed"], token=token, session=session
         )
         cur_tag_pf = batch_res
         cur_tag_disc = batch_res
@@ -2833,7 +2833,9 @@ async def sync_post_movement_hashtags_async(
         if need_pf:
             cur_tag_pf = await ensure_domain_hashtags_with_retry(domain, tag_name_pf, token=token, session=session)
         if need_disc:
-            cur_tag_disc = await ensure_domain_hashtags_with_retry(domain, Discovery_Processing_TAG_NAME, token=token, session=session)
+            cur_tag_disc = await ensure_domain_hashtags_with_retry(
+                domain, [Discovery_Processing_TAG_NAME, "Unified_Engine_Processed"], token=token, session=session
+            )
 
     if both_done:
         discovery_bq = "yes" if safe_str(cur_tag_disc).strip().upper() in ("YES", "TRUE") else "no"
@@ -4716,7 +4718,7 @@ async def Integrated_Process_domain(
                 # need not be retried via TC, but only via waterfall scraper!
                 logging.info(f"Skipping TC network check for {domain} (TC Error {tc_error_code}: {tc_error_reason} in Col AG/AH). Proceeding directly to Waterfall Scraper.")
                 tc_client = None
-            else:
+              else:
                 tc_client = TechCrawlerClient(token_rotator=TRACXN_KEY_MANAGER) if 'TRACXN_KEY_MANAGER' in globals() else TechCrawlerClient(token=Tracxn_API_Token)
 
                 # 1. Generate Job ID if missing
@@ -5244,9 +5246,9 @@ async def Integrated_Process_domain(
                 "row": row,
                 "tc_job_id": tc_job_id,
                 "rowData": [
-                    *rowData[:23], tc_job_id, tc_job_gen_time, tc_status, tc_final_url,
+                    *rowData[:21], tc_job_id, tc_job_gen_time, tc_status, tc_final_url,
                     tc_s3_html, tc_s3_markdown, tc_http_status, tc_signals, raw_soup_49k,
-                    *rowData[32:]
+                    *rowData[30:]
                 ],
                 "body": body_results,
                 "write_data": full_write_row,

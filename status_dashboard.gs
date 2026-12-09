@@ -33,7 +33,7 @@
  */
 
 var STATUS_CONFIG = {
-  AUTH_TOKEN: 'Tracxn@SR',
+  AUTH_TOKEN: PropertiesService.getScriptProperties().getProperty('SERVICE_AUTH_TOKEN') || '',
   STATUS_SHEET_NAME: 'Production Fleet',
   TESTING_SHEET_NAME: 'Testing Fleet',
   ALLOWED_WORKBOOK_SHEETS: [
@@ -443,29 +443,39 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
     };
   });
 
-  // Query all 4 Main Fleet sheets
+  // Query all 4 Main Fleet sheets in a single parallel fetchAll batch
+  var mainRequests = [];
+  var mainReqMeta = [];
+  STATUS_CONFIG.TARGET_SHEETS.forEach(function(target) {
+    for (var i = 0; i < target.endpoints.length; i++) {
+      var ep = target.endpoints[i];
+      mainRequests.push({
+        url: ep.url + '/discovery/status',
+        headers: { 'Authorization': 'Bearer ' + token },
+        muteHttpExceptions: true
+      });
+      mainReqMeta.push({ target: target, ep: ep });
+    }
+  });
+  var mainResponses = [];
+  try {
+    mainResponses = UrlFetchApp.fetchAll(mainRequests);
+  } catch (e) {
+    Logger.log('fetchAll error: ' + e.message);
+  }
+  var respByKey = {};
+  for (var rIdx = 0; rIdx < mainReqMeta.length; rIdx++) {
+    var m = mainReqMeta[rIdx];
+    respByKey[m.target.sheetId + '|' + m.ep.url] = mainResponses[rIdx] || null;
+  }
+
   STATUS_CONFIG.TARGET_SHEETS.forEach(function(target) {
     var bestData = null;
     var assignedHost = 'Idle / Offline';
     
     for (var i = 0; i < target.endpoints.length; i++) {
       var ep = target.endpoints[i];
-      var resp = null;
-      for (var attempt = 0; attempt < 2; attempt++) {
-        try {
-          resp = UrlFetchApp.fetch(ep.url + '/discovery/status', {
-            headers: {
-              'Authorization': 'Bearer ' + token
-            },
-            muteHttpExceptions: true
-          });
-          if (resp && resp.getResponseCode() === 200) {
-            break;
-          }
-        } catch (e) {
-          if (attempt === 0) Utilities.sleep(500);
-        }
-      }
+      var resp = respByKey[target.sheetId + '|' + ep.url] || null;
 
       try {
         if (resp && resp.getResponseCode() === 200) {
