@@ -76,10 +76,16 @@ FLEET_NODES = build_fleet_nodes()
 
 def get_auth_headers() -> Dict[str, str]:
     token = os.getenv("SERVICE_AUTH_TOKEN", "")
-    return {
+    headers = {
         "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
     }
+    cf_id = os.getenv("CF_ACCESS_CLIENT_ID", "").strip()
+    cf_secret = os.getenv("CF_ACCESS_CLIENT_SECRET", "").strip()
+    if cf_id and cf_secret:
+        headers["CF-Access-Client-Id"] = cf_id
+        headers["CF-Access-Client-Secret"] = cf_secret
+    return headers
 
 def is_node_local(sheet_num: int) -> bool:
     hostname = socket.gethostname().lower()

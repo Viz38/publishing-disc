@@ -210,16 +210,21 @@ ensure_system_dependencies() {
 ensure_system_dependencies
 
 
-FOLDERS=("Sheet1" "Sheet2" "Sheet3" "Sheet4")
-PORTS=(8769 8770 8771 8772)
-NAMES=("discovery-cf1" "discovery-cf2" "discovery-cf3" "discovery-filterv2")
-TITLES=("CF-1" "CF-2" "CF-3" "Filter-V2")
-SHEET_IDS=(
-    "1Sil5fw0l0rc0aMoydtnn7ZHdDbY5hwl7D9rda7bETkc"
-    "1xphjNDv0hHEr8ZXv4PEVDmnEeVrsw_XAUMGaDf8ySUY"
-    "10pacDW-6EqAdWslv9DTJBrRZDsybMczwMSpmKJebWFc"
-    "14kC-RUMrpJB1Ur4CGpXMh1Te-yv7qBjsINJgM7NqySY"
+ALL_FOLDERS=("Sheet1" "Sheet2" "Sheet3" "Sheet4")
+ALL_PORTS=(${SHEET1_PORT:-8769} ${SHEET2_PORT:-8770} ${SHEET3_PORT:-8771} ${SHEET4_PORT:-8772})
+ALL_NAMES=("discovery-cf1" "discovery-cf2" "discovery-cf3" "discovery-filterv2")
+ALL_TITLES=("CF-1" "CF-2" "CF-3" "Filter-V2")
+ALL_SHEET_IDS=(
+    "${SHEET1_ID:-${CF_SHEET_ID:-1IWXqnR52IzpFewE0QS0tlJFT65nJE_fmIoJs8ps9nZo}}"
+    "${SHEET2_ID:-1QGraMZOJjc-EIZlt_CieOVpr1jxw6tLa_QnWgWHou5I}"
+    "${SHEET3_ID:-1MHdkFCsoAY0V7ix_pJ5SpWFq3EFpJEug2ntJk1FkEl8}"
+    "${SHEET4_ID:-1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM}"
 )
+FOLDERS=("${ALL_FOLDERS[@]}")
+PORTS=("${ALL_PORTS[@]}")
+NAMES=("${ALL_NAMES[@]}")
+TITLES=("${ALL_TITLES[@]}")
+SHEET_IDS=("${ALL_SHEET_IDS[@]}")
 
 GREEN='\033[0;32m'
 BLUE='\033[0;34m'
@@ -267,6 +272,29 @@ PYTHON_CMD=$(get_python)
 CURRENT_USER=$(whoami)
 HOSTNAME_LOWER=$(hostname 2>/dev/null | tr '[:upper:]' '[:lower:]')
 USER_LOWER=$(echo "$CURRENT_USER" | tr '[:upper:]' '[:lower:]')
+
+# Respect FLEET_SHEETS from .env (e.g., "1", "1,2", "3,4", "1,2,3,4", "4")
+FLEET_SHEETS_RAW="${FLEET_SHEETS:-1,2,3,4}"
+if [[ "$FLEET_SHEETS_RAW" == "4" ]]; then
+    FLEET_SHEETS_RAW="1,2,3,4"
+fi
+FOLDERS=()
+PORTS=()
+NAMES=()
+TITLES=()
+SHEET_IDS=()
+IFS=',' read -ra SELECTED_SHEETS <<< "$FLEET_SHEETS_RAW"
+for s_num in "${SELECTED_SHEETS[@]}"; do
+    s_num=$(echo "$s_num" | tr -d '[:space:]')
+    if [[ "$s_num" =~ ^[1-4]$ ]]; then
+        idx=$((s_num - 1))
+        FOLDERS+=("${ALL_FOLDERS[$idx]}")
+        PORTS+=("${ALL_PORTS[$idx]}")
+        NAMES+=("${ALL_NAMES[$idx]}")
+        TITLES+=("${ALL_TITLES[$idx]}")
+        SHEET_IDS+=("${ALL_SHEET_IDS[$idx]}")
+    fi
+done
 
 if [[ "$HOSTNAME_LOWER" == *"5321"* || "$USER_LOWER" == *"5321"* ]]; then
     IDENTITY="Desktop-5321"

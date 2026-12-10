@@ -48,6 +48,15 @@ FUNNELS = [
 
 TRACXN_API_URL = "https://platform.tracxn.com/api/2.2/domains"
 
+def _get_fleet_auth_headers() -> Dict[str, str]:
+    headers = {"Authorization": f"Bearer {os.getenv('SERVICE_AUTH_TOKEN', '')}"}
+    cf_id = os.getenv("CF_ACCESS_CLIENT_ID", "").strip()
+    cf_secret = os.getenv("CF_ACCESS_CLIENT_SECRET", "").strip()
+    if cf_id and cf_secret:
+        headers["CF-Access-Client-Id"] = cf_id
+        headers["CF-Access-Client-Secret"] = cf_secret
+    return headers
+
 def get_gspread_client():
     creds_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
     if not creds_json:
@@ -212,7 +221,7 @@ def initialize_fleet_exclusion_pool(gc=None) -> Set[str]:
         "https://5321-sheet3.rajath.world/fleet/staged-domains",
         "https://5321-sheet4.rajath.world/fleet/staged-domains",
     ]
-    auth_header = {"Authorization": f"Bearer {os.getenv('SERVICE_AUTH_TOKEN', 'Tracxn@SR')}"}
+    auth_header = _get_fleet_auth_headers()
     for ep in fleet_staged_endpoints:
         try:
             resp = requests.get(ep, headers=auth_header, timeout=5)
@@ -655,7 +664,7 @@ async def run_precrawl_for_sheet(target: Dict[str, Any], budget: Optional[int] =
         if next_url:
             logger.info(f"🔗 [Sequential Relay] Sheet {sheet_num} pre-crawl finished. Auto-triggering Sheet {next_num} ({next_url})...")
             try:
-                auth_h = {"Authorization": f"Bearer {os.getenv('SERVICE_AUTH_TOKEN', 'Tracxn@SR')}"}
+                auth_h = _get_fleet_auth_headers()
                 resp = requests.post(next_url, json={}, headers=auth_h, timeout=10)
                 logger.info(f"🔗 [Sequential Relay] Sheet {next_num} pre-crawl successfully triggered: HTTP {resp.status_code}")
             except Exception as e:
