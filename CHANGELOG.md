@@ -1,6 +1,28 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-10] Cross-Device Cloudflare Access Auth & Per-Host Sheet Filtering
+Files changed:
+- `common/fleet_orchestrator.py`:
+  - Updated `get_auth_headers()` to include `CF-Access-Client-Id` and `CF-Access-Client-Secret` from environment variables.
+  - Updated `is_node_local()` to also match `FLEET_HOST_ID` (`508`/`532`).
+- `common/advance_precrawl.py`:
+  - Added `_get_fleet_auth_headers()` (reading `SERVICE_AUTH_TOKEN`, `CF_ACCESS_CLIENT_ID`, and `CF_ACCESS_CLIENT_SECRET` from env) and applied it to peer `/fleet/staged-domains` queries and the `Sheet 1 -> 2 -> 3 -> 4` sequential relay trigger.
+  - Allowed `FLEET_ROLE` in `("main", "operations")` for sequential relay triggering and respected `SHEET{1..4}_HOST` overrides.
+- `run_daily_precrawl.sh`:
+  - Added `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers from env to the `5080-sheet1` health check on `Desktop-5321`.
+- `control.sh`:
+  - Replaced single-sheet-only check with dynamic `FLEET_SHEETS` parsing (`1`, `1,2`, `3,4`, `1,2,3,4`, `4`) so each desktop only manages its assigned sheets and reads `SHEET{1..4}_ID` / `SHEET{1..4}_PORT` from `.env`.
+- `status_dashboard.gs`:
+  - Added `buildAuthHeaders_(token)` reading `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` from `ScriptProperties`.
+- `.gitignore` & `cloudssh.sh` (local-only):
+  - Added `cloudssh.sh` to `.gitignore` and embedded the 6 Cloudflare Tunnel tokens (`5080`, `5321`, `9048`, `4230`, `4990`, `9493`) in `cloudssh.sh` for standalone one-shot daemon setup.
+Reason:
+Prepare `Operations` branch for 2-desktop deployment (`Desktop-5080`: Sheets 1–2, `Desktop-5321`: Sheets 3–4) with Cloudflare Access Service Token authentication and sequential prefetch coordination without hardcoding secrets.
+Related tests:
+- `python3 -m py_compile common/fleet_orchestrator.py common/advance_precrawl.py`
+- `bash -n control.sh run_daily_precrawl.sh`
+
 ## [2026-12-03] Add Blog URL Detection to Social Media Extraction
 Files changed:
 - `common/cdp_integration.py`:
