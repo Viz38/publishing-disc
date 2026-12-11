@@ -500,7 +500,7 @@ class TracxnDomainIngestor:
             if last_row > 2:
                 try:
                     logger.info(f"[{s_name}] Clearing old data from Row 3 to Row {last_row}...")
-                    retry_call(lambda: db_ws.batch_clear([f"A3:BE{last_row}"]), max_retries=3, delay=2)
+                    retry_call(lambda: db_ws.batch_clear([f"A3:AL{last_row}"]), max_retries=3, delay=2)
                     logger.info(f"[{s_name}] Database cleared successfully.")
                 except Exception as ce:
                     logger.critical(f"[{s_name}] 🚨 Database clear failed ({ce})! Sheet appears read-only/too large. Switching to CSV-only mode.")
@@ -813,7 +813,7 @@ class TracxnDomainIngestor:
                         chunk = new_rows_57[start_idx : start_idx + CHUNK_SIZE]
                         write_start_row = 3 + start_idx
                         write_end_row = write_start_row + len(chunk) - 1
-                        target_range = f"A{write_start_row}:BE{write_end_row}"
+                        target_range = f"A{write_start_row}:AL{write_end_row}"
                         logger.info(f"[{s_name}] Writing chunk {target_range} ({len(chunk)} rows)...")
                         retry_call(lambda: db_ws.update(range_name=target_range, values=chunk), max_retries=3, delay=2)
                         time.sleep(1.5)
