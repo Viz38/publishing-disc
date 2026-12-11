@@ -1,6 +1,14 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-11] Enforce Waterfall-Only Website Scraping (Remove Live Tech Crawler Execution)
+Files changed:
+- common/pipeline_engine.py
+Reason:
+Removed live Tracxn Tech Crawler job generation/reconciliation/polling execution paths and updated scraping logs so website scraping runs strictly via `WaterfallScraper`.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-11] Add Published Domain Handoff to SS Department (`Other ODs`, gid=1080813081)
 Files changed:
 - common/ss_handoff.py

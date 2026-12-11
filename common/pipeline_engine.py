@@ -368,14 +368,7 @@ def is_row_hashtags_missing(row: list) -> bool:
 
 
 def is_eligible_for_tc_30min_recheck(row: list, active_waterfall_in_flight: Optional[set] = None) -> bool:
-    """30-Minute Tech Crawler Recheck eligibility (disabled when USE_TECH_CRAWLER is false)."""
-    if os.getenv("USE_TECH_CRAWLER", "false").lower() != "true":
-        return False
-    if not row or len(row) <= 1 or not str(row[1]).strip():
-        return False
-    domain = str(row[1]).strip().lower()
-    if active_waterfall_in_flight and domain in active_waterfall_in_flight:
-        return False
+    """Tech Crawler permanently disabled; Waterfall Scraper handles all scraping."""
     return False
 
 
@@ -4839,59 +4832,14 @@ async def Integrated_Process_domain(
                 scrappingBeautySoup = str(cached_soup)
                 status_code = ""
             elif tc_error_code or tc_error_reason:
-                # Per architectural rule: cases with terminal TC error code/reason in Col AG/AH
-                # need not be retried via TC, but only via waterfall scraper!
-                logging.info(f"Skipping TC network check for {domain} (TC Error {tc_error_code}: {tc_error_reason} in Col AG/AH). Proceeding directly to Waterfall Scraper.")
                 tc_client = None
-            elif os.getenv("USE_TECH_CRAWLER", "false").lower() == "true":
-                tc_client = TechCrawlerClient(token_rotator=TRACXN_KEY_MANAGER) if 'TRACXN_KEY_MANAGER' in globals() else TechCrawlerClient(token=Tracxn_API_Token)
+            else:
+                # Tech Crawler is completely disabled; Waterfall Scraper handles all website scraping.
+                tc_client = None
 
-                # 1. Generate Job ID if missing
-                if not tc_job_id and domain:
-                    if False:
-                        logging.info(f"⏰ [Pre-Cutoff Wind-Down] Skipping new Tech Crawler job generation for {domain}")
-                    else:
-                        tc_job_id = await tc_client.generate_job_id(session, domain)
-                        if tc_job_id:
-                            tc_job_gen_time = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
-                            created_timestamp = time.time()
-                            tc_status = "PROCESSING"
-
-                # 2. Track Job once if in progress
-                if tc_job_id and tc_status in ("", "PROCESSING") and not home_body:
-                    track_res = await tc_client.track_job_id(session, tc_job_id)
-                    tc_status = track_res.get("status") or tc_status
-                    if track_res.get("final_url"):
-                        tc_final_url = track_res["final_url"]
-                    if track_res.get("s3_html"):
-                        tc_s3_html = track_res["s3_html"]
-                    if track_res.get("s3_markdown"):
-                        tc_s3_markdown = track_res["s3_markdown"]
-                    if track_res.get("http_status"):
-                        tc_http_status = track_res["http_status"]
-                    if track_res.get("signals"):
-                        tc_signals = track_res["signals"]
-                    if track_res.get("error_code"):
-                        tc_error_code = track_res["error_code"]
-                    if track_res.get("error_reason"):
-                        tc_error_reason = track_res["error_reason"]
-
-                # 3. If Tech Crawler succeeded, fetch signed S3 Markdown BEFORE checking timeout!
-                if tc_status == "SUCCESS" and tc_s3_markdown and is_valid_s3_url(tc_s3_markdown):
-                    signed_url = await tc_client.get_signed_s3_url(session, tc_s3_markdown)
-                    if signed_url:
-                        home_body = await tc_client.fetch_raw_markdown(session, signed_url) or ""
-                        if home_body and len(home_body.strip()) >= 50:
-                            scrappingBeautySoup = home_body
-
-            # 4. Mandatory Waterfall Scraper Fallback:
-            # If home_body is still empty or unusable (whether TC was skipped due to AG/AH, in PROCESSING, FAILED, or SUCCESS with empty S3),
-            # Waterfall Scraper MUST attempt scraping at least once!
+            # Waterfall Scraper:
             if not home_body or len(home_body.strip()) < 50:
-                logging.info(
-                    f"Tech Crawler yielded no usable raw data for {domain} (TC Status: {tc_status}). "
-                    "Executing mandatory Waterfall Scraper fallback..."
-                )
+                logging.info(f"🌐 Scraping {domain} via Waterfall Scraper...")
                 scrape_pick_time = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
                 scrape_type = ""
                 waterfall_scraper = WaterfallScraper()
@@ -5429,8 +5377,7 @@ async def reconcile_existing_tech_crawler_jobs(
     domain_queue=None,
     batch_size=50
 ):
-    if os.getenv("USE_TECH_CRAWLER", "false").lower() != "true":
-        return []
+    return []
     candidates = []
     for idx, r in enumerate(rows):
         if not r or len(r) <= 1 or not safe_str(r[1]).strip():
@@ -5742,8 +5689,7 @@ async def recheck_unprocessed_tc_failed_candidates(
     If TC succeeded with valid S3 markdown in the meantime, downloads markdown, updates row/cache/sheet to SUCCESS,
     and fast-tracks directly to NIM.
     """
-    if os.getenv("USE_TECH_CRAWLER", "false").lower() != "true":
-        return 0
+    return 0
     candidates = []
     in_flight = active_waterfall_in_flight or set()
     for idx, r in enumerate(rows):
