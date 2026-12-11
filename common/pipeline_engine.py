@@ -5191,6 +5191,35 @@ async def Integrated_Process_domain(
 
             # Exact 34-column Console update slice: Cols E..AL (indices 4..37)
             hashtags_combined = ", ".join(filter(None, [tag_status_if, tag_status_pf, discovery_bq]))
+            async def _extract_cdp() -> Dict[str, str]:
+                empty = {
+                    "company_name": "", "fy": "", "logo": "", "address": "",
+                    "linkedin": "", "social_media": "", "email": "", "phone": "",
+                }
+                cdp_text = locals().get("cleaned_text") or locals().get("raw_text") or ""
+                if not cdp_text or len(cdp_text.strip()) < 50:
+                    return empty
+                prompt = (
+                    f"Extract company data points for {domain} from the website text below. "
+                    "Return ONLY valid JSON with keys: company_name, fy, logo, address, linkedin, social_media, email, phone. "
+                    "Use empty string '' if not found.\n\n"
+                    f"Website text:\n{cdp_text[:6000]}"
+                )
+                try:
+                    raw = await call_nim_api(session, prompt, max_tokens=512)
+                    if not raw:
+                        return empty
+                    import re as _re
+                    m = _re.search(r"\{[\s\S]*\}", raw)
+                    if not m:
+                        return empty
+                    parsed = json.loads(m.group(0))
+                    return {k: safe_str(parsed.get(k, "")) for k in empty}
+                except Exception as e:
+                    logging.debug(f"Company Data Points extraction failed for {domain}: {e}")
+                    return empty
+
+            cdp_data = await _extract_cdp()
             full_write_row = [
                 enginePickedTime,                           # Col 4  (E): Engine Pick Time
                 engineClearedTime,                          # Col 5  (F): Engine Clear Time
@@ -5228,14 +5257,14 @@ async def Integrated_Process_domain(
                     )
                     else "No"
                 ),                                          # Col 26 (AA): Eligible for CPT?
-                safe_str(rowData[27]),                      # Col 27 (AB): Company Name
-                safe_str(rowData[28]),                      # Col 28 (AC): FY
-                safe_str(rowData[29]),                      # Col 29 (AD): Logo
-                safe_str(rowData[30]),                      # Col 30 (AE): Address
-                safe_str(rowData[31]),                      # Col 31 (AF): Linkedin
-                safe_str(rowData[32]),                      # Col 32 (AG): Social Media
-                safe_str(rowData[33]),                      # Col 33 (AH): Email
-                safe_str(rowData[34]),                      # Col 34 (AI): Phone
+                safe_str(cdp_data.get("company_name") or rowData[27]),  # Col 27 (AB): Company Name
+                safe_str(cdp_data.get("fy") or rowData[28]),            # Col 28 (AC): FY
+                safe_str(cdp_data.get("logo") or rowData[29]),          # Col 29 (AD): Logo
+                safe_str(cdp_data.get("address") or rowData[30]),       # Col 30 (AE): Address
+                safe_str(cdp_data.get("linkedin") or rowData[31]),      # Col 31 (AF): Linkedin
+                safe_str(cdp_data.get("social_media") or rowData[32]),  # Col 32 (AG): Social Media
+                safe_str(cdp_data.get("email") or rowData[33]),         # Col 33 (AH): Email
+                safe_str(cdp_data.get("phone") or rowData[34]),         # Col 34 (AI): Phone
                 published_status,                           # Col 35 (AJ): Status (Published)
                 curation_type_val,                          # Col 36 (AK): Curation Type
                 manual_work_val,                            # Col 37 (AL): Manual Work to be done
