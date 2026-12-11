@@ -1540,6 +1540,32 @@ def get_gemini_cache_validity_hours(cache_name: str, Gemini_Token: str):
         return False, 0.0, None
 
 
+def _gemini_cache_file_path() -> str:
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Sheet1", "Logs", "gemini_if_cache.json")
+
+
+def _load_local_gemini_cache_meta() -> dict:
+    try:
+        path = _gemini_cache_file_path()
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_local_gemini_cache_meta(cache_id: str, date_str: str) -> None:
+    try:
+        path = _gemini_cache_file_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"cache_id": cache_id, "date": date_str, "status": "Success"}, f, indent=2)
+    except Exception as e:
+        logging.debug(f"Could not save local gemini cache metadata: {e}")
+
+
 def ensure_valid_gemini_cache(
     gc: Any,
     current_cache_id: Optional[str],
@@ -1589,32 +1615,6 @@ def ensure_valid_gemini_cache(
     if not new_cache_name:
         logging.error("❌ Failed creating new 24-hour Gemini Cache.")
         return current_cache_id or "", False
-
-def _gemini_cache_file_path() -> str:
-    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Sheet1", "Logs", "gemini_if_cache.json")
-
-
-def _load_local_gemini_cache_meta() -> dict:
-    try:
-        path = _gemini_cache_file_path()
-        if os.path.exists(path):
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return data if isinstance(data, dict) else {}
-    except Exception:
-        pass
-    return {}
-
-
-def _save_local_gemini_cache_meta(cache_id: str, date_str: str) -> None:
-    try:
-        path = _gemini_cache_file_path()
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump({"cache_id": cache_id, "date": date_str, "status": "Success"}, f, indent=2)
-    except Exception as e:
-        logging.debug(f"Could not save local gemini cache metadata: {e}")
-
 
     now_ist = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
     date_str = now_ist.strftime("%d/%b/%Y %H:%M:%S")
