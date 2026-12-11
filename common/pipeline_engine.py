@@ -581,6 +581,8 @@ def get_service_account_credentials(scope):
             raw_json = raw_json[1:-1].strip()
         try:
             key_dict = json.loads(raw_json)
+            if isinstance(key_dict.get("private_key"), str):
+                key_dict["private_key"] = key_dict["private_key"].replace("\\n", "\n")
             return ServiceAccountCredentials.from_json_keyfile_dict(key_dict, scope)
         except Exception as e:
             logging.error(f"Failed to load credentials from GOOGLE_SERVICE_ACCOUNT_JSON: {e}")
@@ -633,6 +635,8 @@ def get_backup_service_account_credentials(scope):
             raw_json = raw_json[1:-1].strip()
         try:
             key_dict = json.loads(raw_json)
+            if isinstance(key_dict.get("private_key"), str):
+                key_dict["private_key"] = key_dict["private_key"].replace("\\n", "\n")
             return ServiceAccountCredentials.from_json_keyfile_dict(key_dict, scope)
         except Exception as e:
             logging.error(f"Failed to load credentials from GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON: {e}")
