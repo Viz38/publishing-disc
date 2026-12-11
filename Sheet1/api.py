@@ -118,7 +118,8 @@ async def _daily_5am_ist_watchdog():
     local_eligible_recs = []
     FLUSH_FILE = os.path.join(BASE_DIR, ".flush_requested")
     sheet_num = get_sheet_num_from_dir(BASE_DIR)
-    logger.info("🕒 Daily 12:00 AM IST Watchdog initialized (11:30 PM Pre-Cutoff Flush & Autonomous Daily Guardian enabled).")
+    logger.info("🕒 24x7 Continuous Mode enabled (Daily 12:00 AM cutoff watchdog disabled).")
+    return
     while True:
         try:
             now_ist = get_now_ist()
