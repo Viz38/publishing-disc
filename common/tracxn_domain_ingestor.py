@@ -67,6 +67,8 @@ def get_gspread_client():
     if not creds_json:
         creds_json = os.getenv("GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON")
     creds_dict = json.loads(creds_json)
+    if isinstance(creds_dict.get("private_key"), str):
+        creds_dict["private_key"] = creds_dict["private_key"].replace("\\n", "\n")
     creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
     return gspread.authorize(creds)
 
