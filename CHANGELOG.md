@@ -1,6 +1,14 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-11] Port cpt_pipeline_new Company Data Points Cleaning & Extraction Rules
+Files changed:
+- common/cpt_extractor.py
+Reason:
+Ported rule-based company name cleaning (`rule_clean_company_name`, `_is_garbage_title`, `_is_platform_domain`), bounded founding year validation (`extract_year`), strict `City - State - Country` location formatting rules (`_LOCATION_FORMAT_RULES`), and `static.licdn.com` placeholder logo filtering from `Temp_Test/cpt_pipeline_new` to improve Company Data Points (`Cols AB..AI`) quality.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-11] End-to-End Audit Stabilization: Sheet Writer Fix, Raw HTML CDP & CPT Write API, 38-Col Alignment & 24x7 Mode
 Files changed:
 - common/schema_constants.py

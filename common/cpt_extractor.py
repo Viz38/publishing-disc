@@ -27,6 +27,8 @@ import logging
 import os
 import re
 import sqlite3
+import unicodedata
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -366,6 +368,127 @@ def _extract_social_from_text(blob: str) -> Tuple[str, str]:
                 break
 
     return linkedin, ", ".join(socials)
+
+
+def extract_year(val: str) -> str:
+    """Extract a valid 4-digit founding year (1700..current year), ignoring future/copyright years."""
+    m = re.search(r"\b(17|18|19|20)\d{2}\b", str(val or ""))
+    if not m:
+        return ""
+    y = int(m.group(0))
+    return m.group(0) if 1700 <= y <= datetime.now().year else ""
+
+
+def _to_ascii(text: str) -> str:
+    """Transliterate accented Latin characters to ASCII."""
+    if not text:
+        return ""
+    nfkd = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in nfkd if not unicodedata.combining(c))
+
+
+_NAME_SEP_RE = re.compile(
+    r"\s*(?:–|—|―|\||\bvia\b|•|·|»|«|\bpresenting\b|\bformerly\b|[ ]{2,})\s*.+$",
+    re.IGNORECASE,
+)
+_NAME_TLD_RE = re.compile(
+    r"\.(?:com|net|org|io|ai|co|app|dev|tech|"
+    r"ru|de|uk|fr|nl|pl|se|no|dk|fi|es|it|pt|be|ch|at|cz|sk|hu|ro|bg|hr|"
+    r"gr|tr|ua|by|kz|uz|ge|am|az|md|lt|lv|ee|si|rs|ba|mk|me|al|"
+    r"in|cn|jp|kr|sg|hk|tw|my|id|ph|th|vn|pk|bd|lk|np|"
+    r"au|nz|za|ng|ke|gh|eg|ma|tn|"
+    r"br|mx|ar|cl|pe|ve|ec|bo|py|uy|ca|us|"
+    r"info|biz|mobi|name|pro|online|site|website|store|shop|media|news|blog|"
+    r"eu|int|gov|edu|mil|ly|me|is|to|fm|am|tv|cc|ws|bz|vc|ms)$",
+    re.IGNORECASE,
+)
+_NAME_PAREN_RE = re.compile(
+    r"\s*\((?:p|pvt\.?|pty\.?|private|priv\.?|ltd\.?|limited|llc|inc\.?|corp\.?|co\.?|"
+    r"gmbh|ag|bv|nv|sa|sas|sarl|sl|srl|spa|ab|as|oy|ooo|zao|pjsc|ojsc|jsc|"
+    r"formerly\s+[^)]+|a\s+[^)]+company|subsidiary\s+of\s+[^)]+)\)",
+    re.IGNORECASE,
+)
+_LEGAL_SUFFIXES = [
+    "Private Limited", "Pvt Ltd", "Pvt. Ltd", "Pvt. Ltd.", "(P) Ltd", "(P).Ltd",
+    "Pty Limited", "Pty Ltd", "Pty. Ltd",
+    "Limited Liability Company", "Limited Liability Partnership",
+    "Public Limited Company", "Public Limited",
+    "GmbH & Co. KG", "GmbH & Co KG", "GmbH & CoKG",
+    "S.A. de C.V.", "S. de R.L. de C.V.", "S.A.P.I. de C.V.",
+    "Sp. z o.o.", "Sp z o.o", "& Co.", "& Co", "d.o.o.", "d.o.o", "s.r.o.", "s.r.o",
+    "Pvt", "Pty", "Ltd.", "Ltd", "Limited", "LLC", "L.L.C.", "Inc.", "Inc", "Incorporated",
+    "Corp.", "Corp", "Corporation", "GmbH", "AG", "B.V.", "BV", "N.V.", "NV",
+    "S.A.", "SA", "S.A.S.", "SAS", "SARL", "S.L.", "SL", "S.R.L.", "SRL", "S.p.A.", "SpA",
+    "AB", "A/S", "AS", "Oy", "Oyj", "ApS", "K.K.", "KK", "Co., Ltd.", "Co., Ltd", "Co. Ltd.", "Co. Ltd",
+    "PLC", "plc", "LP", "LLP", "P.C.", "PC", "OOO", "ZAO", "PJSC", "OJSC", "JSC",
+]
+_LEGAL_SUFFIX_RE = re.compile(
+    r"(?:,?\s+(?:" + "|".join(re.escape(s) for s in sorted(_LEGAL_SUFFIXES, key=len, reverse=True)) + r")\.?)$",
+    re.IGNORECASE,
+)
+_PLATFORM_HOSTS = {
+    "wordpress.com", "wordpress.org", "framer.app", "framer.com",
+    "wix.com", "squarespace.com", "webflow.io", "webflow.com",
+    "shopify.com", "myshopify.com", "github.io", "github.com",
+    "blogspot.com", "weebly.com", "strikingly.com", "cargo.site",
+    "notion.site", "sites.google.com",
+}
+_CMS_TITLES = {
+    "wordpress", "wix", "squarespace", "webflow", "shopify",
+    "ghost", "joomla", "drupal", "weebly", "strikingly",
+    "blogger", "tumblr", "medium", "notion", "framer",
+}
+
+
+def _is_platform_domain(domain: str) -> bool:
+    d = (domain or "").strip().lower()
+    return any(d == h or d.endswith("." + h) for h in _PLATFORM_HOSTS)
+
+
+def _is_garbage_title(t: str) -> bool:
+    if not t or len(t.strip()) < 2:
+        return True
+    tl = t.strip().lower()
+    if tl in _CMS_TITLES:
+        return True
+    special = sum(1 for c in t if c in r"\[]{}#^|<>")
+    if special / max(len(t), 1) > 0.15:
+        return True
+    tagline_words = {
+        "solution", "solutions", "all-in-one", "welcome",
+        "home page", "homepage", "official site", "we are",
+        "the best", "your ", "our ",
+    }
+    if any(w in tl for w in tagline_words):
+        return True
+    if len(t.split()) > 14:
+        return True
+    return False
+
+
+def rule_clean_company_name(name: str, domain: str = "") -> str:
+    """Rule-based company name cleaner ported from cpt_pipeline_new/name_cleaner.py."""
+    s = (name or "").strip()
+    if not s or s.lower() in ("null", "none", "n/a", "na", "-"):
+        return ""
+    s = _NAME_SEP_RE.sub("", s).strip()
+    s = _NAME_PAREN_RE.sub("", s).strip()
+    for _ in range(4):
+        nxt = _LEGAL_SUFFIX_RE.sub("", s).strip(" ,.-")
+        if nxt == s:
+            break
+        s = nxt
+    s = _NAME_TLD_RE.sub("", s).strip(" ,.-")
+    s = re.sub(r"\s{2,}", " ", s).strip(" ,.-|:")
+    return _to_ascii(s)
+
+
+_LOCATION_FORMAT_RULES = (
+    'Output format: "City - State - Country" using Title Case and full official names. '
+    'Use English spellings/transliteration. Expand abbreviations (NSW -> New South Wales, '
+    'CA -> California, UAE -> United Arab Emirates, UK -> United Kingdom, USA -> United States). '
+    'If City + Country and no state is known: "City - Country". If only Country: "Country".'
+)
 
 
 def extract_html_contacts_and_meta(raw_html: str = "", cleaned_text: str = "", domain: str = "") -> Dict[str, str]:
@@ -866,8 +989,12 @@ async def extract_company_data_points(
             llm_input = ""
     if missing and llm_input and len(llm_input.strip()) >= 50 and session is not None:
         prompt = (
-            f"Extract the following Company Data Points for domain `{dom}` ONLY if explicitly present in the website text below. "
+            f"Extract the following Company Data Points for domain `{dom}` ONLY if explicitly present in the website text below.\n"
             f"Missing fields requested: {', '.join(missing)}.\n"
+            "Rules:\n"
+            "- company_name: Primary brand name. No legal suffixes. English. Title Case. 1-4 words.\n"
+            "- fy: 4-digit founding year (1700..current year). Look for 'founded in', 'established', 'since'. Ignore copyright years.\n"
+            f"- address: {_LOCATION_FORMAT_RULES}\n"
             "Return strict JSON object with keys from the requested fields (values strings, empty string \"\" if not found).\n"
             f"Text:\n{llm_input[:6000]}"
         )
@@ -878,11 +1005,19 @@ async def extract_company_data_points(
                 if m_json:
                     parsed = json.loads(m_json.group(0))
                     if isinstance(parsed, dict):
-                        if parsed.get("fy"):
-                            parsed["fy"] = _clean_fy(parsed["fy"])
                         _merge_cdp(result, parsed)
-            except Exception as e:
-                logger.debug(f"Failed parsing NIM CDP JSON for {dom}: {e}")
+            except Exception:
+                pass
+
+    # Final normalization & quality gates (ported from cpt_pipeline_new)
+    if result["company_name"]:
+        cleaned_cn = rule_clean_company_name(result["company_name"], dom)
+        if cleaned_cn and not _is_garbage_title(cleaned_cn):
+            result["company_name"] = cleaned_cn
+    if result["fy"]:
+        result["fy"] = extract_year(result["fy"])
+    if result["logo"] and "static.licdn.com" in result["logo"].lower():
+        result["logo"] = ""
 
     return result
 
