@@ -437,6 +437,7 @@ async def sync_ie_clear_times(
     now_ist = get_ist_now_str()
     cleared_total = 0
     completed_delta_by_row: Dict[int, int] = {}
+    completed_ie_rows: List[List[str]] = []
 
     for idx, rd in enumerate(row_data, 2):
         cell = rd.get("values", [{}])[0]
@@ -458,6 +459,7 @@ async def sync_ie_clear_times(
                     continue
                 if col_u in ("done", "not required") and col_v in ("done", "not required") and ("done" in (col_u, col_v)):
                     updates.append({"range": f"F{r_num}", "values": [[now_ist]]})
+                    completed_ie_rows.append(row)
             if updates:
                 await ws.batch_update(updates, value_input_option="USER_ENTERED")
                 cleared_total += len(updates)
@@ -468,7 +470,82 @@ async def sync_ie_clear_times(
     if completed_delta_by_row:
         await increment_ie_roster_counts(agc, {}, completed_delta_by_row=completed_delta_by_row, roster_sheet_id=roster_sheet_id)
 
+    if completed_ie_rows:
+        await sync_completed_ie_rows_to_main_sheet(agc, completed_ie_rows)
+
     return cleared_total
+
+
+async def sync_completed_ie_rows_to_main_sheet(
+    agc: Any,
+    completed_rows: List[List[str]],
+    main_sheet_id: str = "",
+) -> int:
+    """
+    Sync completed IE Console rows back to the main Console sheet:
+    - Curation done (Col U == 'done'): sync SD (M), LD (N), IF Name/ID (P/Q), Feed Name/ID (S/T).
+    - Company Data Points done (Col V == 'done'): sync AB..AI (Company Name..Phone).
+    - If X, Y, Z, AA are all done on the main row, mark AJ (Published) = 'Published'.
+    """
+    target_sheet_id = main_sheet_id or os.getenv("SHEET_ID_1", "").strip() or "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA"
+    if not completed_rows or not target_sheet_id:
+        return 0
+
+    agc = await _ensure_agc(agc)
+    sh = await agc.open_by_key(target_sheet_id)
+    ws = await sh.worksheet(IE_CONSOLE_TAB_NAME)
+    main_rows = await _ws_get_all_values(ws)
+
+    domain_to_row: Dict[str, Tuple[int, List[str]]] = {}
+    for r_idx, m_row in enumerate(main_rows[2:], 3):
+        dom = (m_row[1] if len(m_row) > 1 else "").strip().lower()
+        if dom:
+            domain_to_row[dom] = (r_idx, m_row)
+
+    updates: List[Dict[str, Any]] = []
+    synced_count = 0
+    for ie_row in completed_rows:
+        dom = (ie_row[1] if len(ie_row) > 1 else "").strip().lower()
+        if not dom or dom not in domain_to_row:
+            continue
+        m_rnum, m_row = domain_to_row[dom]
+        u_val = (ie_row[20] if len(ie_row) > 20 else "").strip().lower()
+        v_val = (ie_row[21] if len(ie_row) > 21 else "").strip().lower()
+
+        if u_val == "done":
+            curation_vals = [
+                ie_row[6] if len(ie_row) > 6 else "",   # M: SD
+                ie_row[7] if len(ie_row) > 7 else "",   # N: LD
+            ]
+            if any(c.strip() for c in curation_vals):
+                updates.append({"range": f"M{m_rnum}:N{m_rnum}", "values": [curation_vals]})
+            if_name = ie_row[8] if len(ie_row) > 8 else ""
+            if_id = ie_row[9] if len(ie_row) > 9 else ""
+            if if_name.strip() or if_id.strip():
+                updates.append({"range": f"P{m_rnum}:Q{m_rnum}", "values": [[if_name, if_id]]})
+            feed_name = ie_row[10] if len(ie_row) > 10 else ""
+            feed_id = ie_row[11] if len(ie_row) > 11 else ""
+            if feed_name.strip() or feed_id.strip():
+                updates.append({"range": f"S{m_rnum}:T{m_rnum}", "values": [[feed_name, feed_id]]})
+
+        if v_val == "done":
+            cdp_vals = [ie_row[c] if len(ie_row) > c else "" for c in range(12, 20)]  # AB..AI
+            if any(c.strip() for c in cdp_vals):
+                updates.append({"range": f"AB{m_rnum}:AI{m_rnum}", "values": [cdp_vals]})
+
+        # Publish gate: only mark Published (AJ) if X, Y, Z, AA are all done
+        x_done = (m_row[23] if len(m_row) > 23 else "").strip().lower() == "yes"
+        y_done = (m_row[24] if len(m_row) > 24 else "").strip().lower() == "yes"
+        z_done = bool((m_row[25] if len(m_row) > 25 else "").strip())
+        aa_done = (m_row[26] if len(m_row) > 26 else "").strip().lower() == "yes"
+        if x_done and y_done and z_done and aa_done:
+            updates.append({"range": f"AJ{m_rnum}", "values": [["Published"]]})
+
+        synced_count += 1
+
+    if updates:
+        await ws.batch_update(updates, value_input_option="USER_ENTERED")
+    return synced_count
 
 
 async def run_ie_clear_time_monitor(agc: Any, interval_seconds: int = 300) -> None:
