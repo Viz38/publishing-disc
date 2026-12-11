@@ -418,15 +418,12 @@ clear_logs() {
     echo -e "${YELLOW}🧹 Clear Logs Menu:${NC}"
     echo "1) Clear All Logs (Including control.logs)"
     echo "2) Clear Sheet 1 Logs"
-    echo "3) Clear Sheet 2 Logs"
-    echo "4) Clear Sheet 3 Logs"
-    echo "5) Clear Sheet 4 Logs"
-    echo "6) Clear control.logs & setup.logs Only"
-    echo "7) Back"
-    read -p "Option [1-7]: " log_opt
+    echo "3) Clear control.logs & setup.logs Only"
+    echo "4) Back"
+    read -p "Option [1-4]: " log_opt
     case $log_opt in
         1)
-            for f in "$BASE_DIR"/Sheet*/Logs/*.log "$BASE_DIR"/Sheet*/Logs/*.logs; do
+            for f in "$BASE_DIR"/Sheet1/Logs/*.log "$BASE_DIR"/Sheet1/Logs/*.logs; do
                 [ -f "$f" ] && > "$f"
             done
             for f in "${FOLDERS[@]}"; do
@@ -435,27 +432,15 @@ clear_logs() {
             rm -f "$BASE_DIR/.stop_requested" "$BASE_DIR/.progress.json" 2>/dev/null
             > "$LOG_FILE"
             > "$SETUP_LOG"
-            echo -e "${GREEN}✅ All logs cleared.${NC};;
+            echo -e "${GREEN}✅ All logs cleared.${NC}" ;;
         2)
             for f in "$BASE_DIR/Sheet1"/Logs/*.log "$BASE_DIR/Sheet1"/Logs/*.logs; do [ -f "$f" ] && > "$f"; done
             rm -f "$BASE_DIR/Sheet1/.stop_requested" "$BASE_DIR/Sheet1/.progress.json" 2>/dev/null
-            echo -e "${GREEN}✅ Sheet 1 logs cleared.${NC};;
+            echo -e "${GREEN}✅ Sheet 1 logs cleared.${NC}" ;;
         3)
-            for f in "$BASE_DIR/Sheet2"/Logs/*.log "$BASE_DIR/Sheet2"/Logs/*.logs; do [ -f "$f" ] && > "$f"; done
-            rm -f "$BASE_DIR/Sheet2/.stop_requested" "$BASE_DIR/Sheet2/.progress.json" 2>/dev/null
-            echo -e "${GREEN}✅ Sheet 2 logs cleared.${NC};;
-        4)
-            for f in "$BASE_DIR/Sheet3"/Logs/*.log "$BASE_DIR/Sheet3"/Logs/*.logs; do [ -f "$f" ] && > "$f"; done
-            rm -f "$BASE_DIR/Sheet3/.stop_requested" "$BASE_DIR/Sheet3/.progress.json" 2>/dev/null
-            echo -e "${GREEN}✅ Sheet 3 logs cleared.${NC};;
-        5)
-            for f in "$BASE_DIR/Sheet4"/Logs/*.log "$BASE_DIR/Sheet4"/Logs/*.logs; do [ -f "$f" ] && > "$f"; done
-            rm -f "$BASE_DIR/Sheet4/.stop_requested" "$BASE_DIR/Sheet4/.progress.json" 2>/dev/null
-            echo -e "${GREEN}✅ Sheet 4 logs cleared.${NC};;
-        6)
             > "$LOG_FILE"
             > "$SETUP_LOG"
-            echo -e "${GREEN}✅ control.logs and setup.logs cleared.${NC};;
+            echo -e "${GREEN}✅ control.logs and setup.logs cleared.${NC}" ;;
         *) return;;
     esac
 }
