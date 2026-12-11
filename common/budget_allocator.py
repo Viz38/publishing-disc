@@ -125,6 +125,44 @@ def load_payload_rows_for_sheet(
     Returns:
         (rows, source_description)
     """
+    # 0. Dedicated single-sheet mode: '1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA' reads from its local 'Source Mapping' tab
+    if sheet_id == "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA":
+        try:
+            logger.info(f"[{sheet_name}] Loading payloads from local 'Source Mapping' tab in {sheet_id}...")
+            sh = gc.open_by_key(sheet_id)
+            ws = sh.worksheet("Source Mapping")
+            raw_rows = ws.get_all_values()
+            if len(raw_rows) >= 3:
+                transformed_rows = [raw_rows[0], raw_rows[1]]
+                for r in raw_rows[2:]:
+                    if not r or not any(c.strip() for c in r[:2]):
+                        continue
+                    b_str = r[2].replace(",", "").strip() if len(r) > 2 else "0"
+                    try:
+                        overall_b = int(b_str)
+                    except ValueError:
+                        overall_b = 0
+                    new_r = [
+                        r[0] if len(r) > 0 else "",  # Col 0: Filter Group Name
+                        "",                           # Col 1: Sub Filter Name
+                        "",                           # Col 2: Filter ID
+                        "",                           # Col 3: Sub Filter Payload
+                        "",                           # Col 4: FunnelGroupID
+                        str(overall_b),               # Col 5: num_domains (full budget)
+                        "",                           # Col 6: funnelId
+                        "All",                        # Col 7: FilterGroup Wise Funnel Selection
+                        "",                           # Col 8
+                        "",                           # Col 9
+                        r[1] if len(r) > 1 else "",  # Col 10: Payload
+                        "",                           # Col 11: Platform Payload
+                        r[3] if len(r) > 3 else "",  # Col 12: Platform Link
+                    ]
+                    transformed_rows.append(new_r)
+                logger.info(f"[{sheet_name}] Loaded {len(transformed_rows)-2} payloads from 'Source Mapping'.")
+                return transformed_rows, f"Local Sheet ({sheet_id}) -> 'Source Mapping'"
+        except Exception as e:
+            logger.warning(f"[{sheet_name}] Failed to load 'Source Mapping' from {sheet_id} ({e}).")
+
     fleet_cat, target_ws, resolved_num = resolve_fleet_and_sheet(sheet_id, sheet_num, sheet_name)
     fleet_label = "Testing / NIM Fleet" if fleet_cat == "test" else "Main Fleet"
 

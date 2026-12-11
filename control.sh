@@ -210,10 +210,10 @@ ensure_system_dependencies() {
 ensure_system_dependencies
 
 
-FOLDERS=("Sheet1" "Sheet2" "Sheet3" "Sheet4")
-PORTS=(8769 8770 8771 8772)
-NAMES=("discovery-cf1" "discovery-cf2" "discovery-cf3" "discovery-filterv2")
-TITLES=("CF-1" "CF-2" "CF-3" "Filter-V2")
+FOLDERS=("Sheet1")
+PORTS=(8769)
+NAMES=("discovery-cf1")
+TITLES=("CF-1")
 SHEET_IDS=(
     "1Sil5fw0l0rc0aMoydtnn7ZHdDbY5hwl7D9rda7bETkc"
     "1xphjNDv0hHEr8ZXv4PEVDmnEeVrsw_XAUMGaDf8ySUY"
@@ -471,6 +471,7 @@ stop_all() {
             rm -f "$HOME/Library/LaunchAgents/$n.plist" 2>/dev/null
         done
         for n in "${NAMES[@]}"; do screen -X -S "${n}_Engine" quit 2>/dev/null; done
+        screen -X -S "IE_Monitor_Engine" quit 2>/dev/null
     else
         for n in "${NAMES[@]}"; do
             sudo systemctl disable --now $n 2>/dev/null
@@ -478,7 +479,9 @@ stop_all() {
         done
         sudo systemctl daemon-reload 2>/dev/null
         for n in "${NAMES[@]}"; do screen -X -S "${n}_Engine" quit 2>/dev/null; done
+        screen -X -S "IE_Monitor_Engine" quit 2>/dev/null
     fi
+    pkill -f "run_ie_clear_time_monitor" 2>/dev/null
 
     # Unified Cloudflare Cleanup
     if [[ "$OS" == "Linux" ]]; then
@@ -735,7 +738,12 @@ start_standard() {
         screen -d -m -S "${f_label}_Engine" "$f_path/runner.sh"
         verify_port $f_port "$f_name" "$f_path"
     done
-    echo -e "${GREEN}Engines and Tunnel active.${NC}"
+    # Start persistent 5-minute IE Clear Time Monitor
+    local IE_PY="python3"
+    [ -f "$BASE_DIR/.venv/bin/python" ] && IE_PY="$BASE_DIR/.venv/bin/python"
+    screen -d -m -S "IE_Monitor_Engine" bash -c "cd '$BASE_DIR' && while true; do '$IE_PY' -c 'import asyncio; from common.pipeline_engine import get_gspread_client; from common.ie_router import run_ie_clear_time_monitor; asyncio.run((lambda: (lambda agcm: None))())' 2>/dev/null; '$IE_PY' -c 'import asyncio; from common.pipeline_engine import get_gspread_client; from common.ie_router import run_ie_clear_time_monitor\nasync def main():\n agcm = await get_gspread_client()\n agc = await agcm.authorize()\n await run_ie_clear_time_monitor(agc, 300)\nasyncio.run(main())' >> '$BASE_DIR/Logs/ie_monitor.log' 2>&1; sleep 10; done"
+    echo -e "   ▶ Launching IE Clear Time Monitor (5-min IST sync) in screen [IE_Monitor_Engine]..."
+    echo -e "${GREEN}Engines, IE Monitor, and Tunnel active.${NC}"
 }
 
 start_service_mode() {

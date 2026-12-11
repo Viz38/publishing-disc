@@ -307,12 +307,9 @@ def fetch_cumulative_sheet_domains(
     root_dir: Optional[str] = None
 ) -> Set[str]:
     """
-    Fetches processed domains from the master 7-day cumulative Google Sheet
-    (1p4wg5rlfpn8xPwVCWuDnyWdSCwha9pjXSIMISjF84Sg).
-    Parses rolling date tabs (e.g. '27Nov2026', '26Nov2026') up to `days` days back.
-    Maintains a local disk cache in Logs/daily_registry/cumulative_7day_cache.json
-    with TTL to prevent excessive Google Sheets API calls across fleet nodes.
+    7-day cumulative deduplication is disabled for OR Engine (unique domains).
     """
+    return set()
     base_dir = root_dir or BASE_DIR
     cache_dir = os.path.join(base_dir, "Logs", "daily_registry")
     os.makedirs(cache_dir, exist_ok=True)
@@ -551,7 +548,7 @@ def load_all_active_fleet_domains(gc=None) -> Dict[int, List[Tuple[int, str]]]:
     return fleet_data
 
 
-from common.advance_precrawl import get_gspread_client, fetch_domains_for_sheet
+from common.pipeline_engine import get_gspread_client
 
 def clean_and_deduplicate_all_sheets(
     gc=None,

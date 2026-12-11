@@ -60,6 +60,8 @@ async def bulk_sync_cache_to_sheet(
     max_chunk_rows: int = 1000,
     max_chunk_bytes: int = 8 * 1024 * 1024
 ) -> int:
+    if os.getenv("DISABLE_BULK_SYNC", "true").lower() == "true":
+        return 0
     """
     Scans pf_data against local_cache at startup/resume.
     Identifies all domains completed in local cache that have missing or partial data in the Google Sheet.

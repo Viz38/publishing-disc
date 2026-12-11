@@ -190,34 +190,19 @@ class TracxnDomainIngestor:
         payload_str: str,
         added_time_str: str
     ) -> List[Any]:
-        row = [""] * 57
+        row = [""] * 35
 
         domain = company.get("domain", "")
-        row[0] = domain
-        row[1] = funnel_name
-        row[2] = funnel_id
-        row[3] = filter_group_name
-        row[4] = filter_group_id
-        row[5] = filter_name
-        row[6] = filter_id
-        row[7] = payload_str
-        row[8] = company.get("tracxnUrl", "") or f"https://tracxn.com/d/companies/{company.get('id', '')}"
-        row[9] = company.get("domainStatus", "")
-        row[10] = company.get("domainProfileId", "") or company.get("id", "")
-        row[11] = company.get("globalPublishedStatus", "")
+        profile_id = company.get("domainProfileId", "") or company.get("id", "")
+        platform_link = (
+            f"https://platform.tracxn.com/e/company/companyprofile/{profile_id}/"
+            if profile_id else company.get("tracxnUrl", "")
+        )
 
-        # Published date
-        pub_date = company.get("companyPublishDate") or {}
-        if pub_date and isinstance(pub_date, dict) and "year" in pub_date:
-            try:
-                d = datetime.date(pub_date["year"], pub_date.get("month", 1), pub_date.get("day", 1))
-                row[12] = d.strftime("%d/%b/%Y")
-            except Exception:
-                row[12] = ""
-
-        # Hashtags
-        kws = company.get("keywords", {}) or {}
-        hash_tags = kws.get("hashTags", [])
+        row[0] = domain         # Col A: Domain
+        row[1] = profile_id     # Col B: Domain Profile ID
+        row[2] = platform_link  # Col C: Platform link
+        return row
         row[13] = ", ".join(hash_tags) if isinstance(hash_tags, list) else str(hash_tags or "-")
 
         # PS2 Variable and Score
@@ -510,9 +495,9 @@ class TracxnDomainIngestor:
             clean_and_deduplicate_all_sheets
         )
         registry = DailyProcessedRegistry()
-        daily_seen = registry.get_daily_processed()
-        historical_seen = registry.get_historical_processed(days=7)
-        logger.info(f"[{s_name}] Loaded {len(daily_seen)} domains from today's registry and {len(historical_seen)} from 7-day historical registry to exclude.")
+        daily_seen = set()
+        historical_seen = set()
+        logger.info(f"[{s_name}] 7-day historical & daily registry exclusion disabled for OR Engine (unique domains).")
 
         cross_sheet_seen = set()
         main_sheets = [
@@ -711,6 +696,42 @@ class TracxnDomainIngestor:
                     ), max_retries=2, delay=1)
                 except Exception as e:
                     logger.warning(f"[{s_name}] Could not update payload coverage cells: {e}")
+
+        # 3.5. Pick extra domains from EXTRA_DOMAINS_SHEET_ID that did not come via payloads
+        extra_sheet_id = os.getenv("EXTRA_DOMAINS_SHEET_ID", "1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo").strip()
+        if extra_sheet_id:
+            try:
+                logger.info(f"[{s_name}] Checking extra domains sheet {extra_sheet_id}...")
+                extra_sh = retry_call(lambda: self.gc.open_by_key(extra_sheet_id), max_retries=3, delay=2)
+                extra_ws = extra_sh.get_worksheet(0)
+                extra_rows = retry_call(lambda: extra_ws.get_all_values(), max_retries=3, delay=2)
+                extra_added = 0
+                for er in extra_rows[1:]:
+                    if not er or len(er) <= 2:
+                        continue
+                    # Only pick open tickets where Col Q (index 16) is empty
+                    col_q = er[16].strip() if len(er) > 16 else ""
+                    if col_q:
+                        continue
+                    dom_raw = er[2].strip() if len(er) > 2 else ""
+                    dom = dom_raw.lower().replace("https://", "").replace("http://", "").lstrip("www.").split("/")[0].strip() if dom_raw else ""
+                    if not dom or dom in domain_seen or "tracxn.com" in dom:
+                        continue
+                    domain_seen.add(dom)
+                    profile_id = er[3].strip() if len(er) > 3 else ""
+                    platform_link = (
+                        f"https://platform.tracxn.com/e/company/companyprofile/{profile_id}/"
+                        if profile_id else (er[5].strip() if len(er) > 5 else "")
+                    )
+                    row_36 = [""] * 35
+                    row_36[0] = dom
+                    row_36[1] = profile_id
+                    row_36[2] = platform_link
+                    new_rows_57.append(row_36)
+                    extra_added += 1
+                logger.info(f"[{s_name}] Added {extra_added} extra domains from {extra_sheet_id}.")
+            except Exception as e:
+                logger.warning(f"[{s_name}] Failed to fetch extra domains from {extra_sheet_id}: {e}")
 
         # 4. Post-Ingestion Audit & Criteria Verification across candidate rows
         if new_rows_57:

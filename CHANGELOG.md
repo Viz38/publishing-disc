@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-10] Single-Sheet Migration, Source Mapping & Console Layout Update
+Files changed:
+- .env
+- Sheet1/config.py
+- common/budget_allocator.py
+- common/tracxn_domain_ingestor.py
+- common/pipeline_engine.py
+Reason:
+Configure engine to run exclusively on `1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA`, load payloads from its `Source Mapping` tab, append deduplicated extra domains from `1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo` (Cols C, D, F), and update output row mapping to match the 36-column `Console` tab (`A`–`AJ`).
+Related tests:
+`python3 -m py_compile` and `load_payload_rows_for_sheet` verification against `Source Mapping`.
+
 ## [2026-12-01] Sync Daily Guardian & Sheet2-4 API Safeguards to NIM Branch
 Files changed:
 - `Sheet2/api.py`, `Sheet3/api.py`, `Sheet4/api.py`:
@@ -5210,3 +5222,91 @@ Temp_Test/test_credentials_env.py
 
 
 
+
+## [2026-12-11] Remove domain snoozing and unify manual curation conditions
+Files changed:
+- common/pipeline_engine.py
+Reason:
+Removed all SNOOZED Write API calls so no domains are ever snoozed, and added `needs_manual_curation()` to route domains to manual curation when scraping, SD/LD generation, industry prediction, or feed prediction fails (with optional company details check).
+Related tests:
+- python3 -m py_compile common/pipeline_engine.py
+- Inline unit assertions for `needs_manual_curation`
+
+## [2026-12-11] Separate LinkedIn, Social Media, Email, and Phone columns in Console layout
+Files changed:
+- common/pipeline_engine.py
+Reason:
+Updated `full_write_row` (Cols AF-AL) to split Social Media and Contact Details into separate columns: LinkedIn (AF), Social Media (AG), Email (AH), and Phone (AI), shifting Published Status (AJ), Curation Type (AK), and Manual Work to be done (AL).
+Related tests:
+- python3 -m py_compile common/pipeline_engine.py
+
+## [2026-12-11] Add IE Roster & 20-domain batch router
+Files changed:
+- common/ie_router.py
+Reason:
+Implemented `load_available_ies` (reading Col C 'In', Col D Discovery Process, Col E Company Data Points, and Col O OR Sheets from `IE - Assignment Schedule`), `get_pending_count` (20-domain active batch gate), `distribute_domains_to_ies` (equal round-robin), and `build_ie_console_row` (exact automated values, `Manual - Pending`, `Do not Update`).
+Related tests:
+- python3 -m py_compile common/ie_router.py
+- Inline unit tests for `build_ie_console_row` and `distribute_domains_to_ies`
+
+## [2026-12-11] Add Ticket ID lookup and shift Console write columns +1
+Files changed:
+- common/ie_router.py
+- common/pipeline_engine.py
+Reason:
+Added `fetch_ticket_ids_map` in `common/ie_router.py` to map domains to Ticket IDs from `EXTRA_DOMAINS_SHEET_ID` (Col A = Ticket ID, Col C = Domain), and shifted Console write start columns (`write_start_p1`, `write_start_p2`, `write_start_col`) from 4 to 5 in `common/pipeline_engine.py` to reserve Col A for Ticket ID.
+Related tests:
+- python3 -m py_compile common/ie_router.py common/pipeline_engine.py
+
+## [2026-12-11] Add cumulative Col L / Col M count updates in IE Roster
+Files changed:
+- common/ie_router.py
+Reason:
+Added `increment_ie_roster_counts` to read existing integer values in Col L (`#Domains - Assigned`) and Col M (`#Domains - Completed`) and overwrite them with `existing + delta`, wired into `dispatch_manual_curation_batches`.
+Related tests:
+- python3 -m py_compile common/ie_router.py
+
+## [2026-12-11] Use NOT REQUIRED in Col U / Col V for non-assigned category
+Files changed:
+- common/ie_router.py
+Reason:
+Updated `build_ie_console_row` to write `"NOT REQUIRED"` in Col V when only Curation Details is assigned (and in Col U when only Company Data Points is assigned), and updated `get_pending_count` to ignore `"done"` and `"not required"` (case-insensitive).
+Related tests:
+- python3 -m py_compile common/ie_router.py
+- Inline assertions for Col U / Col V status values
+
+## [2026-12-11] Add IST Assigned Time (Col E) and 5-minute Clear Time (Col F) monitor
+Files changed:
+- common/ie_router.py
+Reason:
+Added `get_ist_now_str()` to default Col E (`Assigned Time`) to current IST time on dispatch, and added `sync_ie_clear_times()` + `run_ie_clear_time_monitor(interval_seconds=300)` to stamp Col F (`Clear Time`) in IST and increment Col M (`#Domains - Completed`) every 5 minutes when Col U/V are marked Done.
+Related tests:
+- python3 -m py_compile common/ie_router.py
+
+## [2026-12-11] Update control.sh for persistent IE Monitor and update requirements.txt
+Files changed:
+- control.sh
+- requirements.txt
+Reason:
+Added persistent `IE_Monitor_Engine` screen session to `start_standard` and cleanup to `stop_all` in `control.sh` to run the 5-minute IE Clear Time Monitor continuously. Added `httpx`, `google-api-python-client`, and `certifi` to `requirements.txt`.
+Related tests:
+- bash -n control.sh
+
+## [2026-12-11] Remove Sheet2-Sheet4 and restrict control.sh to Sheet1
+Files changed:
+- control.sh
+- Deleted: Sheet2/, Sheet3/, Sheet4/
+Reason:
+Removed unused Sheet2, Sheet3, and Sheet4 directories and updated `control.sh` arrays (`FOLDERS`, `PORTS`, `NAMES`, `TITLES`) to manage only `Sheet1` (port 8769) alongside `IE_Monitor_Engine`.
+Related tests:
+- bash -n control.sh
+
+## [2026-12-11] Remove T-1 pre-crawl and disable 7-day historical deduplication
+Files changed:
+- Deleted: common/advance_precrawl.py
+- common/tracxn_domain_ingestor.py
+- common/fleet_deduplicator.py
+Reason:
+Removed T-1 pre-crawl (`common/advance_precrawl.py`) and disabled 7-day historical/daily registry exclusion in `common/tracxn_domain_ingestor.py` and `common/fleet_deduplicator.py` since OR Engine receives unique domains daily.
+Related tests:
+- python3 -m py_compile common/tracxn_domain_ingestor.py common/fleet_deduplicator.py
