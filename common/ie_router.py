@@ -45,14 +45,38 @@ def _clean(val: Any) -> str:
     return str(val).strip() if val is not None else ""
 
 
+async def _ensure_agc(client_or_mgr: Any) -> Any:
+    """Accept either an AsyncioGspreadClient or AsyncioGspreadClientManager."""
+    if hasattr(client_or_mgr, "open_by_key"):
+        return client_or_mgr
+    if hasattr(client_or_mgr, "authorize"):
+        return await client_or_mgr.authorize()
+    raise TypeError(f"Expected AsyncioGspreadClient or ClientManager, got {type(client_or_mgr)}")
+
+
+async def _ws_get_all_values(ws: Any) -> List[List[Any]]:
+    """Works with gspread_asyncio (get_values) and sync/mock worksheets (get_all_values)."""
+    if hasattr(ws, "get_values"):
+        return await ws.get_values()
+    return await ws.get_all_values()
+
+
+async def _fetch_sheet_metadata(sh: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+    """Fetch spreadsheet metadata seamlessly across AsyncioGspreadSpreadsheet or mocks."""
+    if hasattr(sh, "fetch_sheet_metadata"):
+        return await sh.fetch_sheet_metadata(params)
+    return await asyncio.to_thread(sh.ss.fetch_sheet_metadata, params)
+
+
 async def fetch_ticket_ids_map(
     agc: Any,
     extra_domains_sheet_id: str = EXTRA_DOMAINS_SHEET_ID,
 ) -> Dict[str, str]:
     """Fetch {domain_lower: ticket_id} from EXTRA_DOMAINS_SHEET_ID (Col A = Ticket ID, Col C = Domain)."""
+    agc = await _ensure_agc(agc)
     sh = await agc.open_by_key(extra_domains_sheet_id)
     ws = await sh.get_worksheet(0)
-    rows = await ws.get_all_values()
+    rows = await _ws_get_all_values(ws)
     ticket_map: Dict[str, str] = {}
     for idx, row in enumerate(rows[1:], 2):
         if len(row) < 3:
@@ -66,14 +90,18 @@ async def fetch_ticket_ids_map(
 
 async def load_available_ies(agc: Any, roster_sheet_id: str = IE_ROSTER_SHEET_ID) -> List[Dict[str, Any]]:
     """Load IEs marked 'In' in Col C with their Curation (Col D) & Company Data (Col E) capabilities."""
+    agc = await _ensure_agc(agc)
     sh = await agc.open_by_key(roster_sheet_id)
     ws = await sh.worksheet(IE_ROSTER_TAB_NAME)
-    rows = await ws.get_all_values()
-    meta = sh.ss.fetch_sheet_metadata({
-        "ranges": f"{IE_ROSTER_TAB_NAME}!O2:O{max(len(rows), 2)}",
-        "includeGridData": True,
-        "fields": "sheets.data.rowData.values(formattedValue,hyperlink)"
-    })
+    rows = await _ws_get_all_values(ws)
+    meta = await _fetch_sheet_metadata(
+        sh,
+        {
+            "ranges": f"{IE_ROSTER_TAB_NAME}!O2:O{max(len(rows), 2)}",
+            "includeGridData": True,
+            "fields": "sheets.data.rowData.values(formattedValue,hyperlink)",
+        },
+    )
     o_cells = meta["sheets"][0]["data"][0].get("rowData", [])
     ies: List[Dict[str, Any]] = []
     for i, row in enumerate(rows[1:]):
@@ -88,7 +116,7 @@ async def load_available_ies(agc: Any, roster_sheet_id: str = IE_ROSTER_SHEET_ID
         o_cell = o_cells[i].get("values", [{}])[0] if i < len(o_cells) else {}
         sheet_link = _clean(o_cell.get("hyperlink")) or (_clean(row[14]) if len(row) > 14 else "")
         sheet_id = _extract_sheet_id(sheet_link)
-        if not name or availability != "in":
+        if not name or availability != "in" or not sheet_id:
             continue
         if not (can_curation or can_company):
             continue
@@ -98,7 +126,7 @@ async def load_available_ies(agc: Any, roster_sheet_id: str = IE_ROSTER_SHEET_ID
             "email": email,
             "can_curation": can_curation,
             "can_company": can_company,
-            "sheet_id": sheet_id or DEFAULT_IE_CONSOLE_SHEET_ID,
+            "sheet_id": sheet_id,
         })
     return ies
 
@@ -118,9 +146,10 @@ async def increment_ie_roster_counts(
     if not target_rows:
         return
 
+    agc = await _ensure_agc(agc)
     sh = await agc.open_by_key(roster_sheet_id)
     ws = await sh.worksheet(IE_ROSTER_TAB_NAME)
-    all_rows = await ws.get_all_values()
+    all_rows = await _ws_get_all_values(ws)
 
     def _to_int(val: Any) -> int:
         try:
@@ -143,7 +172,7 @@ async def increment_ie_roster_counts(
 
 async def get_pending_count(ws: Any, status_col_idx: int) -> int:
     """Count rows in Console tab where the given status column (0-based) is not 'Done'."""
-    rows = await ws.get_all_values()
+    rows = await _ws_get_all_values(ws)
     pending = 0
     for row in rows[2:]:  # Rows 1-2 are headers
         domain = _clean(row[1]) if len(row) > 1 else ""
@@ -252,32 +281,58 @@ def distribute_domains_to_ies(
     return assignments
 
 
+def _record_needs_curation(rec: Dict[str, Any]) -> bool:
+    curation_type = _clean(rec.get("curation_type")).lower()
+    if "curation" in curation_type:
+        return True
+    return any(not _clean(rec.get(k)) for k in ("sd", "ld", "industry_name", "industry_funnel_id", "feed_name", "feed_id"))
+
+
+def _record_needs_company(rec: Dict[str, Any]) -> bool:
+    curation_type = _clean(rec.get("curation_type")).lower()
+    if "company" in curation_type:
+        return True
+    if not _clean(rec.get("company_name")):
+        return True
+    missing_sec = sum(1 for k in ("fy", "address", "linkedin") if not _clean(rec.get(k)))
+    return missing_sec >= 2
+
+
 async def dispatch_manual_curation_batches(
     agc: Any,
     pending_domains: List[Dict[str, Any]],
     *,
     assigned_time: str = "",
-) -> Dict[str, int]:
+    max_batch: int = MAX_BATCH_SIZE,
+) -> Dict[str, Any]:
     """
     Load 'In' IEs from the Roster, check each IE's active pending count in their Console tab,
     and assign up to 20 domains ONLY to IEs whose current batch is 100% Done (pending == 0).
+    Filters domains by category need (Curation vs Company Data Points) and prevents duplicates.
     """
     if not assigned_time:
         assigned_time = get_ist_now_str()
+    agc = await _ensure_agc(agc)
     ies = await load_available_ies(agc)
     if not ies or not pending_domains:
-        return {"assigned_curation": 0, "assigned_company": 0}
+        return {"assigned_curation": 0, "assigned_company": 0, "assigned_domains": []}
 
     eligible_curation: List[Dict[str, Any]] = []
     eligible_company: List[Dict[str, Any]] = []
     ws_cache: Dict[str, Any] = {}
+    existing_domains_by_sid: Dict[str, set] = {}
 
     for ie in ies:
         sid = ie["sheet_id"]
         try:
             if sid not in ws_cache:
                 sh = await agc.open_by_key(sid)
-                ws_cache[sid] = await sh.worksheet(IE_CONSOLE_TAB_NAME)
+                ws = await sh.worksheet(IE_CONSOLE_TAB_NAME)
+                ws_cache[sid] = ws
+                ws_rows = await _ws_get_all_values(ws)
+                existing_domains_by_sid[sid] = {
+                    _clean(r[1]).lower() for r in ws_rows[2:] if len(r) > 1 and _clean(r[1])
+                }
             ws = ws_cache[sid]
             if ie["can_curation"] and await get_pending_count(ws, 20) == 0:
                 eligible_curation.append(ie)
@@ -286,43 +341,74 @@ async def dispatch_manual_curation_batches(
         except Exception as err:
             logging.warning(f"IE Router: Could not inspect Console for {ie['name']} ({sid}): {err}")
 
-    curation_plan = distribute_domains_to_ies(pending_domains, eligible_curation, category="curation")
-    company_plan = distribute_domains_to_ies(pending_domains, eligible_company, category="company")
+    curation_domains = [d for d in pending_domains if _record_needs_curation(d)]
+    # Route to Company Data Points only if company data is explicitly requested/needed AND not already covered solely as Curation
+    company_domains = [
+        d for d in pending_domains
+        if ("company" in _clean(d.get("curation_type")).lower()) or (not _record_needs_curation(d) and _record_needs_company(d))
+    ]
+
+    curation_plan = distribute_domains_to_ies(curation_domains, eligible_curation, category="curation", max_batch=max_batch)
+    company_plan = distribute_domains_to_ies(company_domains, eligible_company, category="company", max_batch=max_batch)
 
     total_curation = 0
     total_company = 0
     assigned_delta_by_row: Dict[int, int] = {}
+    assigned_domains_set: set = set()
+    appended_by_sid: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
     for ie in eligible_curation:
-        batch = curation_plan.get(ie["name"], [])
-        if not batch:
-            continue
-        ws = ws_cache[ie["sheet_id"]]
-        rows_to_append = [
-            build_ie_console_row(d, assigned_curation=True, assigned_company=False, assigned_time=assigned_time)
-            for d in batch
-        ]
-        await ws.append_rows(rows_to_append, value_input_option="USER_ENTERED")
-        total_curation += len(rows_to_append)
-        assigned_delta_by_row[ie["row_number"]] = assigned_delta_by_row.get(ie["row_number"], 0) + len(rows_to_append)
+        sid = ie["sheet_id"]
+        seen_in_ie = existing_domains_by_sid.get(sid, set())
+        for d in curation_plan.get(ie["name"], []):
+            dk = _clean(d.get("domain")).lower()
+            if not dk or dk in seen_in_ie:
+                continue
+            entry = appended_by_sid.setdefault(sid, {}).setdefault(dk, {"ie_row": ie["row_number"], "record": d, "cur": False, "comp": False})
+            entry["cur"] = True
 
     for ie in eligible_company:
-        batch = company_plan.get(ie["name"], [])
-        if not batch:
+        sid = ie["sheet_id"]
+        seen_in_ie = existing_domains_by_sid.get(sid, set())
+        for d in company_plan.get(ie["name"], []):
+            dk = _clean(d.get("domain")).lower()
+            if not dk or dk in seen_in_ie:
+                continue
+            entry = appended_by_sid.setdefault(sid, {}).setdefault(dk, {"ie_row": ie["row_number"], "record": d, "cur": False, "comp": False})
+            entry["comp"] = True
+
+    for sid, dom_map in appended_by_sid.items():
+        if not dom_map:
             continue
-        ws = ws_cache[ie["sheet_id"]]
-        rows_to_append = [
-            build_ie_console_row(d, assigned_curation=False, assigned_company=True, assigned_time=assigned_time)
-            for d in batch
-        ]
-        await ws.append_rows(rows_to_append, value_input_option="USER_ENTERED")
-        total_company += len(rows_to_append)
-        assigned_delta_by_row[ie["row_number"]] = assigned_delta_by_row.get(ie["row_number"], 0) + len(rows_to_append)
+        ws = ws_cache[sid]
+        rows_to_append = []
+        for dk, info in dom_map.items():
+            rows_to_append.append(
+                build_ie_console_row(
+                    info["record"],
+                    assigned_curation=info["cur"],
+                    assigned_company=info["comp"],
+                    assigned_time=assigned_time,
+                )
+            )
+            if info["cur"]:
+                total_curation += 1
+            if info["comp"]:
+                total_company += 1
+            assigned_domains_set.add(dk)
+            ie_row_num = info["ie_row"]
+            assigned_delta_by_row[ie_row_num] = assigned_delta_by_row.get(ie_row_num, 0) + 1
+        if rows_to_append:
+            await ws.append_rows(rows_to_append, value_input_option="USER_ENTERED")
 
     if assigned_delta_by_row:
         await increment_ie_roster_counts(agc, assigned_delta_by_row)
 
-    return {"assigned_curation": total_curation, "assigned_company": total_company}
+    return {
+        "assigned_curation": total_curation,
+        "assigned_company": total_company,
+        "assigned_domains": sorted(assigned_domains_set),
+    }
 
 
 async def sync_ie_clear_times(
@@ -334,12 +420,19 @@ async def sync_ie_clear_times(
     (with at least one 'done') and Col F (Clear Time) is empty, write current IST time to Col F
     and increment Col M (#Domains - Completed) in the IE Roster.
     """
+    agc = await _ensure_agc(agc)
     sh = await agc.open_by_key(roster_sheet_id)
-    data = sh.ss.fetch_sheet_metadata({
-        "ranges": f"{IE_ROSTER_TAB_NAME}!O2:O20",
-        "includeGridData": True,
-        "fields": "sheets.data.rowData.values(formattedValue,hyperlink)"
-    })
+    ws_roster = await sh.worksheet(IE_ROSTER_TAB_NAME)
+    roster_rows = await _ws_get_all_values(ws_roster)
+    last_roster_row = max(len(roster_rows), 2)
+    data = await _fetch_sheet_metadata(
+        sh,
+        {
+            "ranges": f"{IE_ROSTER_TAB_NAME}!O2:O{last_roster_row}",
+            "includeGridData": True,
+            "fields": "sheets.data.rowData.values(formattedValue,hyperlink)",
+        },
+    )
     row_data = data["sheets"][0]["data"][0]["rowData"]
     now_ist = get_ist_now_str()
     cleared_total = 0
@@ -354,7 +447,7 @@ async def sync_ie_clear_times(
         try:
             target = await agc.open_by_key(sid)
             ws = await target.worksheet(IE_CONSOLE_TAB_NAME)
-            rows = await ws.get_all_values()
+            rows = await _ws_get_all_values(ws)
             updates = []
             for r_num, row in enumerate(rows[2:], 3):
                 domain = _clean(row[1]) if len(row) > 1 else ""

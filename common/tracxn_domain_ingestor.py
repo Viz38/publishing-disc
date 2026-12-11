@@ -86,6 +86,7 @@ def rotate_gspread_service_account() -> bool:
     return False
 
 def retry_call(fn, max_retries=10, delay=5, on_rate_limit=None):
+    rate_limit_hits = 0
     for attempt in range(1, max_retries + 1):
         try:
             return fn()
@@ -95,13 +96,18 @@ def retry_call(fn, max_retries=10, delay=5, on_rate_limit=None):
                 raise
             sleep_time = delay
             if "Quota exceeded" in err_str or "429" in err_str:
+                rate_limit_hits += 1
                 rotated = rotate_gspread_service_account()
                 if rotated and on_rate_limit:
-                    on_rate_limit()
-                sleep_time = 2 if rotated else max(delay, 25)
+                    try:
+                        on_rate_limit()
+                    except Exception as cb_err:
+                        logger.warning(f"Rate-limit client refresh callback failed: {cb_err}")
+                # Immediate 2s failover on odd hits when backup SA exists; once both SAs hit 429, back off properly.
+                sleep_time = 2 if (rotated and rate_limit_hits % 2 == 1) else max(delay, 25)
                 logger.warning(
                     f"Rate limit / 429 hit (attempt {attempt}/{max_retries})"
-                    f"{' — rotated to backup SA' if rotated else ''}. Sleeping {sleep_time}s..."
+                    f"{' — rotated SA' if rotated else ''}. Sleeping {sleep_time}s..."
                 )
             else:
                 logger.warning(f"API call failed (attempt {attempt}/{max_retries}): {e}. Retrying in {sleep_time}s...")
@@ -370,17 +376,17 @@ class TracxnDomainIngestor:
         4. Validates replacements against the 3 criteria and duplicates.
         5. Loops until target_budget of 100% clean, verified, non-duplicate rows is reached.
         """
-        # Step 1: Batch validate initial candidates
-        candidate_domains = [r[0].strip().lower() for r in candidate_rows if r and r[0]]
+        # Step 1: Batch validate initial candidates (Col B / index 1 is Domain in 38-col schema)
+        candidate_domains = [r[1].strip().lower() for r in candidate_rows if r and len(r) > 1 and r[1]]
         val_map = batch_validate_domains(candidate_domains)
 
         clean_rows: List[List[Any]] = []
         clean_domains: Set[str] = set()
 
         for r in candidate_rows:
-            if not r or not r[0]:
+            if not r or len(r) <= 1 or not r[1]:
                 continue
-            dom = r[0].strip().lower()
+            dom = r[1].strip().lower()
             is_leaked, reason = val_map.get(dom, (False, ""))
             if is_leaked:
                 logger.info(f"Post-ingestion audit purged leaked domain '{dom}' (Reason: {reason})")
@@ -457,13 +463,36 @@ class TracxnDomainIngestor:
         logger.info(f"[{s_name}] Ingesting fresh domains (Sheet ID: {s_id}, fleet_seen: {len(fleet_seen)})...")
         logger.info(f"==========================================")
 
-        sh = retry_call(lambda: self.gc.open_by_key(s_id))
+        target_ws_name = (os.getenv("CF_EXTRACTING_SHEET_NAME", "Console") or "Console").strip()
+        sh = None
+        db_ws = None
 
-        # 1. Read Payload Tab (from master 'Production Budget Allocation' for Main Fleet, or local tab fallback)
+        def _open_sheet_and_ws():
+            nonlocal sh, db_ws
+            sh = self.gc.open_by_key(s_id)
+            for candidate_name in (target_ws_name, "Console", "CF_IF_Engine_Database"):
+                if not candidate_name:
+                    continue
+                try:
+                    db_ws = sh.worksheet(candidate_name)
+                    return sh, db_ws
+                except Exception:
+                    continue
+            db_ws = sh.get_worksheet(0)
+            return sh, db_ws
+
+        def _refresh_gspread_handles():
+            self.gc = get_gspread_client()
+            _open_sheet_and_ws()
+
+        retry_call(_open_sheet_and_ws, on_rate_limit=_refresh_gspread_handles)
+
+        # 1. Read Payload Tab (from local 'Source Mapping' tab)
         from common.budget_allocator import load_payload_rows_for_sheet
         try:
             payload_rows, source_desc = retry_call(
-                lambda: load_payload_rows_for_sheet(self.gc, s_id, s_name, sheet_cfg.get("sheet_num"))
+                lambda: load_payload_rows_for_sheet(self.gc, s_id, s_name, sheet_cfg.get("sheet_num")),
+                on_rate_limit=_refresh_gspread_handles,
             )
             logger.info(f"[{s_name}] Payloads loaded successfully from {source_desc} ({len(payload_rows)-2} definition rows)")
         except Exception as e:
@@ -473,12 +502,6 @@ class TracxnDomainIngestor:
         if len(payload_rows) < 3:
             logger.warning(f"[{s_name}] No payload definitions in '{source_desc}'.")
             return 0
-
-        # Get Database Worksheet
-        try:
-            db_ws = sh.worksheet("CF_IF_Engine_Database")
-        except Exception:
-            db_ws = sh.get_worksheet(0)
 
         # Resolve local sheet directory for CSV-only mode
         from common.fleet_deduplicator import TARGET_SHEETS as FLEET_TARGET_SHEETS
@@ -493,20 +516,32 @@ class TracxnDomainIngestor:
         sheet_dir = os.path.join(BASE_DIR, folder) if folder else None
 
         use_csv_only = is_csv_only_mode(sheet_dir) if sheet_dir else False
+        if use_csv_only and sheet_dir and db_ws is not None and db_ws.row_count < 20000:
+            logger.info(f"[{s_name}] Clearing stale .csv_only_mode flag (worksheet rows={db_ws.row_count}).")
+            set_csv_only_mode(sheet_dir, False)
+            use_csv_only = False
 
-        # 2. Clear Database if requested (Rows 3+)
+        # 2. Clear Database if requested (Rows 3+, Columns A:AL)
         if clear_first and not use_csv_only:
             last_row = db_ws.row_count
             if last_row > 2:
                 try:
                     logger.info(f"[{s_name}] Clearing old data from Row 3 to Row {last_row}...")
-                    retry_call(lambda: db_ws.batch_clear([f"A3:AL{last_row}"]), max_retries=5, delay=15)
+                    retry_call(
+                        lambda: db_ws.batch_clear([f"A3:AL{last_row}"]),
+                        max_retries=5,
+                        delay=15,
+                        on_rate_limit=_refresh_gspread_handles,
+                    )
                     logger.info(f"[{s_name}] Database cleared successfully.")
                 except Exception as ce:
-                    logger.critical(f"[{s_name}] 🚨 Database clear failed ({ce})! Sheet appears read-only/too large. Switching to CSV-only mode.")
-                    use_csv_only = True
-                    if sheet_dir:
-                        set_csv_only_mode(sheet_dir, True)
+                    if is_doc_too_large_error(ce):
+                        logger.critical(f"[{s_name}] 🚨 Database clear failed (doc too large: {ce})! Switching to CSV-only mode.")
+                        use_csv_only = True
+                        if sheet_dir:
+                            set_csv_only_mode(sheet_dir, True)
+                    else:
+                        logger.error(f"[{s_name}] ⚠️ Database clear failed after retries ({ce}); continuing in sheet mode.")
 
         # 3. Process each payload row
         # Strictly enforce unique domain ingestion: load today's daily processed registry
@@ -538,18 +573,60 @@ class TracxnDomainIngestor:
 
         for other_s in all_other_sheets:
             try:
-                other_sh = retry_call(lambda: self.gc.open_by_key(other_s["id"]))
-                try:
-                    other_ws = other_sh.worksheet("CF_IF_Engine_Database")
-                except Exception:
+                other_sh = retry_call(lambda osid=other_s["id"]: self.gc.open_by_key(osid), on_rate_limit=_refresh_gspread_handles)
+                other_ws = None
+                for candidate_name in ("Console", "CF_IF_Engine_Database"):
+                    try:
+                        other_ws = other_sh.worksheet(candidate_name)
+                        break
+                    except Exception:
+                        continue
+                if other_ws is None:
                     other_ws = other_sh.get_worksheet(0)
-                col_a = other_ws.col_values(1)
-                for d in col_a[2:]:
+                col_idx = 2 if other_ws.title == "Console" else 1
+                col_vals = other_ws.col_values(col_idx)
+                for d in col_vals[2:]:
                     if d and d.strip():
                         cross_sheet_seen.add(d.strip().lower())
             except Exception as ex:
                 logger.warning(f"[{s_name}] Could not load domains from {other_s['name']} for cross-sheet exclusion: {ex}")
         logger.info(f"[{s_name}] Loaded {len(cross_sheet_seen)} active domains from other fleet sheets to exclude.")
+
+        # Pre-fetch open ticket map from EXTRA_DOMAINS_SHEET_ID so payload domains also get Ticket IDs
+        extra_sheet_id = os.getenv("EXTRA_DOMAINS_SHEET_ID", "1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo").strip()
+        ticket_map: Dict[str, str] = {}
+        extra_open_rows: List[Tuple[str, str, str, str]] = []
+        if extra_sheet_id:
+            try:
+                logger.info(f"[{s_name}] Pre-fetching open tickets from {extra_sheet_id}...")
+                extra_sh = retry_call(lambda: self.gc.open_by_key(extra_sheet_id), max_retries=3, delay=2, on_rate_limit=_refresh_gspread_handles)
+                extra_ws = extra_sh.get_worksheet(0)
+                extra_rows = retry_call(lambda: extra_ws.get_all_values(), max_retries=3, delay=2, on_rate_limit=_refresh_gspread_handles)
+                for er in extra_rows[1:]:
+                    if not er or len(er) <= 2:
+                        continue
+                    # Only pick open tickets where Col Q (index 16) is empty
+                    col_q = er[16].strip() if len(er) > 16 else ""
+                    if col_q:
+                        continue
+                    dom_raw = er[2].strip() if len(er) > 2 else ""
+                    dom_norm = dom_raw.lower().replace("https://", "").replace("http://", "").split("/")[0].split(":")[0].strip()
+                    if dom_norm.startswith("www."):
+                        dom_norm = dom_norm[4:]
+                    if not dom_norm or "tracxn.com" in dom_norm or "." not in dom_norm:
+                        continue
+                    ticket_id = er[0].strip() if len(er) > 0 else ""
+                    if ticket_id and dom_norm not in ticket_map:
+                        ticket_map[dom_norm] = ticket_id
+                    profile_id = er[3].strip() if len(er) > 3 else ""
+                    platform_link = (
+                        f"https://platform.tracxn.com/e/company/companyprofile/{profile_id}/"
+                        if profile_id else (er[5].strip() if len(er) > 5 else "")
+                    )
+                    extra_open_rows.append((ticket_id, dom_norm, profile_id, platform_link))
+                logger.info(f"[{s_name}] Mapped {len(ticket_map)} open ticket IDs from {extra_sheet_id}.")
+            except Exception as e:
+                logger.warning(f"[{s_name}] Failed to fetch open tickets from {extra_sheet_id}: {e}")
 
         new_rows_57 = []
         domain_seen = set(daily_seen) | set(historical_seen) | cross_sheet_seen | fleet_seen
@@ -674,8 +751,9 @@ class TracxnDomainIngestor:
                         return False
 
                     domain_seen.add(dom)
+                    item_with_ticket = item if item.get("ticket_id") or dom not in ticket_map else {**item, "ticket_id": ticket_map[dom]}
                     row_57 = self.parse_company_to_57col(
-                        company=item,
+                        company=item_with_ticket,
                         funnel_name=f_name,
                         funnel_id=f_id,
                         filter_group_name=filter_group_name,
@@ -703,7 +781,7 @@ class TracxnDomainIngestor:
                 else:
                     backlog_coverage = funnel_coverage
 
-                if custom_payload_template and "funnelId" not in custom_payload_template.get("filter", {}):
+                if custom_payload_template:
                     break
 
             # Update coverage in payload tab if local payload worksheet exists
@@ -719,48 +797,26 @@ class TracxnDomainIngestor:
                 except Exception as e:
                     logger.warning(f"[{s_name}] Could not update payload coverage cells: {e}")
 
-        # 3.5. Pick extra domains from EXTRA_DOMAINS_SHEET_ID that did not come via payloads
-        extra_sheet_id = os.getenv("EXTRA_DOMAINS_SHEET_ID", "1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo").strip()
-        if extra_sheet_id:
-            try:
-                logger.info(f"[{s_name}] Checking extra domains sheet {extra_sheet_id}...")
-                extra_sh = retry_call(lambda: self.gc.open_by_key(extra_sheet_id), max_retries=3, delay=2)
-                extra_ws = extra_sh.get_worksheet(0)
-                extra_rows = retry_call(lambda: extra_ws.get_all_values(), max_retries=3, delay=2)
-                extra_added = 0
-                for er in extra_rows[1:]:
-                    if not er or len(er) <= 2:
-                        continue
-                    # Only pick open tickets where Col Q (index 16) is empty
-                    col_q = er[16].strip() if len(er) > 16 else ""
-                    if col_q:
-                        continue
-                    dom_raw = er[2].strip() if len(er) > 2 else ""
-                    dom = dom_raw.lower().replace("https://", "").replace("http://", "").lstrip("www.").split("/")[0].strip() if dom_raw else ""
-                    if not dom or dom in domain_seen or "tracxn.com" in dom:
-                        continue
-                    domain_seen.add(dom)
-                    profile_id = er[3].strip() if len(er) > 3 else ""
-                    platform_link = (
-                        f"https://platform.tracxn.com/e/company/companyprofile/{profile_id}/"
-                        if profile_id else (er[5].strip() if len(er) > 5 else "")
-                    )
-                    ticket_id = er[0].strip() if len(er) > 0 else ""
-                    row_36 = [""] * 38
-                    row_36[0] = ticket_id
-                    row_36[1] = dom
-                    row_36[2] = profile_id
-                    row_36[3] = platform_link
-                    new_rows_57.append(row_36)
-                    extra_added += 1
-                logger.info(f"[{s_name}] Added {extra_added} extra domains from {extra_sheet_id}.")
-            except Exception as e:
-                logger.warning(f"[{s_name}] Failed to fetch extra domains from {extra_sheet_id}: {e}")
+        # 3.5. Pick remaining extra domains from EXTRA_DOMAINS_SHEET_ID that did not come via payloads
+        if extra_open_rows:
+            extra_added = 0
+            for ticket_id, dom, profile_id, platform_link in extra_open_rows:
+                if dom in domain_seen:
+                    continue
+                domain_seen.add(dom)
+                row_38 = [""] * 38
+                row_38[0] = ticket_id
+                row_38[1] = dom
+                row_38[2] = profile_id
+                row_38[3] = platform_link
+                new_rows_57.append(row_38)
+                extra_added += 1
+            logger.info(f"[{s_name}] Added {extra_added} extra domains from {extra_sheet_id}.")
 
-        # 4. Post-Ingestion Audit & Criteria Verification across candidate rows
+        # 4. Post-Ingestion Audit & Criteria Verification across candidate rows (Col B / index 1 is Domain)
         if new_rows_57:
             logger.info(f"[{s_name}] Running post-ingestion verification across {len(new_rows_57)} candidate domains...")
-            candidate_domains = [r[0].strip().lower() for r in new_rows_57 if r and r[0]]
+            candidate_domains = [r[1].strip().lower() for r in new_rows_57 if r and len(r) > 1 and r[1]]
             val_map = batch_validate_domains(candidate_domains)
 
             verified_rows = []
@@ -769,7 +825,9 @@ class TracxnDomainIngestor:
             sheet_clean_doms = set()
 
             for r in new_rows_57:
-                dom = r[0].strip().lower()
+                if not r or len(r) <= 1 or not r[1]:
+                    continue
+                dom = r[1].strip().lower()
                 is_leaked, reason = val_map.get(dom, (False, ""))
                 if is_leaked:
                     logger.warning(f"[{s_name}] Post-ingestion audit purged leaked domain '{dom}' (Reason: {reason})")
@@ -786,13 +844,13 @@ class TracxnDomainIngestor:
             new_rows_57 = verified_rows
             fleet_seen.update(sheet_clean_doms)
 
-        # 5. Write new domains to CF_IF_Engine_Database starting at Row 3 (or local_sheet.csv if CSV-only mode)
+        # 5. Write new domains to Console starting at Row 3 (or local_sheet.csv if CSV-only mode)
         if new_rows_57:
             total_new = len(new_rows_57)
             logger.info(f"[{s_name}] Total unique domains collected: {total_new}. Writing rows...")
 
             # Record newly ingested clean domains into the daily processed registry
-            new_clean_doms = [r[0].strip().lower() for r in new_rows_57 if r and r[0]]
+            new_clean_doms = [r[1].strip().lower() for r in new_rows_57 if r and len(r) > 1 and r[1]]
             if new_clean_doms:
                 try:
                     registry.record_daily_processed(new_clean_doms)
@@ -802,31 +860,44 @@ class TracxnDomainIngestor:
 
             if not use_csv_only:
                 try:
-                    # Ensure row capacity
+                    # Ensure row capacity (strictly 38 columns A:AL)
                     target_needed_rows = total_new + 10
                     if db_ws.row_count < target_needed_rows:
-                        retry_call(lambda: db_ws.resize(rows=target_needed_rows, cols=57), max_retries=3, delay=2)
+                        retry_call(
+                            lambda: db_ws.resize(rows=target_needed_rows, cols=38),
+                            max_retries=5,
+                            delay=15,
+                            on_rate_limit=_refresh_gspread_handles,
+                        )
 
                     # Push in chunks of 500
                     CHUNK_SIZE = 500
                     for start_idx in range(0, total_new, CHUNK_SIZE):
-                        chunk = new_rows_57[start_idx : start_idx + CHUNK_SIZE]
+                        chunk = [((list(r) + [""] * 38)[:38]) for r in new_rows_57[start_idx : start_idx + CHUNK_SIZE]]
                         write_start_row = 3 + start_idx
                         write_end_row = write_start_row + len(chunk) - 1
                         target_range = f"A{write_start_row}:AL{write_end_row}"
                         logger.info(f"[{s_name}] Writing chunk {target_range} ({len(chunk)} rows)...")
-                        retry_call(lambda: db_ws.update(range_name=target_range, values=chunk), max_retries=3, delay=2)
+                        retry_call(
+                            lambda tr=target_range, ch=chunk: db_ws.update(range_name=tr, values=ch),
+                            max_retries=5,
+                            delay=15,
+                            on_rate_limit=_refresh_gspread_handles,
+                        )
                         time.sleep(1.5)
 
                     logger.info(f"[{s_name}] ✅ Ingestion complete! Added {total_new} domains to {db_ws.title}.")
                 except Exception as we:
-                    logger.critical(f"[{s_name}] 🚨 Sheet write failed ({we})! Automatically applying CSV-only mode.")
-                    use_csv_only = True
-                    if sheet_dir:
-                        set_csv_only_mode(sheet_dir, True)
+                    if is_doc_too_large_error(we):
+                        logger.critical(f"[{s_name}] 🚨 Sheet write failed (doc too large: {we})! Switching to CSV-only mode.")
+                        use_csv_only = True
+                        if sheet_dir:
+                            set_csv_only_mode(sheet_dir, True)
+                    else:
+                        logger.error(f"[{s_name}] ⚠️ Sheet write failed ({we}); falling back to CSV staging for this run without locking CSV-only mode.")
+                        use_csv_only = True
 
             if use_csv_only and sheet_dir:
-                set_csv_only_mode(sheet_dir, True)
                 local_sheet_csv = os.path.join(sheet_dir, "local_sheet.csv")
                 logger.info(f"[{s_name}] 📂 [CSV-Only Mode] Staging {total_new} domains directly into {local_sheet_csv}...")
                 with open(local_sheet_csv, "w", encoding="utf-8", newline="") as f_out:

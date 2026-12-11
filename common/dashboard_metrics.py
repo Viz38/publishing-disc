@@ -97,12 +97,19 @@ def hydrate_row_from_cache(
 
 def is_row_eligible_for_next_dept(row: Sequence[Any]) -> bool:
     """
-    Returns True iff:
-      - Col AX (idx 49) == 'Done' (case-insensitive)
-      - Col AZ (idx 51) == 'Done' (case-insensitive)
-      - Col AU (idx 46) starts with 'Publishing Funnel' (case-insensitive)
+    Returns True iff CF->IF == 'Done', IF->PF == 'Done', and Publish Funnel Name is present
+    (supports both 38-col Console layout and legacy 57-col layout).
     """
-    if not row or len(row) <= IDX_IF_PF_STATUS:
+    if not row:
+        return False
+    if len(row) <= 38:
+        if len(row) <= 24:
+            return False
+        cf_s = str(row[23] or "").strip().upper()
+        pf_s = str(row[24] or "").strip().upper()
+        pub_n = str(row[21] or "").strip().lower()
+        return cf_s == "DONE" and pf_s == "DONE" and bool(pub_n)
+    if len(row) <= IDX_IF_PF_STATUS:
         return False
     ax = str(row[IDX_CF_IF_STATUS] or "").strip().upper()
     az = str(row[IDX_IF_PF_STATUS] or "").strip().upper()

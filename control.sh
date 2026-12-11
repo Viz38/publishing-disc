@@ -716,12 +716,7 @@ start_standard() {
         screen -d -m -S "${f_label}_Engine" "$f_path/runner.sh"
         verify_port $f_port "$f_name" "$f_path"
     done
-    # Start persistent 5-minute IE Clear Time Monitor
-    local IE_PY="python3"
-    [ -f "$BASE_DIR/.venv/bin/python" ] && IE_PY="$BASE_DIR/.venv/bin/python"
-    screen -d -m -S "IE_Monitor_Engine" bash -c "cd '$BASE_DIR' && while true; do '$IE_PY' -c 'import asyncio; from common.pipeline_engine import get_gspread_client; from common.ie_router import run_ie_clear_time_monitor; asyncio.run((lambda: (lambda agcm: None))())' 2>/dev/null; '$IE_PY' -c 'import asyncio; from common.pipeline_engine import get_gspread_client; from common.ie_router import run_ie_clear_time_monitor\nasync def main():\n agcm = await get_gspread_client()\n agc = await agcm.authorize()\n await run_ie_clear_time_monitor(agc, 300)\nasyncio.run(main())' >> '$BASE_DIR/Logs/ie_monitor.log' 2>&1; sleep 10; done"
-    echo -e "   ▶ Launching IE Clear Time Monitor (5-min IST sync) in screen [IE_Monitor_Engine]..."
-    echo -e "${GREEN}Engines, IE Monitor, and Tunnel active.${NC}"
+    echo -e "${GREEN}Engines and Tunnel active (IE Clear Time Monitor runs inside API service).${NC}"
 }
 
 start_service_mode() {
@@ -799,15 +794,6 @@ EOF"
 # --- Non-Interactive CLI Command Dispatch ---
 if [ -n "$1" ]; then
     case "$1" in
-        pull-logs|pull_logs|fetch-logs)
-            shift
-            if [ -f "$BASE_DIR/.venv/bin/python" ]; then
-                "$BASE_DIR/.venv/bin/python" "$BASE_DIR/scripts/pull_fleet_logs.py" "$@"
-            else
-                python3 "$BASE_DIR/scripts/pull_fleet_logs.py" "$@"
-            fi
-            exit $?
-            ;;
         status)
             check_status
             exit 0

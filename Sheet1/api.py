@@ -187,7 +187,7 @@ async def _daily_5am_ist_watchdog():
                 target_sheet_name = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
                 sync_gc = None
                 try:
-                    from common.advance_precrawl import get_gspread_client as get_sync_gspread_client
+                    from common.tracxn_domain_ingestor import get_gspread_client as get_sync_gspread_client
                     sync_gc = await asyncio.to_thread(get_sync_gspread_client)
                 except Exception as sge:
                     logger.warning(f"Could not init sync GSpread client during 12:00 AM cutoff: {sge}")
@@ -334,19 +334,35 @@ async def _delayed_smart_resume(req: RunRequest, delay_sec: int):
     logger.info(f"🚀 Autonomously resuming pipeline: start_row={req.start_row}, mode={req.mode}, sheet_id={req.sheet_id}")
     await run_pipeline_task(req)
 
+async def _ie_clear_time_monitor_loop():
+    """Background 5-minute IST Clear Time sync loop across all IE Console sheets."""
+    await asyncio.sleep(15)
+    while True:
+        try:
+            from common.pipeline_engine import get_gspread_client
+            from common.ie_router import run_ie_clear_time_monitor
+            agcm = await get_gspread_client()
+            await run_ie_clear_time_monitor(agcm, interval_seconds=300)
+        except Exception as e:
+            logger.error(f"❌ [IE Clear Time Monitor] Error: {e}", exc_info=True)
+            await asyncio.sleep(30)
+
+
 async def _continuous_24x7_loop():
     """24x7 continuous loop: at launch (after 5s) and every 15 minutes, fetch fresh domains and run pipeline if idle."""
     await asyncio.sleep(5)
     while True:
         try:
             async with state_lock:
-                busy = state.get("current_task") is not None
+                busy = (
+                    state.get("current_task") is not None
+                    or state.get("status") in ("running", "stopping")
+                )
             if busy:
                 logger.info("⏳ [24x7 Loop] Pipeline/fetch already in progress; skipping this 15-min cycle.")
             else:
                 logger.info("🔄 [24x7 Loop] Starting automatic domain fetch + pipeline run...")
                 await run_clear_and_fetch_task(settings.CF_SHEET_ID)
-                await run_cf1_pipeline(3, "full", settings.CF_SHEET_ID)
         except Exception as e:
             logger.error(f"❌ [24x7 Loop] Error in 15-min cycle: {e}", exc_info=True)
         await asyncio.sleep(900)
@@ -355,6 +371,7 @@ async def _continuous_24x7_loop():
 async def startup_event():
     asyncio.create_task(_daily_5am_ist_watchdog())
     asyncio.create_task(_continuous_24x7_loop())
+    asyncio.create_task(_ie_clear_time_monitor_loop())
 
     # Check if previous execution died due to desktop shutdown / power cut / reboot
     should_resume, saved_state = EXEC_TRACKER.should_auto_resume()
@@ -820,8 +837,8 @@ async def start_pipeline(req: RunRequest, background_tasks: BackgroundTasks):
             "message": "Cannot start pipeline between 12:00 - 12:05 AM IST. Daily domain refresh in progress."
         }
 
-    if state["status"] in ("running", "stopping"):
-        return {"status": "error", "message": "Pipeline already running or stopping for this sheet"}
+    if state.get("current_task") == "clear_and_fetch" or state["status"] in ("running", "stopping"):
+        return {"status": "error", "message": "Pipeline or domain fetch already running/stopping for this sheet"}
 
     worker_identity = os.environ.get("WORKER_IDENTITY", os.uname().nodename)
     is_vishnu = "vishnu" in worker_identity.lower() or "vishnu" in os.getenv("USER", "").lower()
@@ -848,50 +865,14 @@ async def run_clear_and_fetch_task(sheet_id: str):
         if "unittest" not in sys.modules:
             reload_all_common_modules()
 
-        precrawl_csv = os.path.join(BASE_DIR, "next_day_pre_crawl.csv")
-        folder_name = os.path.basename(BASE_DIR)
-        count = 0
-
-        if os.path.exists(precrawl_csv):
-            logger.info(f"📂 Found advance pre-crawl CSV ({precrawl_csv}). Loading pre-crawled domains with Job IDs into sheet {sheet_id}...")
-            from common.advance_precrawl import load_precrawl_to_sheet
-            count = await asyncio.to_thread(load_precrawl_to_sheet, sheet_id, folder_name)
-            logger.info(f"✅ Loaded {count} pre-crawled domains with Job IDs to sheet {sheet_id}.")
-        else:
-            logger.info(f"ℹ️ No advance pre-crawl CSV found at {precrawl_csv}. Falling back to live Tracxn ingestion...")
-            from common.tracxn_domain_ingestor import TracxnDomainIngestor
-            ingestor = TracxnDomainIngestor()
-            sheet_cfg = {
-                "name": f"Sheet-{sheet_id[:8]}",
-                "sheet_id": sheet_id
-            }
-            count = await asyncio.to_thread(ingestor.ingest_domains_for_sheet, sheet_cfg, clear_first=True)
-            logger.info(f"✅ Live Ingestion completed for sheet {sheet_id}: {count} domains ingested.")
-
-        is_one_shot = os.getenv("ONE_SHOT_MODE", "false").strip().lower() in ("true", "1", "yes")
-        # Append up to 1,250 carry-over uncompleted domains (5,000 fleet-wide cap) after fresh batch load (skipped in ONE_SHOT_MODE)
-        if not is_one_shot:
-            try:
-                from common.advance_precrawl import get_gspread_client as get_sync_gspread_client
-                sync_gc = await asyncio.to_thread(get_sync_gspread_client)
-            except Exception:
-                sync_gc = None
-            try:
-                target_sheet_name = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
-                carried_over = await asyncio.to_thread(
-                    append_carryover_backlog_sync,
-                    BACKLOG_MANAGER,
-                    sync_gc,
-                    sheet_id,
-                    target_sheet_name,
-                    BASE_DIR,
-                    LOCAL_CACHE,
-                )
-                if carried_over > 0:
-                    count = (count or 0) + carried_over
-                    logger.info(f"🔁 Appended {carried_over} carry-over backlog domains (total sheet batch: {count}).")
-            except Exception as be:
-                logger.error(f"Error appending carry-over backlog for sheet {sheet_id}: {be}")
+        from common.tracxn_domain_ingestor import TracxnDomainIngestor
+        ingestor = TracxnDomainIngestor()
+        sheet_cfg = {
+            "name": f"Sheet-{sheet_id[:8]}",
+            "sheet_id": sheet_id
+        }
+        count = await asyncio.to_thread(ingestor.ingest_domains_for_sheet, sheet_cfg, clear_first=True)
+        logger.info(f"✅ Live Ingestion completed for sheet {sheet_id}: {count} domains ingested.")
 
         if count and count > 0:
             init_prog = {
@@ -955,16 +936,9 @@ async def clear_and_fetch_domains_route(background_tasks: BackgroundTasks, req: 
 @app.post("/discovery/advance-precrawl", dependencies=[Depends(verify_token)])
 @app.post("/sheet1/advance-precrawl", dependencies=[Depends(verify_token)])
 async def advance_precrawl_route(req: Optional[RunRequest] = None):
-    target_sheet_id = (req.sheet_id if req else None) or settings.CF_SHEET_ID
-    from common.advance_precrawl import spawn_advance_precrawl_subprocess
-    folder_name = os.path.basename(BASE_DIR)
-    sheet_num = int(folder_name.replace("Sheet", "") if "Sheet" in folder_name else 1)
-    pid = spawn_advance_precrawl_subprocess(folder_name, sheet_num=sheet_num, budget=15000)
     return {
-        "status": "accepted",
-        "message": f"Advance pre-crawl for tomorrow launched as isolated background process (PID {pid}) for {folder_name} (15,000 budget)",
-        "sheet_id": target_sheet_id,
-        "pid": pid
+        "status": "disabled",
+        "message": "Advance pre-crawl is disabled in 24x7 continuous OR Engine mode.",
     }
 
 @app.post("/discovery/deduplicate", dependencies=[Depends(verify_token)])
@@ -1096,11 +1070,11 @@ async def generate_job_ids_route():
 @app.get("/fleet/eligible-domains", dependencies=[Depends(verify_token)])
 async def fleet_eligible_domains_route(date: Optional[str] = None):
     try:
-        from common.advance_precrawl import get_gspread_client as get_sync_gspread_client
+        from common.tracxn_domain_ingestor import get_gspread_client as get_sync_gspread_client
         sync_gc = await asyncio.to_thread(get_sync_gspread_client)
     except Exception:
         sync_gc = None
-    target_sheet_name = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
+    target_sheet_name = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "Console")
     return await asyncio.to_thread(
         get_eligible_domains_payload,
         base_dir=BASE_DIR,

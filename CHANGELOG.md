@@ -1,6 +1,23 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-11] Full Code Audit, 38-Col Console Alignment, SA Failover & IE Wiring
+Files changed:
+- common/tracxn_domain_ingestor.py
+- common/local_cache.py
+- common/pipeline_engine.py
+- common/ie_router.py
+- common/fleet_deduplicator.py
+- common/dashboard_metrics.py
+- Sheet1/api.py
+- control.sh
+- .env
+- .env.temp
+Reason:
+Completed full end-to-end audit and alignment to the 38-column `Console` schema (`A..AL`), fixed primary/backup SA rotation callbacks and `.csv_only_mode` circuit-breaker scoping, mapped open Ticket IDs onto ingested payload domains, eliminated legacy 57-col `STOP_AT_COL_V` truncation and `IndexError` paths, moved `Feed Check - Prompts` validation before Tracxn write APIs, wired automatic manual-curation routing to IEs (`Col AL == "Yes"` -> `"Assigned"`), fixed `gspread_asyncio` (`get_values` / `_ensure_agc`), integrated 5-minute IE Clear Time monitoring into `Sheet1/api.py`, removed `run_cf1_pipeline` NameError and deleted `common.advance_precrawl` imports, and set `FLEET_SHEETS=1`.
+Related tests:
+- `Temp_Test/verify_or_engine_audit.py` (11/11 tests passing including syntax checks, E2E pipeline dry-runs, IE batch dispatch, and live read-only Console/Config/Roster verification)
+
 ## [2026-12-10] Single-Sheet Migration, Source Mapping & Console Layout Update
 Files changed:
 - .env

@@ -335,7 +335,7 @@ def fetch_cumulative_sheet_domains(
     domains: Set[str] = set()
     tab_counts: Dict[str, int] = {}
     try:
-        from common.advance_precrawl import get_gspread_client
+        from common.tracxn_domain_ingestor import get_gspread_client
         gc = get_gspread_client()
         sh = retry_gspread_call(lambda: gc.open_by_key(CUMULATIVE_DEDUP_SHEET_ID))
         worksheets = retry_gspread_call(lambda: sh.worksheets())
@@ -519,7 +519,7 @@ def load_all_active_fleet_domains(gc=None) -> Dict[int, List[Tuple[int, str]]]:
     Returns: {sheet_num: [(row_num, domain), ...]}
     """
     if gc is None:
-        from common.advance_precrawl import get_gspread_client
+        from common.tracxn_domain_ingestor import get_gspread_client
         gc = get_gspread_client()
 
     fleet_data: Dict[int, List[Tuple[int, str]]] = {}
@@ -528,11 +528,17 @@ def load_all_active_fleet_domains(gc=None) -> Dict[int, List[Tuple[int, str]]]:
         s_id = s_cfg["id"]
         try:
             sh = retry_gspread_call(lambda: gc.open_by_key(s_id))
-            try:
-                ws = sh.worksheet("CF_IF_Engine_Database")
-            except Exception:
+            ws = None
+            for cand in ("Console", "CF_IF_Engine_Database"):
+                try:
+                    ws = sh.worksheet(cand)
+                    break
+                except Exception:
+                    continue
+            if ws is None:
                 ws = sh.get_worksheet(0)
-            col_a = retry_gspread_call(lambda: ws.col_values(1))
+            col_idx = 2 if ws.title == "Console" else 1
+            col_a = retry_gspread_call(lambda: ws.col_values(col_idx))
             # Row 1 & 2 are headers, domains start at row 3 (1-indexed row 3)
             rows = []
             for idx, val in enumerate(col_a[2:], start=3):
@@ -613,16 +619,20 @@ def clean_and_deduplicate_all_sheets(
         if not dry_run:
             try:
                 sh = retry_gspread_call(lambda: gc.open_by_key(s_id))
-                try:
-                    ws = sh.worksheet("CF_IF_Engine_Database")
-                except Exception:
+                ws = None
+                for cand in ("Console", "CF_IF_Engine_Database"):
+                    try:
+                        ws = sh.worksheet(cand)
+                        break
+                    except Exception:
+                        continue
+                if ws is None:
                     ws = sh.get_worksheet(0)
 
-                # Batch clear/blank duplicate rows
-                # Blanks Col A and Col U so engine skips row and never creates TC job ID
                 clear_ranges = []
+                end_col = "AL" if ws.title == "Console" else "BE"
                 for row_num, dom, reason in s_dups:
-                    clear_ranges.append(f"A{row_num}:BE{row_num}")
+                    clear_ranges.append(f"A{row_num}:{end_col}{row_num}")
                     logger.info(f"  - Purging Row {row_num}: '{dom}' ({reason})")
 
                 # In gspread, batch_clear accepts a list of range strings
