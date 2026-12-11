@@ -92,7 +92,11 @@ def retry_call(fn, max_retries=10, delay=5, on_rate_limit=None):
             return fn()
         except Exception as e:
             err_str = str(e)
-            if attempt == max_retries:
+            non_retryable = isinstance(e, PermissionError) or type(e).__name__ in (
+                "SpreadsheetNotFound",
+                "WorksheetNotFound",
+            ) or "403" in err_str or "404" in err_str
+            if non_retryable or attempt == max_retries:
                 raise
             sleep_time = delay
             if "Quota exceeded" in err_str or "429" in err_str:
@@ -110,7 +114,7 @@ def retry_call(fn, max_retries=10, delay=5, on_rate_limit=None):
                     f"{' — rotated SA' if rotated else ''}. Sleeping {sleep_time}s..."
                 )
             else:
-                logger.warning(f"API call failed (attempt {attempt}/{max_retries}): {e}. Retrying in {sleep_time}s...")
+                logger.warning(f"API call failed (attempt {attempt}/{max_retries}): {type(e).__name__}: {e!r}. Retrying in {sleep_time}s...")
             time.sleep(sleep_time)
             delay = min(delay * 2, 60)
 
@@ -573,7 +577,7 @@ class TracxnDomainIngestor:
 
         for other_s in all_other_sheets:
             try:
-                other_sh = retry_call(lambda osid=other_s["id"]: self.gc.open_by_key(osid), on_rate_limit=_refresh_gspread_handles)
+                other_sh = retry_call(lambda osid=other_s["id"]: self.gc.open_by_key(osid), max_retries=2, delay=2, on_rate_limit=_refresh_gspread_handles)
                 other_ws = None
                 for candidate_name in ("Console", "CF_IF_Engine_Database"):
                     try:

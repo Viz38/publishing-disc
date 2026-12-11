@@ -463,7 +463,7 @@ async def sync_ie_clear_times(
                 cleared_total += len(updates)
                 completed_delta_by_row[idx] = completed_delta_by_row.get(idx, 0) + len(updates)
         except Exception as err:
-            logging.warning(f"IE Clear Time Sync: Error on row {idx} ({sid}): {err}")
+            logging.warning(f"IE Clear Time Sync: Error on row {idx} ({sid}): {type(err).__name__}: {err!r}")
 
     if completed_delta_by_row:
         await increment_ie_roster_counts(agc, {}, completed_delta_by_row=completed_delta_by_row, roster_sheet_id=roster_sheet_id)
