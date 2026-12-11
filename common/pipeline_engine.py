@@ -4690,7 +4690,7 @@ async def Extract_AI_Engine_Output(
                 cf_if_status = "DONE"
         else:
             # Never snooze or mark irrelevant/escalate automatically: route unresolved/22/23/missing-feed to Manual Curation.
-            cf_if_status = "Manual Curation"
+            cf_if_status = "No"
             cf_if_time = datetime.datetime.now().strftime("%d/%b/%Y  %H:%M:%S")
             logging.info(f"Domain {domain} queued for Manual Curation (IF={output_data_if}, IF_ID={industry_funnel_id}, Feed_ID={final_feed_id}).")
 

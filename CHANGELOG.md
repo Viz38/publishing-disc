@@ -1,6 +1,14 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-11] Write "No" instead of "Manual Curation" in Col X (CF->IF Movement)
+Files changed:
+- common/pipeline_engine.py
+Reason:
+Ensure Col X (`CF->IF Movement`) only receives `"Yes"` or `"No"` instead of `"Manual Curation"` when a domain is routed for manual curation.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-11] Port cpt_pipeline_new Company Data Points Cleaning & Extraction Rules
 Files changed:
 - common/cpt_extractor.py
