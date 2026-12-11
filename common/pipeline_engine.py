@@ -5191,35 +5191,9 @@ async def Integrated_Process_domain(
 
             # Exact 34-column Console update slice: Cols E..AL (indices 4..37)
             hashtags_combined = ", ".join(filter(None, [tag_status_if, tag_status_pf, discovery_bq]))
-            async def _extract_cdp() -> Dict[str, str]:
-                empty = {
-                    "company_name": "", "fy": "", "logo": "", "address": "",
-                    "linkedin": "", "social_media": "", "email": "", "phone": "",
-                }
-                cdp_text = locals().get("cleaned_text") or locals().get("raw_text") or ""
-                if not cdp_text or len(cdp_text.strip()) < 50:
-                    return empty
-                prompt = (
-                    f"Extract company data points for {domain} from the website text below. "
-                    "Return ONLY valid JSON with keys: company_name, fy, logo, address, linkedin, social_media, email, phone. "
-                    "Use empty string '' if not found.\n\n"
-                    f"Website text:\n{cdp_text[:6000]}"
-                )
-                try:
-                    raw = await call_nim_api(session, prompt, max_tokens=512)
-                    if not raw:
-                        return empty
-                    import re as _re
-                    m = _re.search(r"\{[\s\S]*\}", raw)
-                    if not m:
-                        return empty
-                    parsed = json.loads(m.group(0))
-                    return {k: safe_str(parsed.get(k, "")) for k in empty}
-                except Exception as e:
-                    logging.debug(f"Company Data Points extraction failed for {domain}: {e}")
-                    return empty
-
-            cdp_data = await _extract_cdp()
+            from common.cpt_extractor import extract_company_data_points
+            cdp_text = locals().get("cleaned_text") or locals().get("raw_text") or ""
+            cdp_data = await extract_company_data_points(session, domain, cdp_text, nim_caller=globals().get("call_nim_api"))
             full_write_row = [
                 enginePickedTime,                           # Col 4  (E): Engine Pick Time
                 engineClearedTime,                          # Col 5  (F): Engine Clear Time
