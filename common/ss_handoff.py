@@ -1,0 +1,485 @@
+"""
+SS Department Handoff Writer (`Other ODs`, gid=1080813081).
+
+When a domain reaches `Published` status (either automatically in `pipeline_engine.py`
+or after manual IE completion in `ie_router.py`), appends a deduplicated 16-column
+(`A..P`) handoff row to the SS sheet (`1jNYPZ-A8LCEvHZGKDNOtKb_66JaYEQsbODmx0r-sgKY`).
+"""
+
+import asyncio
+import datetime
+import json
+import logging
+import os
+import re
+import time
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+import aiohttp
+import gspread_asyncio
+from google.oauth2.service_account import Credentials
+
+from common.industry_funnel_map import ALL_FUNNEL_ROWS
+
+logger = logging.getLogger(__name__)
+
+SS_HANDOFF_SHEET_ID = os.getenv(
+    "SS_HANDOFF_SHEET_ID", "1jNYPZ-A8LCEvHZGKDNOtKb_66JaYEQsbODmx0r-sgKY"
+).strip()
+SS_HANDOFF_GID = int(os.getenv("SS_HANDOFF_GID", "1080813081"))
+SS_HANDOFF_TAB_NAME = os.getenv("SS_HANDOFF_TAB_NAME", "Other ODs").strip()
+
+TS1_SHEET_ID = os.getenv(
+    "TS1_SHEET_ID", "1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo"
+).strip()
+TS2_SHEET_ID = os.getenv(
+    "TS2_SHEET_ID", "1N_eEkkNPaKSdNn_gQXVoILAza6uF9rm897eqT4svRMM"
+).strip()
+TS2_GID = int(os.getenv("TS2_GID", "1281303344"))
+
+TRACXN_DOMAINS_API_URL = "https://platform.tracxn.com/api/2.2/domains"
+
+_IST_OFFSET = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+_SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
+]
+
+_HANDOFF_LOCK = asyncio.Lock()
+_TICKET_META_CACHE: Dict[str, Any] = {
+    "ts": 0.0,
+    "by_ticket": {},
+    "by_domain": {},
+}
+_TICKET_CACHE_TTL_SECONDS = 300.0
+
+_FEED_TYPE_BY_ID: Dict[str, str] = {}
+_FEED_TYPE_BY_NAME: Dict[str, str] = {}
+for _f_row in ALL_FUNNEL_ROWS:
+    if len(_f_row) > 3:
+        _fname = str(_f_row[0] or "").strip().lower()
+        _fid = str(_f_row[1] or "").strip()
+        _ftype = str(_f_row[3] or "").strip()
+        if _ftype in ("Type A", "Type B", "Type C"):
+            if _fid and _fid not in _FEED_TYPE_BY_ID:
+                _FEED_TYPE_BY_ID[_fid] = _ftype
+            if _fname and _fname not in _FEED_TYPE_BY_NAME:
+                _FEED_TYPE_BY_NAME[_fname] = _ftype
+
+
+def _clean(val: Any) -> str:
+    return str(val or "").strip()
+
+
+def _norm_domain(domain: str) -> str:
+    return re.sub(r"^www\.", "", _clean(domain).lower()).rstrip("/")
+
+
+def _ist_timestamp_now() -> str:
+    return datetime.datetime.now(_IST_OFFSET).strftime("%d/%b/%Y %H:%M:%S")
+
+
+def _normalize_curation_type(raw_val: Any) -> str:
+    """Normalize Tracxn `curationType` or hashtag (`A1 - ...`, `Type A`, `A`) -> `Type A/B/C`."""
+    s = _clean(raw_val)
+    if not s:
+        return ""
+    m_type = re.search(r"type[\s_]*([ABC])\b", s, re.IGNORECASE)
+    if m_type:
+        return f"Type {m_type.group(1).upper()}"
+    m_lead = re.match(r"^([ABC])(?:\d|\b|\s|-)", s, re.IGNORECASE)
+    if m_lead:
+        return f"Type {m_lead.group(1).upper()}"
+    return ""
+
+
+def _build_agc_for_env(env_var: str) -> Optional[gspread_asyncio.AsyncioGspreadClientManager]:
+    raw = os.getenv(env_var, "").strip()
+    if not raw:
+        return None
+    try:
+        info = json.loads(raw)
+        creds = Credentials.from_service_account_info(info, scopes=_SCOPES)
+        return gspread_asyncio.AsyncioGspreadClientManager(lambda c=creds: c)
+    except Exception as exc:
+        logger.debug(f"SS Handoff: failed loading {env_var}: {exc}")
+        return None
+
+
+async def _ensure_agc(agc: Any = None) -> Any:
+    if agc is not None and hasattr(agc, "open_by_key"):
+        return agc
+    if agc is not None and hasattr(agc, "authorize"):
+        return await agc.authorize()
+    for env_var in ("GOOGLE_SERVICE_ACCOUNT_JSON", "GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON"):
+        mgr = _build_agc_for_env(env_var)
+        if mgr is not None:
+            return await mgr.authorize()
+    raise RuntimeError("No valid Google Service Account credentials found for SS handoff")
+
+
+async def _open_sheet_with_failover(agc: Any, sheet_id: str) -> Any:
+    try:
+        return await agc.open_by_key(sheet_id)
+    except Exception:
+        for env_var in ("GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON", "GOOGLE_SERVICE_ACCOUNT_JSON"):
+            mgr = _build_agc_for_env(env_var)
+            if mgr is None:
+                continue
+            try:
+                client = await mgr.authorize()
+                return await client.open_by_key(sheet_id)
+            except Exception:
+                continue
+        raise
+
+
+async def _get_ws_by_gid_or_name(sh: Any, gid: Optional[int], name: str) -> Any:
+    worksheets = await sh.worksheets()
+    if gid is not None:
+        for ws in worksheets:
+            if getattr(ws, "id", None) == gid:
+                return ws
+    for ws in worksheets:
+        if getattr(ws, "title", "").strip().lower() == name.strip().lower():
+            return ws
+    return await sh.worksheet(name)
+
+
+async def load_ticket_metadata_maps(agc: Any = None, force_refresh: bool = False) -> Tuple[Dict[str, Dict[str, str]], Dict[str, Dict[str, str]]]:
+    """
+    Load Ticket metadata keyed by `ticket_id` and normalized `domain` from TS2 (`DB`)
+    and TS1 (`Tracking Sheet`) with a 5-minute in-memory TTL cache.
+    """
+    now = time.monotonic()
+    if (
+        not force_refresh
+        and _TICKET_META_CACHE["by_ticket"]
+        and (now - _TICKET_META_CACHE["ts"]) < _TICKET_CACHE_TTL_SECONDS
+    ):
+        return _TICKET_META_CACHE["by_ticket"], _TICKET_META_CACHE["by_domain"]
+
+    agc = await _ensure_agc(agc)
+    by_ticket: Dict[str, Dict[str, str]] = {}
+    by_domain: Dict[str, Dict[str, str]] = {}
+
+    def _merge_entry(bucket: Dict[str, Dict[str, str]], key: str, entry: Dict[str, str]) -> None:
+        if not key:
+            return
+        cur = bucket.setdefault(key, {
+            "ticket_id": "",
+            "ticket_received_ts": "",
+            "request_type": "",
+            "client_comments": "",
+            "od_comments": "",
+        })
+        for fld, val in entry.items():
+            if val and not cur[fld]:
+                cur[fld] = val
+
+    # 1. Read TS2 (`1N_eEkkNPaKSdNn_gQXVoILAza6uF9rm897eqT4svRMM`, gid=1281303344):
+    # Col A=Ticket ID, Col B=Assigned at, Col C=Domain, Col E=Request Type, Col G=Client Comments, Col H=OD Comments
+    if TS2_SHEET_ID:
+        try:
+            sh2 = await _open_sheet_with_failover(agc, TS2_SHEET_ID)
+            ws2 = await _get_ws_by_gid_or_name(sh2, TS2_GID, "DB")
+            rows2 = await ws2.get_all_values()
+            for r in rows2[2:]:
+                tid = _clean(r[0]) if len(r) > 0 else ""
+                dom = _norm_domain(r[2] if len(r) > 2 else "")
+                rec = {
+                    "ticket_id": tid,
+                    "ticket_received_ts": _clean(r[1]) if len(r) > 1 else "",
+                    "request_type": _clean(r[4]) if len(r) > 4 else "",
+                    "client_comments": _clean(r[6]) if len(r) > 6 else "",
+                    "od_comments": _clean(r[7]) if len(r) > 7 else "",
+                }
+                _merge_entry(by_ticket, tid, rec)
+                _merge_entry(by_domain, dom, rec)
+        except Exception as exc:
+            logger.warning(f"SS Handoff: failed reading TS2 ({TS2_SHEET_ID}): {exc}")
+
+    # 2. Read TS1 (`1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo`, Tracking Sheet):
+    # Col A=Ticket ID, Col B=Assigned Time Stamp, Col C=Domain
+    if TS1_SHEET_ID:
+        try:
+            sh1 = await _open_sheet_with_failover(agc, TS1_SHEET_ID)
+            ws1 = await _get_ws_by_gid_or_name(sh1, 0, "Tracking Sheet")
+            rows1 = await ws1.get_all_values()
+            for r in rows1[1:]:
+                tid = _clean(r[0]) if len(r) > 0 else ""
+                dom = _norm_domain(r[2] if len(r) > 2 else "")
+                rec = {
+                    "ticket_id": tid,
+                    "ticket_received_ts": _clean(r[1]) if len(r) > 1 else "",
+                    "request_type": "",
+                    "client_comments": "",
+                    "od_comments": "",
+                }
+                _merge_entry(by_ticket, tid, rec)
+                _merge_entry(by_domain, dom, rec)
+        except Exception as exc:
+            logger.warning(f"SS Handoff: failed reading TS1 ({TS1_SHEET_ID}): {exc}")
+
+    if by_ticket or by_domain:
+        _TICKET_META_CACHE["ts"] = now
+        _TICKET_META_CACHE["by_ticket"] = by_ticket
+        _TICKET_META_CACHE["by_domain"] = by_domain
+
+    return by_ticket, by_domain
+
+
+def extract_curation_type_from_api_record(
+    api_record: Dict[str, Any],
+    feed_id: str = "",
+    feed_name: str = "",
+) -> str:
+    """
+    Resolve `Type A` / `Type B` / `Type C` from a Tracxn `/api/2.2/domains` company record:
+      1. `primaryTaxonomy` feed entry matching `feed_id` / `feed_name`
+      2. Any `primaryTaxonomy` or `otherTaxonomy` feed entry with `curationType`
+      3. `keywords.hashTags` containing `bu_Internal_SRprocess_Type{A|B|C}`
+    """
+    if not isinstance(api_record, dict):
+        return ""
+
+    target_fid = _clean(feed_id)
+    target_fname = _clean(feed_name).lower()
+
+    for tax_key in ("primaryTaxonomy", "otherTaxonomy"):
+        trees = api_record.get(tax_key) or []
+        fallback_ct = ""
+        for branch in trees:
+            if not isinstance(branch, list):
+                continue
+            for node in branch:
+                if not isinstance(node, dict):
+                    continue
+                ct = _normalize_curation_type(node.get("curationType"))
+                if not ct:
+                    continue
+                node_id = _clean(node.get("id"))
+                node_name = _clean(node.get("name")).lower()
+                if (target_fid and node_id == target_fid) or (target_fname and node_name == target_fname):
+                    return ct
+                if not fallback_ct:
+                    fallback_ct = ct
+        if fallback_ct:
+            return fallback_ct
+
+    hashtags = (api_record.get("keywords") or {}).get("hashTags") or []
+    for tag in hashtags:
+        ct = _normalize_curation_type(tag)
+        if ct:
+            return ct
+
+    return ""
+
+
+async def fetch_tracxn_curation_types(
+    session: Optional[aiohttp.ClientSession],
+    domains_with_feeds: List[Tuple[str, str, str]],
+    token: str = "",
+) -> Dict[str, str]:
+    """
+    Batch-query Tracxn `/api/2.2/domains` for `curationType` (`Type A/B/C`),
+    falling back to `industry_funnel_map.ALL_FUNNEL_ROWS` for any unmatched feed.
+    """
+    out: Dict[str, str] = {}
+    if not domains_with_feeds:
+        return out
+
+    tok = token.strip() or os.getenv("TRACXN_API_TOKEN", "").strip()
+    if not tok:
+        raw_pool = os.getenv("TRACXN_ACCESS_TOKENS", "") or os.getenv("TRACXN_API_TOKENS", "")
+        if raw_pool:
+            tok = raw_pool.split(",")[0].strip()
+
+    unique_domains = sorted({_norm_domain(d) for d, _, _ in domains_with_feeds if _norm_domain(d)})
+    feed_hint = {_norm_domain(d): (_clean(fid), _clean(fname)) for d, fid, fname in domains_with_feeds if _norm_domain(d)}
+
+    if session is not None and tok and unique_domains:
+        headers = {
+            "accessToken": tok,
+            "Content-Type": "application/json",
+            "X-Request-Source": "vishnu.bhagirathan@tracxn.com | Python | SS Handoff | OR Engine",
+        }
+        for i in range(0, len(unique_domains), 50):
+            batch = unique_domains[i:i + 50]
+            try:
+                async with session.post(
+                    TRACXN_DOMAINS_API_URL,
+                    json={"filter": {"domain": batch}, "dataset": "internal"},
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=20),
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        for rec in data.get("result", []) or []:
+                            dom = _norm_domain(rec.get("domain", ""))
+                            fid, fname = feed_hint.get(dom, ("", ""))
+                            ct = extract_curation_type_from_api_record(rec, feed_id=fid, feed_name=fname)
+                            if dom and ct:
+                                out[dom] = ct
+            except Exception as exc:
+                logger.warning(f"SS Handoff: Tracxn API curationType lookup failed: {exc}")
+
+    # Deterministic fallback via industry_funnel_map.ALL_FUNNEL_ROWS
+    for d, fid, fname in domains_with_feeds:
+        dom = _norm_domain(d)
+        if not dom or dom in out:
+            continue
+        ct = _FEED_TYPE_BY_ID.get(_clean(fid), "") or _FEED_TYPE_BY_NAME.get(_clean(fname).lower(), "")
+        if ct:
+            out[dom] = ct
+
+    return out
+
+
+def build_ss_handoff_row(
+    rec: Dict[str, str],
+    ticket_meta: Dict[str, str],
+    curation_type: str,
+    shared_ts: str,
+) -> List[str]:
+    """
+    Build the exact 16-column (`A..P`) row for `'Other ODs'` (`gid=1080813081`):
+      A: Shared to SS Timestamp
+      B: Ticket ID
+      C: Sub Ticket ID (skip)
+      D: Ticket Recevied Timestamp
+      E: Domain
+      F: Request Type
+      G: Client Comments
+      H: OD Comments
+      I: Request Category (skip)
+      J: Closure at (skip)
+      K: SD
+      L: LD
+      M: Feed
+      N: Feed ID
+      O: Curation Type (`Type A`/`Type B`/`Type C`)
+      P: SS Status (skip)
+    """
+    return [
+        shared_ts,                                    # A: Shared to SS Timestamp
+        _clean(rec.get("ticket_id")),                 # B: Ticket ID
+        "",                                           # C: Sub Ticket ID (skip)
+        _clean(ticket_meta.get("ticket_received_ts")),# D: Ticket Recevied Timestamp
+        _clean(rec.get("domain")),                    # E: Domain
+        _clean(ticket_meta.get("request_type")),      # F: Request Type
+        _clean(ticket_meta.get("client_comments")),   # G: Client Comments
+        _clean(ticket_meta.get("od_comments")),       # H: OD Comments
+        "",                                           # I: Request Category (skip)
+        "",                                           # J: Closure at (skip)
+        _clean(rec.get("sd")),                        # K: SD
+        _clean(rec.get("ld")),                        # L: LD
+        _clean(rec.get("feed")),                      # M: Feed
+        _clean(rec.get("feed_id")),                   # N: Feed ID
+        _normalize_curation_type(curation_type),      # O: Curation Type
+        "",                                           # P: SS Status (skip)
+    ]
+
+
+def extract_published_records_from_main_rows(main_rows: Iterable[List[Any]]) -> List[Dict[str, str]]:
+    """Extract normalized published records from 38-column Main Console rows (`Col AJ == 'Published'`)."""
+    records: List[Dict[str, str]] = []
+    for row in main_rows:
+        if len(row) <= 35:
+            continue
+        status = _clean(row[35]).lower()
+        dom = _clean(row[1])
+        if status != "published" or not dom:
+            continue
+        records.append({
+            "ticket_id": _clean(row[0]),
+            "domain": dom,
+            "sd": _clean(row[12]) if len(row) > 12 else "",
+            "ld": _clean(row[13]) if len(row) > 13 else "",
+            "feed": _clean(row[18]) if len(row) > 18 else "",
+            "feed_id": _clean(row[19]) if len(row) > 19 else "",
+        })
+    return records
+
+
+async def push_published_domains_to_ss(
+    published_records: List[Dict[str, str]],
+    session: Optional[aiohttp.ClientSession] = None,
+    agc: Any = None,
+    token: str = "",
+) -> int:
+    """
+    Append newly published domains to the SS Handoff sheet (`Other ODs`, gid=1080813081),
+    deduplicated against existing Domain (Col E) / Ticket ID (Col B) entries.
+    """
+    if not published_records or not SS_HANDOFF_SHEET_ID:
+        return 0
+
+    clean_recs: List[Dict[str, str]] = []
+    seen_batch: set = set()
+    for rec in published_records:
+        dom = _clean(rec.get("domain"))
+        dom_norm = _norm_domain(dom)
+        tid = _clean(rec.get("ticket_id"))
+        if not dom_norm or (dom_norm, tid) in seen_batch:
+            continue
+        seen_batch.add((dom_norm, tid))
+        clean_recs.append(rec)
+
+    if not clean_recs:
+        return 0
+
+    async with _HANDOFF_LOCK:
+        agc = await _ensure_agc(agc)
+        sh = await _open_sheet_with_failover(agc, SS_HANDOFF_SHEET_ID)
+        ws = await _get_ws_by_gid_or_name(sh, SS_HANDOFF_GID, SS_HANDOFF_TAB_NAME)
+        existing_rows = await ws.get_all_values()
+
+        existing_domains = {_norm_domain(r[4]) for r in existing_rows[1:] if len(r) > 4 and _clean(r[4])}
+        existing_pairs = {
+            (_norm_domain(r[4]), _clean(r[1]))
+            for r in existing_rows[1:]
+            if len(r) > 4 and _clean(r[4])
+        }
+
+        pending = [
+            rec for rec in clean_recs
+            if _norm_domain(rec.get("domain", "")) not in existing_domains
+            and (_norm_domain(rec.get("domain", "")), _clean(rec.get("ticket_id"))) not in existing_pairs
+        ]
+        if not pending:
+            return 0
+
+        by_ticket, by_domain = await load_ticket_metadata_maps(agc=agc)
+        close_session = False
+        if session is None:
+            session = aiohttp.ClientSession()
+            close_session = True
+        try:
+            dom_feeds = [(_clean(r.get("domain")), _clean(r.get("feed_id")), _clean(r.get("feed"))) for r in pending]
+            curation_types = await fetch_tracxn_curation_types(session, dom_feeds, token=token)
+        finally:
+            if close_session:
+                await session.close()
+
+        shared_ts = _ist_timestamp_now()
+        rows_to_append: List[List[str]] = []
+        for rec in pending:
+            dom = _clean(rec.get("domain"))
+            dom_norm = _norm_domain(dom)
+            tid = _clean(rec.get("ticket_id"))
+            t_meta = by_ticket.get(tid) or by_domain.get(dom_norm) or {}
+            # Merge TS1 timestamp if TS2 had metadata without timestamp, or vice versa
+            if tid in by_ticket and dom_norm in by_domain:
+                merged_meta = dict(by_domain[dom_norm])
+                for k, v in by_ticket[tid].items():
+                    if v:
+                        merged_meta[k] = v
+                t_meta = merged_meta
+            ctype = curation_types.get(dom_norm, "")
+            rows_to_append.append(build_ss_handoff_row(rec, t_meta, ctype, shared_ts))
+
+        if rows_to_append:
+            await ws.append_rows(rows_to_append, value_input_option="USER_ENTERED")
+            logger.info(f"📤 SS Handoff: Appended {len(rows_to_append)} published domain(s) to '{getattr(ws, 'title', SS_HANDOFF_TAB_NAME)}'.")
+        return len(rows_to_append)

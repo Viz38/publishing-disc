@@ -587,6 +587,7 @@ async def sync_completed_ie_rows_to_main_sheet(
             domain_to_row[dom] = (r_idx, m_row)
 
     updates: List[Dict[str, Any]] = []
+    newly_published_records: List[Dict[str, str]] = []
     synced_count = 0
     write_apis_enabled = os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() == "true"
 
@@ -729,6 +730,14 @@ async def sync_completed_ie_rows_to_main_sheet(
                 updates.append({"range": f"AL{m_rnum}", "values": [[""]]})
                 if not _clean(m_row[5]):
                     updates.append({"range": f"F{m_rnum}", "values": [[get_ist_now_str()]]})
+                newly_published_records.append({
+                    "ticket_id": _clean(m_row[0]),
+                    "domain": _clean(m_row[1]) or dom,
+                    "sd": _clean(m_row[12]),
+                    "ld": _clean(m_row[13]),
+                    "feed": _clean(m_row[18]),
+                    "feed_id": _clean(m_row[19]),
+                })
             elif u_val == "done" and not cdp_complete:
                 updates.append({"range": f"AK{m_rnum}", "values": [["Company Data Points"]]})
             elif v_val == "done" and not movements_complete:
@@ -741,6 +750,14 @@ async def sync_completed_ie_rows_to_main_sheet(
 
     if updates:
         await ws.batch_update(updates, value_input_option="USER_ENTERED")
+
+    if newly_published_records:
+        try:
+            from common.ss_handoff import push_published_domains_to_ss
+            await push_published_domains_to_ss(newly_published_records, agc=agc)
+        except Exception as ss_err:
+            logging.warning(f"IE Sync: SS handoff push error: {ss_err}")
+
     return synced_count
 
 

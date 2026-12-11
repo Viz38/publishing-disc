@@ -7698,6 +7698,16 @@ async def _run_pipeline_core(start_row: int = None, mode: str = None, sheet_id: 
                         if _rnum:
                             await write_sheet_data(client, active_sheet_id, CF_EXTRACTING_SHEET_NAME, [["Assigned"]], _rnum, 38)
                     await flush_stream_write_buffer(active_sheet_id, CF_EXTRACTING_SHEET_NAME)
+                try:
+                    from common.ss_handoff import (
+                        extract_published_records_from_main_rows,
+                        push_published_domains_to_ss,
+                    )
+                    pub_recs = extract_published_records_from_main_rows(pf_for_ie)
+                    if pub_recs:
+                        await push_published_domains_to_ss(pub_recs)
+                except Exception as ss_err:
+                    logging.warning(f"SS Handoff push error: {ss_err}")
             except Exception as ie_err:
                 logging.error(f"Error during IE manual curation dispatch: {ie_err}")
 

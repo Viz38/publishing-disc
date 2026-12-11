@@ -1,6 +1,16 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-11] Add Published Domain Handoff to SS Department (`Other ODs`, gid=1080813081)
+Files changed:
+- common/ss_handoff.py
+- common/pipeline_engine.py
+- common/ie_router.py
+Reason:
+Added automated SS handoff (`push_published_domains_to_ss`) whenever a domain transitions to `Published` (both in `pipeline_engine.py` and after IE completion in `ie_router.py`). Maps the exact 16-column `A..P` schema, merges Ticket metadata from `TS1` and `TS2 DB`, fetches `Type A`/`Type B`/`Type C` curation type from Tracxn `/api/2.2/domains`, and deduplicates against existing rows on `Other ODs`.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-11] Strict NIM QA Gate for CDP, Col F Published-Only Clear Time, and Strict Yes/No in Col X..Y
 Files changed:
 - common/cpt_extractor.py
