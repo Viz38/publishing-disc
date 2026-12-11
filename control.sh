@@ -809,18 +809,6 @@ EOF"
         verify_port $f_port "$f_name" "$f_path"
     done
     echo -e "${GREEN}Services registered and persistent across reboots.${NC}"
-
-    # Auto-trigger Sheet1 pipeline start so no separate curl command is needed
-    local auth_token=$(grep -E '^SERVICE_AUTH_TOKEN=' "$BASE_DIR/.env" 2>/dev/null | head -n1 | cut -d= -f2- | tr -d '"' | tr -d "'")
-    local s1_port=${SHEET1_PORT:-8769}
-    if [ -n "$auth_token" ]; then
-        echo -e "${CYAN}▶ Auto-starting Sheet1 pipeline on port $s1_port...${NC}"
-        local start_resp=$(curl -s -X POST "http://localhost:$s1_port/sheet1/start" \
-            -H "Authorization: Bearer $auth_token" \
-            -H "Content-Type: application/json" \
-            -d '{"mode":"full"}')
-        echo -e "   Response: $start_resp"
-    fi
 }
 
 # --- Non-Interactive CLI Command Dispatch ---
