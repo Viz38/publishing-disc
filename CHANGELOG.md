@@ -5310,3 +5310,35 @@ Reason:
 Removed T-1 pre-crawl (`common/advance_precrawl.py`) and disabled 7-day historical/daily registry exclusion in `common/tracxn_domain_ingestor.py` and `common/fleet_deduplicator.py` since OR Engine receives unique domains daily.
 Related tests:
 - python3 -m py_compile common/tracxn_domain_ingestor.py common/fleet_deduplicator.py
+
+## [2026-12-11] Add aria2c detection hook for Camoufox fetch in control.sh
+Files changed:
+- control.sh
+Reason:
+Added `aria2c` detection in `control.sh` before `camoufox fetch` during workspace initialization.
+Related tests:
+- bash -n control.sh
+
+## [2026-12-11] Ensure aria2c is installed before Camoufox fetch in control.sh
+Files changed:
+- control.sh
+Reason:
+Added `aria2c` to system dependencies (`apt-get`, `dnf`/`yum`, `pacman`, and `brew install aria2` on macOS) so `aria2c` is installed before `camoufox fetch`.
+Related tests:
+- bash -n control.sh
+
+## [2026-12-11] Unify Start Engines into single persistent Option 2 in control.sh
+Files changed:
+- control.sh
+Reason:
+Merged Options 2 and 3 into a single `2) Start Engines (Persistent Background)` running `start_service_mode` (macOS LaunchAgents / Ubuntu Systemd) and renumbered menu options 1-10.
+Related tests:
+- bash -n control.sh
+
+## [2026-12-11] Remove Pull Remote Fleet Logs option from control.sh
+Files changed:
+- control.sh
+Reason:
+Removed `Pull Remote Fleet Logs (5321 & 5080)` from `control.sh` menu and case statement (now Options 1-9).
+Related tests:
+- bash -n control.sh

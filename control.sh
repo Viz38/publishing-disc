@@ -92,7 +92,7 @@ ensure_system_dependencies() {
         # 1. Debian / Ubuntu family (apt-get)
         if command -v apt-get &>/dev/null; then
             local missing_cmds=()
-            for cmd in git screen lsof curl; do
+            for cmd in git screen lsof curl aria2c; do
                 if ! command -v $cmd &>/dev/null; then
                     missing_cmds+=("$cmd")
                 fi
@@ -131,7 +131,7 @@ ensure_system_dependencies() {
             local PKG_MGR="dnf"
             command -v dnf &>/dev/null || PKG_MGR="yum"
             local missing_cmds=()
-            for cmd in git screen lsof curl; do
+            for cmd in git screen lsof curl aria2c; do
                 if ! command -v $cmd &>/dev/null; then
                     missing_cmds+=("$cmd")
                 fi
@@ -157,7 +157,7 @@ ensure_system_dependencies() {
         # 3. Arch Linux family (pacman)
         elif command -v pacman &>/dev/null; then
             local missing_cmds=()
-            for cmd in git screen lsof curl; do
+            for cmd in git screen lsof curl aria2c; do
                 if ! command -v $cmd &>/dev/null; then
                     missing_cmds+=("$cmd")
                 fi
@@ -860,22 +860,16 @@ while true; do
     check_status
     echo -e "----------------------------------------------------------"
     echo "1) Init Workspace (Venv + Dependencies via uv + Credentials)"
-    echo "2) Start Engines (Temp Persistent Background via Screen)"
-    if [[ "$OS" == "Linux" ]]; then
-        echo "3) Start Engines (Production Service Mode - Ubuntu Systemd)"
-    else
-        echo "3) Start Engines (Production Service Mode - macOS LaunchAgents)"
-    fi
-    echo "4) Stop & Clean All"
-    echo "5) View Live Logs"
-    echo "6) Check for Updates"
-    echo "7) Clear Logs"
-    echo "8) Configure Credentials"
-    echo "9) Exit"
-    echo "10) Deep Clean Workspace (Venvs + Tunnel + Logs)"
-    echo "11) Pull Remote Fleet Logs (5321 & 5080)"
+    echo "2) Start Engines (Persistent Background)"
+    echo "3) Stop & Clean All"
+    echo "4) View Live Logs"
+    echo "5) Check for Updates"
+    echo "6) Clear Logs"
+    echo "7) Configure Credentials"
+    echo "8) Exit"
+    echo "9) Deep Clean Workspace (Venvs + Tunnel + Logs)"
     echo -e "${BLUE}==========================================================${NC}"
-    read -p "Option [1-11]: " opt
+    read -p "Option [1-9]: " opt
     case $opt in
         1)
             ensure_system_dependencies
@@ -906,7 +900,16 @@ while true; do
             uv sync --python "$BASE_DIR/.venv/bin/python" >> "$SETUP_LOG" 2>&1
 
             if [ -f "$BASE_DIR/.venv/bin/camoufox" ]; then
+                if ! command -v aria2c &>/dev/null; then
+                    if [[ "$OS" == "Darwin" ]] && command -v brew &>/dev/null; then
+                        echo -e "   ▶ Installing aria2 for fast Camoufox download..."
+                        brew install aria2 >> "$SETUP_LOG" 2>&1 || true
+                    fi
+                fi
                 echo -e "   ▶ Pre-fetching Camoufox stealth browser binaries..."
+                if command -v aria2c &>/dev/null; then
+                    log "INFO" "aria2c detected for fast Camoufox download"
+                fi
                 "$BASE_DIR/.venv/bin/camoufox" fetch >> "$SETUP_LOG" 2>&1 || true
             fi
 
@@ -919,15 +922,14 @@ while true; do
 
             echo -e "${GREEN}✅ Initialization Complete.${NC}"
             read -p "Init Done. Enter...";;
-        2) start_standard; read -p "Enter..." ;;
-        3) start_service_mode; read -p "Enter..." ;;
-        4) stop_all; read -p "Enter..." ;;
-        5) trap 'echo "Returning...";' INT; tail -f "$BASE_DIR"/Sheet*/Logs/*.logs "$BASE_DIR"/Sheet*/Logs/*.log 2>/dev/null; trap - INT ;;
-        6) check_for_updates; read -p "Enter..." ;;
-        7) clear_logs; read -p "Enter..." ;;
-        8) configure_credentials_menu ;;
-        9) echo "Exiting. Engines remain active in background."; exit 0 ;;
-        10)
+        2) start_service_mode; read -p "Enter..." ;;
+        3) stop_all; read -p "Enter..." ;;
+        4) trap 'echo "Returning...";' INT; tail -f "$BASE_DIR"/Sheet*/Logs/*.logs "$BASE_DIR"/Sheet*/Logs/*.log 2>/dev/null; trap - INT ;;
+        5) check_for_updates; read -p "Enter..." ;;
+        6) clear_logs; read -p "Enter..." ;;
+        7) configure_credentials_menu ;;
+        8) echo "Exiting. Engines remain active in background."; exit 0 ;;
+        9)
             echo -e "${RED}⚠️  WARNING: This will delete the virtual environment and stop all engines.${NC}"
             read -p "Are you sure? (y/n): " confirm
             if [[ "$confirm" == "y" || "$confirm" == "Y" ]]; then
@@ -947,13 +949,6 @@ while true; do
                 echo -e "${GREEN}✅ Deep clean complete. Use Option 1 to reinstall.${NC}"
             fi
             read -p "Enter..." ;;
-        11)
-            if [ -f "$BASE_DIR/.venv/bin/python" ]; then
-                "$BASE_DIR/.venv/bin/python" "$BASE_DIR/scripts/pull_fleet_logs.py"
-            else
-                python3 "$BASE_DIR/scripts/pull_fleet_logs.py"
-            fi
-            read -p "Press Enter to continue..." ;;
         *)
             echo -e "${RED}Invalid option.${NC}"; sleep 1 ;;
     esac
