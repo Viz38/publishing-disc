@@ -141,6 +141,45 @@ async def _lookup_companyenrich(session: Any, domain: str) -> Dict[str, str]:
         return {}
 
 
+_NVIDIA_KEY_IDX = 0
+
+
+def _get_dedicated_nvidia_keys() -> list[str]:
+    """Return dedicated NVIDIA_KEY_1..N keys reserved for Company Data Points only."""
+    keys = []
+    for k, v in sorted(os.environ.items()):
+        if re.fullmatch(r"NVIDIA_KEY_\d+", k) and v.strip():
+            keys.append(v.strip())
+    return keys
+
+
+async def _call_dedicated_nvidia_nim(session: Any, prompt: str, max_tokens: int = 512) -> str:
+    """Call NVIDIA NIM using the dedicated NVIDIA_KEY_* pool (never touches NIM_API_KEY_*)."""
+    global _NVIDIA_KEY_IDX
+    keys = _get_dedicated_nvidia_keys()
+    if not keys or session is None:
+        return ""
+    key = keys[_NVIDIA_KEY_IDX % len(keys)]
+    _NVIDIA_KEY_IDX += 1
+    url = "https://integrate.api.nvidia.com/v1/chat/completions"
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    payload = {
+        "model": os.getenv("CPT_NIM_MODEL", "meta/llama-3.3-70b-instruct"),
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.0,
+        "max_tokens": max_tokens,
+    }
+    try:
+        async with session.post(url, headers=headers, json=payload, timeout=20) as resp:
+            if resp.status != 200:
+                return ""
+            data = await resp.json()
+            return str(data["choices"][0]["message"]["content"] or "")
+    except Exception as e:
+        logger.debug(f"Dedicated NVIDIA_KEY_* NIM call failed: {e}")
+        return ""
+
+
 async def extract_company_data_points(
     session: Any,
     domain: str,
@@ -181,9 +220,10 @@ async def extract_company_data_points(
             if not result[k] and ce_live.get(k):
                 result[k] = str(ce_live[k]).strip()
 
-    # 3. LLM fallback on scraped website text for remaining empty fields
+    # 3. LLM fallback on scraped website text using dedicated NVIDIA_KEY_* pool
     missing = [k for k in CDP_KEYS if not result[k]]
-    if missing and nim_caller is not None and scraped_text and len(scraped_text.strip()) >= 50:
+    caller = nim_caller or _call_dedicated_nvidia_nim
+    if missing and scraped_text and len(scraped_text.strip()) >= 50:
         prompt = (
             f"Extract company data points for {dom} from the website text below. "
             f"Return ONLY valid JSON with keys: {', '.join(missing)}. "
@@ -191,7 +231,7 @@ async def extract_company_data_points(
             f"Website text:\n{scraped_text[:6000]}"
         )
         try:
-            raw = await nim_caller(session, prompt, max_tokens=512)
+            raw = await caller(session, prompt, max_tokens=512)
             if raw:
                 m = re.search(r"\{[\s\S]*\}", raw)
                 if m:

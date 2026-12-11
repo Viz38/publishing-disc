@@ -5193,7 +5193,7 @@ async def Integrated_Process_domain(
             hashtags_combined = ", ".join(filter(None, [tag_status_if, tag_status_pf, discovery_bq]))
             from common.cpt_extractor import extract_company_data_points
             cdp_text = locals().get("cleaned_text") or locals().get("raw_text") or ""
-            cdp_data = await extract_company_data_points(session, domain, cdp_text, nim_caller=globals().get("call_nim_api"))
+            cdp_data = await extract_company_data_points(session, domain, cdp_text)
             full_write_row = [
                 enginePickedTime,                           # Col 4  (E): Engine Pick Time
                 engineClearedTime,                          # Col 5  (F): Engine Clear Time
