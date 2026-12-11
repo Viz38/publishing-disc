@@ -2127,7 +2127,8 @@ def Return_Base_Prompt_FunnelWise(client, funnel_id="", funnel_name=""):
         "Validation_cache_Id": {},
         "inputResult": [],
     }
-    _RUN_CACHE["funnel_prompts"] = res
+    if id_map or name_map:
+        _RUN_CACHE["funnel_prompts"] = res
     if funnel_id and funnel_id in id_map:
         res["inputResult"] = id_map[funnel_id]
     elif funnel_name and funnel_name in name_map:
