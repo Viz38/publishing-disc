@@ -5158,10 +5158,23 @@ async def Integrated_Process_domain(
                 feed_check_result,                          # Col 20 (U): Feed Verification (SR/SS Prompts)
                 final_pub_funnel_name,                      # Col 21 (V): Publish Funnel Name
                 final_pub_funnel_id,                        # Col 22 (W): Publish Funnel ID
-                cf_if_status,                               # Col 23 (X): CF->IF Movement
-                if_pf_status,                               # Col 24 (Y): IF->PF Movement
+                cf_if_col_val := ("Yes" if str(cf_if_status).strip().upper() == "DONE" else cf_if_status),  # Col 23 (X): CF->IF Movement
+                if_pf_col_val := ("Yes" if str(if_pf_status).strip().upper() == "DONE" else if_pf_status),  # Col 24 (Y): IF->PF Movement
                 hashtags_combined,                          # Col 25 (Z): Hashtags Added
-                safe_str(rowData[26]),                      # Col 26 (AA): Eligible for CPT?
+                (
+                    "Yes"
+                    if (
+                        sd_text
+                        and ld_text
+                        and "content insufficient" not in sd_text.lower()
+                        and output_data_if
+                        and output_data_feed
+                        and cf_if_col_val == "Yes"
+                        and if_pf_col_val == "Yes"
+                        and hashtags_combined
+                    )
+                    else "No"
+                ),                                          # Col 26 (AA): Eligible for CPT?
                 safe_str(rowData[27]),                      # Col 27 (AB): Company Name
                 safe_str(rowData[28]),                      # Col 28 (AC): FY
                 safe_str(rowData[29]),                      # Col 29 (AD): Logo
