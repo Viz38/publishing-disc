@@ -483,14 +483,7 @@ stop_all() {
     fi
     pkill -f "run_ie_clear_time_monitor" 2>/dev/null
 
-    # Unified Cloudflare Cleanup
-    if [[ "$OS" == "Linux" ]]; then
-        sudo systemctl disable --now cloudflared 2>/dev/null
-    else
-        if [ -f "/Library/LaunchDaemons/com.cloudflare.cloudflared.plist" ]; then
-            sudo launchctl unload -w /Library/LaunchDaemons/com.cloudflare.cloudflared.plist 2>/dev/null
-        fi
-    fi
+    # Keep cloudflared running so remote SSH/tunnel sessions are not dropped
 
     # Nuclear Cleanup for orphaned processes
     pkill -f "uvicorn.*8769" 2>/dev/null
