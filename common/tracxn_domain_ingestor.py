@@ -192,7 +192,7 @@ class TracxnDomainIngestor:
         payload_str: str,
         added_time_str: str
     ) -> List[Any]:
-        row = [""] * 35
+        row = [""] * 38
 
         domain = company.get("domain", "")
         profile_id = company.get("domainProfileId", "") or company.get("id", "")
@@ -201,9 +201,10 @@ class TracxnDomainIngestor:
             if profile_id else company.get("tracxnUrl", "")
         )
 
-        row[0] = domain         # Col A: Domain
-        row[1] = profile_id     # Col B: Domain Profile ID
-        row[2] = platform_link  # Col C: Platform link
+        row[0] = company.get("ticket_id", "")  # Col A: Ticket ID
+        row[1] = domain         # Col B: Domain
+        row[2] = profile_id     # Col C: Domain Profile ID
+        row[3] = platform_link  # Col D: Platform link
         return row
         row[13] = ", ".join(hash_tags) if isinstance(hash_tags, list) else str(hash_tags or "-")
 
@@ -725,10 +726,12 @@ class TracxnDomainIngestor:
                         f"https://platform.tracxn.com/e/company/companyprofile/{profile_id}/"
                         if profile_id else (er[5].strip() if len(er) > 5 else "")
                     )
-                    row_36 = [""] * 35
-                    row_36[0] = dom
-                    row_36[1] = profile_id
-                    row_36[2] = platform_link
+                    ticket_id = er[0].strip() if len(er) > 0 else ""
+                    row_36 = [""] * 38
+                    row_36[0] = ticket_id
+                    row_36[1] = dom
+                    row_36[2] = profile_id
+                    row_36[3] = platform_link
                     new_rows_57.append(row_36)
                     extra_added += 1
                 logger.info(f"[{s_name}] Added {extra_added} extra domains from {extra_sheet_id}.")
