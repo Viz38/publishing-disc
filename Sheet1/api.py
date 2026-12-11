@@ -334,9 +334,27 @@ async def _delayed_smart_resume(req: RunRequest, delay_sec: int):
     logger.info(f"🚀 Autonomously resuming pipeline: start_row={req.start_row}, mode={req.mode}, sheet_id={req.sheet_id}")
     await run_pipeline_task(req)
 
+async def _continuous_24x7_loop():
+    """24x7 continuous loop: at launch (after 5s) and every 15 minutes, fetch fresh domains and run pipeline if idle."""
+    await asyncio.sleep(5)
+    while True:
+        try:
+            async with state_lock:
+                busy = state.get("current_task") is not None
+            if busy:
+                logger.info("⏳ [24x7 Loop] Pipeline/fetch already in progress; skipping this 15-min cycle.")
+            else:
+                logger.info("🔄 [24x7 Loop] Starting automatic domain fetch + pipeline run...")
+                await run_clear_and_fetch_task(settings.CF_SHEET_ID)
+                await run_cf1_pipeline(3, "full", settings.CF_SHEET_ID)
+        except Exception as e:
+            logger.error(f"❌ [24x7 Loop] Error in 15-min cycle: {e}", exc_info=True)
+        await asyncio.sleep(900)
+
 @app.on_event("startup")
 async def startup_event():
     asyncio.create_task(_daily_5am_ist_watchdog())
+    asyncio.create_task(_continuous_24x7_loop())
 
     # Check if previous execution died due to desktop shutdown / power cut / reboot
     should_resume, saved_state = EXEC_TRACKER.should_auto_resume()
