@@ -62,17 +62,30 @@ FUNNELS = [
 
 TRACXN_API_URL = "https://platform.tracxn.com/api/2.2/domains"
 
-def get_gspread_client():
-    creds_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
-    if not creds_json:
-        creds_json = os.getenv("GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON")
+_use_backup_sa = False
+
+def get_gspread_client(use_backup: Optional[bool] = None):
+    global _use_backup_sa
+    if use_backup is None:
+        use_backup = _use_backup_sa
+    primary = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
+    backup = os.getenv("GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON")
+    creds_json = (backup or primary) if use_backup else (primary or backup)
     creds_dict = json.loads(creds_json)
     if isinstance(creds_dict.get("private_key"), str):
         creds_dict["private_key"] = creds_dict["private_key"].replace("\\n", "\n")
     creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
     return gspread.authorize(creds)
 
-def retry_call(fn, max_retries=10, delay=5):
+def rotate_gspread_service_account() -> bool:
+    """Toggle between primary and backup Google service accounts if both are configured."""
+    global _use_backup_sa
+    if os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON") and os.getenv("GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON"):
+        _use_backup_sa = not _use_backup_sa
+        return True
+    return False
+
+def retry_call(fn, max_retries=10, delay=5, on_rate_limit=None):
     for attempt in range(1, max_retries + 1):
         try:
             return fn()
@@ -82,8 +95,14 @@ def retry_call(fn, max_retries=10, delay=5):
                 raise
             sleep_time = delay
             if "Quota exceeded" in err_str or "429" in err_str:
-                sleep_time = max(delay, 25)
-                logger.warning(f"Rate limit / 429 hit (attempt {attempt}/{max_retries}). Sleeping {sleep_time}s...")
+                rotated = rotate_gspread_service_account()
+                if rotated and on_rate_limit:
+                    on_rate_limit()
+                sleep_time = 2 if rotated else max(delay, 25)
+                logger.warning(
+                    f"Rate limit / 429 hit (attempt {attempt}/{max_retries})"
+                    f"{' — rotated to backup SA' if rotated else ''}. Sleeping {sleep_time}s..."
+                )
             else:
                 logger.warning(f"API call failed (attempt {attempt}/{max_retries}): {e}. Retrying in {sleep_time}s...")
             time.sleep(sleep_time)
