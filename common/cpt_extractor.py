@@ -1019,7 +1019,81 @@ async def extract_company_data_points(
     if result["logo"] and "static.licdn.com" in result["logo"].lower():
         result["logo"] = ""
 
+    # 11. Strict LLM Verification & Format Enforcement Gate (NVIDIA_KEY_1..27)
+    has_scraped_context = bool((llm_input and len(llm_input.strip()) >= 50) or (effective_html and len(effective_html.strip()) >= 50))
+    if session is not None and any(result.values()) and has_scraped_context:
+        result = await _verify_and_correct_cdp_with_nim(
+            session,
+            dom,
+            result,
+            llm_input,
+            raw_html=effective_html,
+        )
+
     return result
+
+
+async def _verify_and_correct_cdp_with_nim(
+    session: aiohttp.ClientSession,
+    domain: str,
+    cdp: Dict[str, str],
+    website_text: str,
+    raw_html: str = "",
+) -> Dict[str, str]:
+    """
+    Strict LLM verification gate using free NVIDIA NIM (`NVIDIA_KEY_1..27`).
+    Verifies extracted Company Data Points against the domain and scraped HTML/text,
+    enforces strict formatting rules, and corrects or clears invalid values.
+    """
+    html_excerpt = (raw_html or "")[:3500]
+    text_excerpt = (website_text or "")[:3500]
+    prompt = (
+        f"You are a strict Company Data Points QA Auditor for domain `{domain}`.\n"
+        "Verify the EXTRACTED DATA below against the SCRAPED WEBSITE HTML/CONTENT and strict formatting rules.\n"
+        "If a field is correct and properly formatted, keep it. If it is wrong, belongs to a different company/CMS, "
+        "or is poorly formatted, return the corrected value. If it cannot be verified, return \"\".\n\n"
+        "STRICT RULES:\n"
+        "1. company_name: Primary brand name ONLY. English, Title Case, 1-4 words. NO legal suffixes (Inc, Ltd, LLC, Pvt Ltd, GmbH, Corp), NO taglines, NO CMS names (WordPress, Wix, Shopify).\n"
+        "2. fy: 4-digit founding year (1700..current year). NEVER a copyright year or future year.\n"
+        f"3. address: {_LOCATION_FORMAT_RULES}\n"
+        "4. linkedin: Must be a valid `https://www.linkedin.com/company/...` URL for this company, else \"\".\n"
+        "5. social_media: Comma-separated valid social profile URLs for this company (Facebook, X/Twitter, Instagram, YouTube, TikTok). NO share/intent links.\n"
+        "6. email: Valid company contact email (NO example.com, sentry.io, wixpress.com, or image filenames).\n"
+        "7. phone: Clean phone number (7-15 digits, NO dates/years).\n"
+        "8. logo: Keep the provided logo URL unless it is a generic placeholder (e.g. static.licdn.com); never invent a URL.\n\n"
+        f"EXTRACTED DATA:\n{json.dumps(cdp, ensure_ascii=False)}\n\n"
+        f"SCRAPED RAW HTML EXCERPT:\n{html_excerpt}\n\n"
+        f"SCRAPED CLEANED CONTENT:\n{text_excerpt}\n\n"
+        "Return ONLY a strict JSON object with all 8 keys: "
+        '{"company_name","fy","logo","address","linkedin","social_media","email","phone"}.'
+    )
+    raw = await _call_dedicated_nvidia_nim(session, prompt, max_tokens=600)
+    if not raw:
+        return cdp
+    try:
+        m_json = re.search(r"\{.*\}", raw, re.DOTALL)
+        if not m_json:
+            return cdp
+        verified = json.loads(m_json.group(0))
+        if not isinstance(verified, dict):
+            return cdp
+        out = dict(cdp)
+        for k in out:
+            if k in verified and verified[k] is not None:
+                val = str(verified[k]).strip()
+                if val.lower() in ("null", "none", "n/a", "na", "-"):
+                    val = ""
+                out[k] = val
+        if out["company_name"]:
+            cleaned_cn = rule_clean_company_name(out["company_name"], domain)
+            out["company_name"] = cleaned_cn if (cleaned_cn and not _is_garbage_title(cleaned_cn)) else ""
+        if out["fy"]:
+            out["fy"] = extract_year(out["fy"])
+        if out["logo"] and "static.licdn.com" in out["logo"].lower():
+            out["logo"] = ""
+        return out
+    except Exception:
+        return cdp
 
 
 async def _resolve_location_id(

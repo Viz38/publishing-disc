@@ -650,12 +650,10 @@ async def sync_completed_ie_rows_to_main_sheet(
 
                         if _clean(m_row[23]).lower() != "yes" and ind_fid:
                             cf_res = await WriteAPI_Domain_Funnel_async(prof_id, cf_fid, "", "", ind_fid, "MOVED_OUT", "IE Curation Sync", tok, session=http_sess)
-                            if cf_res in ("TRUE", "DONE"):
-                                m_row[23] = "Yes"
+                            m_row[23] = "Yes" if cf_res in ("TRUE", "DONE") else "No"
                         if _clean(m_row[24]).lower() != "yes" and ind_fid and pf_id:
                             pf_res = await WriteAPI_Domain_Funnel_async(prof_id, ind_fid, None, None, pf_id, "MOVED_OUT", "IE Curation Sync", tok, session=http_sess, is_pf_move=True)
-                            if pf_res in ("TRUE", "DONE"):
-                                m_row[24] = "Yes"
+                            m_row[24] = "Yes" if pf_res in ("TRUE", "DONE") else "No"
 
                         t_if, t_pf, t_disc, _ = await sync_post_movement_hashtags_async(
                             dom,
@@ -729,6 +727,8 @@ async def sync_completed_ie_rows_to_main_sheet(
             if movements_complete and (v_val == "done" or cdp_complete):
                 updates.append({"range": f"AJ{m_rnum}", "values": [["Published"]]})
                 updates.append({"range": f"AL{m_rnum}", "values": [[""]]})
+                if not _clean(m_row[5]):
+                    updates.append({"range": f"F{m_rnum}", "values": [[get_ist_now_str()]]})
             elif u_val == "done" and not cdp_complete:
                 updates.append({"range": f"AK{m_rnum}", "values": [["Company Data Points"]]})
             elif v_val == "done" and not movements_complete:

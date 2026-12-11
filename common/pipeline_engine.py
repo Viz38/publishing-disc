@@ -4930,7 +4930,7 @@ async def Integrated_Process_domain(
 
             if mode == "phase1":
                 p1_pick = enginePickedTime
-                p1_clear = scrape_clear_time or datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
+                p1_clear = safe_str(rowData[5]).strip()
                 phase1_data = [
                     p1_pick,
                     p1_clear,
@@ -5102,8 +5102,7 @@ async def Integrated_Process_domain(
                         ld_text = ""
 
             if mode == "phase2":
-                if summary_status != "SUCCESS" or safe_str(tc_status).strip().upper() == "FAILED":
-                    engineClearedTime = engineClearedTime or datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
+                engineClearedTime = safe_str(rowData[5]).strip()
                 phase2_data = [
                     enginePickedTime,
                     engineClearedTime,
@@ -5201,24 +5200,13 @@ async def Integrated_Process_domain(
             else:
                 discovery_bq = ""
 
-            # Stamp Engine Clear Time on completion
-            if mode == "full":
-                finishing_time_Format = datetime.datetime.now()
-                engineClearedTime = finishing_time_Format.strftime("%d/%b/%Y %H:%M:%S")
-                engineTimeTaken = (finishing_time_Format - picking_time_Format).total_seconds()
-                if not engineClearedStatus:
-                    engineClearedStatus = "Done"
-            else:
-                engineClearedTime = safe_str(rowData[5]).strip()
-                engineTimeTaken = ""
-
             raw_soup_49k = str(scrappingBeautySoup)[:49000]
             tag_status_review = ""
             feed_check_result = AI_Engine_Output_Result[52] if len(AI_Engine_Output_Result) > 52 else ""
             is_feed_rejected = feed_check_result.strip().lower().startswith("no")
             if is_feed_rejected:
-                cf_if_status = "Skipped (Feed Check: No)"
-                if_pf_status = "Skipped (Feed Check: No)"
+                cf_if_status = "No"
+                if_pf_status = "No"
 
             manual_needed = needs_manual_curation(
                 tc_status=tc_status,
@@ -5232,8 +5220,8 @@ async def Integrated_Process_domain(
                 is_feed_rejected=is_feed_rejected,
             )
             hashtags_combined = ", ".join(filter(None, [tag_status_if, tag_status_pf, discovery_bq]))
-            cf_if_col_val = "Yes" if str(cf_if_status).strip().upper() == "DONE" else cf_if_status
-            if_pf_col_val = "Yes" if str(if_pf_status).strip().upper() == "DONE" else if_pf_status
+            cf_if_col_val = "Yes" if str(cf_if_status).strip().upper() == "DONE" else "No"
+            if_pf_col_val = "Yes" if str(if_pf_status).strip().upper() == "DONE" else "No"
             eligible_cpt_val = (
                 "Yes"
                 if (
@@ -5322,6 +5310,17 @@ async def Integrated_Process_domain(
                     else (existing_pub_status or ("Completed" if both_movements_done else ""))
                 )
                 manual_work_val = ""
+
+            # Stamp Col F (Engine Clear Time) ONLY after the domain is published
+            if mode == "full" and published_status == "Published":
+                finishing_time_Format = datetime.datetime.now()
+                engineClearedTime = safe_str(rowData[5]).strip() or finishing_time_Format.strftime("%d/%b/%Y %H:%M:%S")
+                engineTimeTaken = (finishing_time_Format - picking_time_Format).total_seconds()
+                if not engineClearedStatus:
+                    engineClearedStatus = "Published"
+            else:
+                engineClearedTime = safe_str(rowData[5]).strip()
+                engineTimeTaken = ""
 
             # Exact 34-column Console update slice: Cols E..AL (indices 4..37)
             full_write_row = [

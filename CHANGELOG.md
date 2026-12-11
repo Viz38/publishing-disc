@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-11] Strict NIM QA Gate for CDP, Col F Published-Only Clear Time, and Strict Yes/No in Col X..Y
+Files changed:
+- common/cpt_extractor.py
+- common/pipeline_engine.py
+- common/ie_router.py
+Reason:
+1. Added `_verify_and_correct_cdp_with_nim()` in `common/cpt_extractor.py` using free NVIDIA NIM (`NVIDIA_KEY_1..27`) with strict verification/formatting rules over scraped HTML + text before confirming Company Data Points (`Cols AB..AI`).
+2. Restricted Col F (`Engine Clear Time`) stamping in `common/pipeline_engine.py` and `common/ie_router.py` to occur ONLY after `Published` status is confirmed (preventing premature stamps during Phase 1/2 or manual curation).
+3. Normalized Col X (`CF->IF Movement`) and Col Y (`IF->PF Movement`) outputs strictly to `"Yes"` or `"No"`.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-11] Write "No" instead of "Manual Curation" in Col X (CF->IF Movement)
 Files changed:
 - common/pipeline_engine.py
