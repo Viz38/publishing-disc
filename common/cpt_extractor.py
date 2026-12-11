@@ -1,246 +1,1060 @@
 """
-Company Data Points (Col AB..AI) extractor for OR Engine.
-Replicates cpt_pipeline_new lookup & extraction flow:
-1. Local SQLite lookup (smcp_lookup.sqlite3)
-2. Local JSON caches (ce_cache.json, rw_cache.json, logo_picks.json)
-3. CompanyEnrich API (COMPANYENRICH_API_KEY)
-4. LLM fallback (NIM / Gemini / Groq / OpenRouter) on scraped website text
+Parallel Company Data Points (Cols AB..AI) Extractor & Tracxn CPT Write API Client.
+
+Resolution hierarchy (non-destructive merge into {company_name, fy, logo, address,
+linkedin, social_media, email, phone}):
+  1. Local static databases & caches (`smcp_lookup.sqlite3`, `logo_picks.json`,
+     `ce_cache.json`, `ddgs_candidates.json`, `serper_candidates.json`, `rw_cache.json`,
+     `tc_content.db`, `tc_content_cache.json`).
+  2. Deterministic raw HTML extraction (`extract_html_contacts_and_meta`) operating
+     directly on untouched `raw_html` (preserving `<header>`, `<footer>`, JSON-LD,
+     `<meta>`, `mailto:`, `tel:`, social links, img/og logo), falling back to
+     `tc_content.db` HTML/MD or `cleaned_text` when `raw_html` is unavailable.
+  3. Live API fallbacks for remaining gaps: Tracxn `/api/4.0/socialmediainternal`,
+     Serper (`SERPER_API_KEY`) for LinkedIn, `CompanyEnrich` (`COMPANYENRICH_API_KEY`),
+     and multi-key rotated NVIDIA NIM (`NVIDIA_KEY_1..27`) fallback.
+
+Also provides:
+  - `compute_cdp_needs_manual(cdp_data)` gate (`Col AB` missing OR >=2 of FY/Addr/LI missing).
+  - `execute_cpt_write_api(...)` porting `console_write_api.py`'s `domain-profile` PUT
+    + `/api/3.0/locations` resolution + `isPublic` guard, writing `AB..AI` regardless
+    while gating `status="PUBLISHED"` strictly on `publish_eligible=True` (`X, Y, Z, AA`).
 """
 
+import asyncio
 import json
 import logging
 import os
 import re
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
+import aiohttp
+from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-SMCP_DB_PATH = ROOT_DIR / "smcp_lookup.sqlite3"
-CE_CACHE_PATH = ROOT_DIR / "ce_cache.json"
-LOGO_PICKS_PATH = ROOT_DIR / "logo_picks.json"
+BASE_DIR = Path(__file__).resolve().parent.parent
 
-CDP_KEYS = (
-    "company_name",
-    "fy",
-    "logo",
-    "address",
-    "linkedin",
-    "social_media",
-    "email",
-    "phone",
+SMCP_DB_PATH = BASE_DIR / "smcp_lookup.sqlite3"
+LOGO_PICKS_PATH = BASE_DIR / "logo_picks.json"
+RW_CACHE_PATH = BASE_DIR / "rw_cache.json"
+CE_CACHE_PATH = BASE_DIR / "ce_cache.json"
+DDGS_CANDIDATES_PATH = BASE_DIR / "ddgs_candidates.json"
+SERPER_CANDIDATES_PATH = BASE_DIR / "serper_candidates.json"
+TC_DB_PATH = BASE_DIR / "tc_content.db"
+TC_CACHE_JSON_PATH = BASE_DIR / "tc_content_cache.json"
+
+SMCP_API_URL = "https://platform.tracxn.com/api/4.0/socialmediainternal"
+WRITE_EP = "https://platform.tracxn.com/data/entities/2.0/domain-profile"
+DOMAINS_EP = "https://platform.tracxn.com/api/2.2/domains"
+LOCATIONS_EP = "https://platform.tracxn.com/api/3.0/locations"
+_XREQ_SRC = "https://platform.tracxn.com"
+
+_JSON_CACHE: Dict[str, Any] = {}
+_LOGO_PICKS_BY_DOMAIN: Optional[Dict[str, str]] = None
+_RW_CACHE_BY_LINKEDIN: Optional[Dict[str, Dict[str, Any]]] = None
+_CANDIDATE_LI_BY_DOMAIN: Optional[Dict[str, str]] = None
+_TC_JSON_CACHE: Optional[Dict[str, Any]] = None
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,10}")
+_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+\d{1,3}[\s.\-]?)?(?:\(?\d{2,4}\)?[\s.\-])?\d{3,4}[\s.\-]\d{3,5}(?!\d)"
 )
+_FY_RE = re.compile(
+    r"(?:founded|established|est\.?|incorporated|since)\s*(?:in\s*)?((?:18|19|20)\d{2})\b",
+    re.IGNORECASE,
+)
+_COPY_RANGE_RE = re.compile(r"(?:©|&copy;|copyright)\s*((?:19|20)\d{2})\s*[\-–]\s*(?:20)\d{2}", re.IGNORECASE)
+_LINKEDIN_RE = re.compile(r"https?://(?:[a-z0-9-]+\.)?linkedin\.com/company/[A-Za-z0-9._\-/%]+", re.IGNORECASE)
+_TWITTER_RE = re.compile(r"https?://(?:www\.)?(?:twitter\.com|x\.com)/([A-Za-z0-9_]{1,30})(?:[/?#\"'\s]|$)", re.IGNORECASE)
+_FACEBOOK_RE = re.compile(r"https?://(?:www\.)?facebook\.com/([A-Za-z0-9.\-_]{2,60})(?:[/?#\"'\s]|$)", re.IGNORECASE)
+_INSTAGRAM_RE = re.compile(r"https?://(?:www\.)?instagram\.com/([A-Za-z0-9._]{2,40})(?:[/?#\"'\s]|$)", re.IGNORECASE)
 
-_CE_CACHE: Optional[Dict[str, Any]] = None
-_LOGO_PICKS: Optional[Dict[str, Any]] = None
-
-
-def _load_json_cache(path: Path) -> Dict[str, Any]:
-    if not path.exists():
-        return {}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except Exception as e:
-        logger.debug(f"Could not load {path.name}: {e}")
-        return {}
-
-
-def _get_ce_cache() -> Dict[str, Any]:
-    global _CE_CACHE
-    if _CE_CACHE is None:
-        _CE_CACHE = _load_json_cache(CE_CACHE_PATH)
-    return _CE_CACHE
-
-
-def _get_logo_picks() -> Dict[str, Any]:
-    global _LOGO_PICKS
-    if _LOGO_PICKS is None:
-        _LOGO_PICKS = _load_json_cache(LOGO_PICKS_PATH)
-    return _LOGO_PICKS
+_IGNORED_EMAIL_DOMAINS = (
+    "example.com", "sentry.io", "wixpress.com", "domain.com",
+    "email.com", "yourcompany.com", "test.com", "placeholder.com",
+)
+_IGNORED_EMAIL_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js")
+_IGNORED_SOCIAL_HANDLES = {
+    "share", "sharer", "sharer.php", "intent", "home", "explore", "login",
+    "signup", "p", "reel", "reels", "stories", "watch", "plugins", "tr",
+}
 
 
 def _norm_domain(domain: str) -> str:
-    d = (domain or "").strip().lower()
-    d = d.replace("https://", "").replace("http://", "").split("/")[0].split(":")[0]
-    return d[4:] if d.startswith("www.") else d
+    d = str(domain or "").strip().lower()
+    if d.startswith("https://"):
+        d = d[8:]
+    elif d.startswith("http://"):
+        d = d[7:]
+    d = d.split("/")[0].split(":")[0].strip()
+    if d.startswith("www."):
+        d = d[4:]
+    return d
 
 
-def _lookup_smcp_sqlite(domain: str) -> Dict[str, str]:
-    """Best-effort lookup in smcp_lookup.sqlite3 if present."""
-    if not SMCP_DB_PATH.exists():
+def _norm_linkedin_key(url: str) -> str:
+    s = str(url or "").strip().lower().split("?")[0].rstrip("/")
+    if not s:
+        return ""
+    m = re.search(r"linkedin\.com/company/([^/]+)", s)
+    if m:
+        return f"linkedin.com/company/{m.group(1)}"
+    s = s.replace("https://", "").replace("http://", "")
+    if s.startswith("www."):
+        s = s[4:]
+    return s
+
+
+def _load_json_cache(path: Path) -> Any:
+    key = str(path)
+    if key in _JSON_CACHE:
+        return _JSON_CACHE[key]
+    if path.exists():
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                _JSON_CACHE[key] = data
+                return data
+        except Exception as e:
+            logger.debug(f"Failed loading JSON cache {path.name}: {e}")
+    _JSON_CACHE[key] = {}
+    return {}
+
+
+def _get_ce_cache() -> Dict[str, Any]:
+    raw = _load_json_cache(Path(CE_CACHE_PATH))
+    return raw if isinstance(raw, dict) else {}
+
+
+def _get_logo_picks() -> Dict[str, str]:
+    """
+    Load `logo_picks.json` supporting both:
+      - Row-ID dict: `{"3231": {"domain": "example.com", "url": "https://..."}}`
+      - Direct domain dict: `{"example.com": "https://..."}`
+    Returns mapping `{normalized_domain: logo_url}`.
+    """
+    global _LOGO_PICKS_BY_DOMAIN
+    if _LOGO_PICKS_BY_DOMAIN is not None:
+        return _LOGO_PICKS_BY_DOMAIN
+
+    raw = _load_json_cache(Path(LOGO_PICKS_PATH))
+    idx: Dict[str, str] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(v, dict):
+                dom = _norm_domain(v.get("domain") or k)
+                url = str(v.get("url") or v.get("logo") or "").strip()
+                if dom and url and dom not in idx:
+                    idx[dom] = url
+            elif isinstance(v, str) and v.strip().startswith(("http://", "https://")):
+                dom = _norm_domain(k)
+                if dom and dom not in idx:
+                    idx[dom] = v.strip()
+    elif isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                dom = _norm_domain(item.get("domain") or "")
+                url = str(item.get("url") or item.get("logo") or "").strip()
+                if dom and url and dom not in idx:
+                    idx[dom] = url
+
+    _LOGO_PICKS_BY_DOMAIN = idx
+    return idx
+
+
+def _get_rw_cache_by_linkedin() -> Dict[str, Dict[str, Any]]:
+    global _RW_CACHE_BY_LINKEDIN
+    if _RW_CACHE_BY_LINKEDIN is not None:
+        return _RW_CACHE_BY_LINKEDIN
+
+    raw = _load_json_cache(Path(RW_CACHE_PATH))
+    idx: Dict[str, Dict[str, Any]] = {}
+    if isinstance(raw, dict):
+        for li_url, payload in raw.items():
+            if not isinstance(payload, dict):
+                continue
+            li_k = _norm_linkedin_key(li_url)
+            if li_k:
+                idx[li_k] = payload
+    _RW_CACHE_BY_LINKEDIN = idx
+    return idx
+
+
+def _get_candidate_linkedin_map() -> Dict[str, str]:
+    global _CANDIDATE_LI_BY_DOMAIN
+    if _CANDIDATE_LI_BY_DOMAIN is not None:
+        return _CANDIDATE_LI_BY_DOMAIN
+
+    idx: Dict[str, str] = {}
+    for path_cand in (Path(SERPER_CANDIDATES_PATH), Path(DDGS_CANDIDATES_PATH)):
+        raw = _load_json_cache(path_cand)
+        if isinstance(raw, list):
+            for entry in raw:
+                if isinstance(entry, (list, tuple)) and len(entry) >= 3:
+                    dom = _norm_domain(entry[1])
+                    li = str(entry[2] or "").strip()
+                    if dom and li and "linkedin.com" in li.lower() and dom not in idx:
+                        idx[dom] = li
+        elif isinstance(raw, dict):
+            for k, v in raw.items():
+                dom = _norm_domain(k)
+                li = str(v.get("linkedin") or v.get("url") or v if isinstance(v, (dict, str)) else "").strip()
+                if dom and li and "linkedin.com" in li.lower() and dom not in idx:
+                    idx[dom] = li
+    _CANDIDATE_LI_BY_DOMAIN = idx
+    return idx
+
+
+def _format_hq_country(hq: str, country_code: str) -> str:
+    hq_s = str(hq or "").strip()
+    cc_s = str(country_code or "").strip()
+    if hq_s and cc_s:
+        if cc_s.lower() in hq_s.lower():
+            return hq_s
+        return f"{hq_s}, {cc_s}"
+    return hq_s or cc_s
+
+
+def _clean_fy(raw_val: Any) -> str:
+    s = str(raw_val or "").strip()
+    m = re.search(r"\b((?:18|19|20)\d{2})\b", s)
+    if m:
+        yr = int(m.group(1))
+        if 1850 <= yr <= 2027:
+            return str(yr)
+    return ""
+
+
+def _lookup_smcp_sqlite(domain: str, db_path: Optional[Path] = None) -> Dict[str, str]:
+    """Query `smcp_lookup.sqlite3` including `headquarters` and `country_code`."""
+    db_file = Path(db_path) if db_path else Path(SMCP_DB_PATH)
+    if not db_file.exists():
         return {}
     dom = _norm_domain(domain)
     if not dom:
         return {}
     try:
-        conn = sqlite3.connect(f"file:{SMCP_DB_PATH}?mode=ro", uri=True, timeout=2.0)
+        conn = sqlite3.connect(str(db_file), timeout=5.0)
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
-        cur.execute("SELECT name FROM sqlite_master WHERE type='table' LIMIT 5")
-        tables = [r[0] for r in cur.fetchall()]
-        for tbl in tables:
-            try:
-                cur.execute(f"SELECT * FROM \"{tbl}\" WHERE domain = ? LIMIT 1", (dom,))
+        row = None
+        for cand in (dom, f"www.{dom}"):
+            cur.execute("SELECT * FROM lookup WHERE domain = ? LIMIT 1", (cand,))
+            row = cur.fetchone()
+            if row:
+                break
+        if not row:
+            cur.execute(
+                "SELECT * FROM lookup WHERE website LIKE ? LIMIT 1",
+                (f"%{dom}%",),
+            )
+            row = cur.fetchone()
+        conn.close()
+        if not row:
+            return {}
+        keys = set(row.keys())
+        hq = str(row["headquarters"] if "headquarters" in keys else (row["address"] if "address" in keys else "") or "").strip()
+        cc = str(row["country_code"] if "country_code" in keys else "" or "").strip()
+        return {
+            "company_name": str(row["company_name"] if "company_name" in keys else (row["name"] if "name" in keys else "") or "").strip(),
+            "fy": _clean_fy(row["founded_year"] if "founded_year" in keys else (row["fy"] if "fy" in keys else "")),
+            "logo": str(row["logo_url"] if "logo_url" in keys else (row["logo"] if "logo" in keys else "") or "").strip(),
+            "address": _format_hq_country(hq, cc),
+            "linkedin": str(row["linkedin_url"] if "linkedin_url" in keys else (row["linkedin"] if "linkedin" in keys else "") or "").strip(),
+            "social_media": str(row["social_media"] if "social_media" in keys else "" or "").strip(),
+            "email": str(row["email"] if "email" in keys else "" or "").strip(),
+            "phone": str(row["phone"] if "phone" in keys else "" or "").strip(),
+        }
+    except Exception as e:
+        logger.debug(f"SQLite smcp_lookup query failed for {domain}: {e}")
+        return {}
+
+
+def _lookup_tc_content_db(domain: str, db_path: Optional[Path] = None) -> Tuple[str, str]:
+    """Return `(raw_html, markdown)` from `tc_content.db` (or `tc_content_cache.json`)."""
+    global _TC_JSON_CACHE
+    dom = _norm_domain(domain)
+    if not dom:
+        return "", ""
+
+    db_file = Path(db_path) if db_path else Path(TC_DB_PATH)
+    if db_file.exists():
+        try:
+            conn = sqlite3.connect(str(db_file), timeout=5.0)
+            cur = conn.cursor()
+            for cand in (dom, f"www.{dom}"):
+                cur.execute(
+                    "SELECT html, md FROM tc_content_by_domain WHERE domain = ? LIMIT 1",
+                    (cand,),
+                )
                 row = cur.fetchone()
                 if row:
-                    d = dict(row)
-                    return {
-                        "company_name": str(d.get("company_name") or d.get("name") or ""),
-                        "fy": str(d.get("fy") or d.get("founded_year") or ""),
-                        "logo": str(d.get("logo") or d.get("logo_url") or ""),
-                        "address": str(d.get("address") or d.get("location") or ""),
-                        "linkedin": str(d.get("linkedin") or d.get("linkedin_url") or ""),
-                        "social_media": str(d.get("social_media") or ""),
-                        "email": str(d.get("email") or ""),
-                        "phone": str(d.get("phone") or ""),
-                    }
-            except Exception:
+                    conn.close()
+                    return str(row[0] or ""), str(row[1] or "")
+            conn.close()
+        except Exception as e:
+            logger.debug(f"tc_content.db lookup failed for {domain}: {e}")
+
+    if _TC_JSON_CACHE is None:
+        raw = _load_json_cache(Path(TC_CACHE_JSON_PATH))
+        _TC_JSON_CACHE = raw if isinstance(raw, dict) else {}
+    rec = _TC_JSON_CACHE.get(dom) or _TC_JSON_CACHE.get(f"www.{dom}")
+    if isinstance(rec, dict):
+        return str(rec.get("html") or ""), str(rec.get("md") or "")
+    return "", ""
+
+
+def _valid_email(email: str) -> bool:
+    e = email.strip().lower()
+    if not e or "@" not in e or len(e) > 100:
+        return False
+    if e.endswith(_IGNORED_EMAIL_EXTS):
+        return False
+    dom_part = e.split("@", 1)[1]
+    if any(bad in dom_part for bad in _IGNORED_EMAIL_DOMAINS):
+        return False
+    return True
+
+
+def _format_jsonld_address(addr_obj: Any) -> str:
+    if isinstance(addr_obj, str):
+        return addr_obj.strip()
+    if isinstance(addr_obj, list) and addr_obj:
+        return _format_jsonld_address(addr_obj[0])
+    if isinstance(addr_obj, dict):
+        parts = [
+            str(addr_obj.get(k) or "").strip()
+            for k in ("streetAddress", "addressLocality", "addressRegion", "addressCountry")
+        ]
+        cleaned = [p for p in parts if p]
+        return ", ".join(cleaned)
+    return ""
+
+
+def _clean_social_url(url: str) -> str:
+    u = str(url or "").strip().split("?")[0].split("#")[0].rstrip("/")
+    return u
+
+
+def _extract_social_from_text(blob: str) -> Tuple[str, str]:
+    """Return `(linkedin_url, comma_joined_social_media_urls)` from HTML or text."""
+    linkedin = ""
+    socials: List[str] = []
+    seen_socials = set()
+
+    li_matches = _LINKEDIN_RE.findall(blob)
+    if li_matches:
+        linkedin = _clean_social_url(li_matches[0].rstrip("\"',);>"))
+
+    for rx, base in (
+        (_TWITTER_RE, "https://twitter.com/"),
+        (_FACEBOOK_RE, "https://facebook.com/"),
+        (_INSTAGRAM_RE, "https://instagram.com/"),
+    ):
+        for handle in rx.findall(blob):
+            hl = handle.strip().lower().rstrip("/")
+            if not hl or hl in _IGNORED_SOCIAL_HANDLES or "." in hl:
                 continue
-        conn.close()
+            cand = f"{base}{handle.strip()}"
+            if cand.lower() not in seen_socials:
+                seen_socials.add(cand.lower())
+                socials.append(cand)
+                break
+
+    return linkedin, ", ".join(socials)
+
+
+def extract_html_contacts_and_meta(raw_html: str = "", cleaned_text: str = "", domain: str = "") -> Dict[str, str]:
+    """
+    Deterministically extract Company Data Points from untouched `raw_html`
+    (preserving `<header>`, `<footer>`, `<a href='mailto:/tel:'>`, JSON-LD, meta tags,
+    logos, social handles), falling back to `cleaned_text`.
+    """
+    out = {
+        "company_name": "",
+        "fy": "",
+        "logo": "",
+        "address": "",
+        "linkedin": "",
+        "social_media": "",
+        "email": "",
+        "phone": "",
+    }
+    emails: List[str] = []
+    seen_emails = set()
+    phones: List[str] = []
+    seen_phones = set()
+
+    def _add_email(cand: str):
+        c = cand.strip().rstrip(".,;:)>\"'")
+        cl = c.lower()
+        if _valid_email(c) and cl not in seen_emails:
+            seen_emails.add(cl)
+            emails.append(c)
+
+    def _add_phone(cand: str):
+        c = re.sub(r"\s+", " ", cand.strip())
+        digits = re.sub(r"\D", "", c)
+        if 7 <= len(digits) <= 15 and digits not in seen_phones:
+            seen_phones.add(digits)
+            phones.append(c)
+
+    visible_text_parts: List[str] = []
+    if raw_html and raw_html.strip():
+        try:
+            soup = BeautifulSoup(raw_html, "html.parser")
+
+            # 1. JSON-LD Organization / LocalBusiness schema
+            for ld in soup.find_all("script", attrs={"type": re.compile(r"ld\+json", re.I)}):
+                raw_ld = ld.string or ld.get_text() or ""
+                if not raw_ld.strip():
+                    continue
+                try:
+                    parsed = json.loads(raw_ld)
+                    objs = parsed if isinstance(parsed, list) else (parsed.get("@graph", [parsed]) if isinstance(parsed, dict) else [])
+                    for obj in objs:
+                        if not isinstance(obj, dict):
+                            continue
+                        if not out["company_name"] and obj.get("name"):
+                            out["company_name"] = str(obj["name"]).strip()
+                        if not out["fy"] and obj.get("foundingDate"):
+                            out["fy"] = _clean_fy(obj["foundingDate"])
+                        if not out["logo"] and obj.get("logo"):
+                            lv = obj["logo"]
+                            out["logo"] = str(lv.get("url") if isinstance(lv, dict) else lv).strip()
+                        if not out["address"] and obj.get("address"):
+                            out["address"] = _format_jsonld_address(obj["address"])
+                        if obj.get("email"):
+                            _add_email(str(obj["email"]).replace("mailto:", ""))
+                        if obj.get("telephone"):
+                            _add_phone(str(obj["telephone"]))
+                        same_as = obj.get("sameAs")
+                        if isinstance(same_as, list):
+                            li, sm = _extract_social_from_text(" ".join(str(x) for x in same_as))
+                            if li and not out["linkedin"]:
+                                out["linkedin"] = li
+                            if sm and not out["social_media"]:
+                                out["social_media"] = sm
+                except Exception:
+                    pass
+
+            # 2. Meta tags & <title>
+            og_site = soup.find("meta", attrs={"property": "og:site_name"})
+            if not out["company_name"] and og_site and og_site.get("content"):
+                out["company_name"] = str(og_site["content"]).strip()
+            if not out["company_name"] and soup.title and soup.title.string:
+                t_raw = soup.title.string.strip()
+                t_clean = re.split(r"\s*[\|\-–—:]\s*", t_raw)[0].strip()
+                if 2 <= len(t_clean) <= 80:
+                    out["company_name"] = t_clean
+
+            # 3. Logo discovery (JSON-LD > img with logo in attr > og:image)
+            if not out["logo"]:
+                for img in soup.find_all("img", src=True):
+                    src = str(img.get("src") or "").strip()
+                    if not src or src.startswith("data:"):
+                        continue
+                    meta_sig = " ".join([
+                        src,
+                        str(img.get("alt") or ""),
+                        " ".join(img.get("class") or []) if isinstance(img.get("class"), list) else str(img.get("class") or ""),
+                        str(img.get("id") or ""),
+                    ]).lower()
+                    if "logo" in meta_sig:
+                        out["logo"] = src
+                        break
+            if not out["logo"]:
+                og_img = soup.find("meta", attrs={"property": "og:image"})
+                if og_img and og_img.get("content"):
+                    cand_logo = str(og_img["content"]).strip()
+                    if cand_logo and not cand_logo.startswith("data:"):
+                        out["logo"] = cand_logo
+
+            # 4. Anchor links (mailto:, tel:, social profiles)
+            href_blob_parts: List[str] = []
+            for a_tag in soup.find_all("a", href=True):
+                href = str(a_tag.get("href") or "").strip()
+                low = href.lower()
+                if low.startswith("mailto:"):
+                    _add_email(href[7:].split("?")[0])
+                elif low.startswith("tel:"):
+                    _add_phone(href[4:].split("?")[0])
+                elif any(s in low for s in ("linkedin.com", "twitter.com", "x.com", "facebook.com", "instagram.com")):
+                    href_blob_parts.append(href)
+
+            # 5. <address> tag
+            if not out["address"]:
+                addr_tag = soup.find("address")
+                if addr_tag:
+                    addr_txt = re.sub(r"\s+", " ", addr_tag.get_text(" ", strip=True)).strip()
+                    if 5 <= len(addr_txt) <= 220:
+                        out["address"] = addr_txt
+
+            # 6. Socials from anchor URLs + raw HTML
+            li_a, sm_a = _extract_social_from_text(" ".join(href_blob_parts) + "\n" + raw_html)
+            if li_a and not out["linkedin"]:
+                out["linkedin"] = li_a
+            if sm_a and not out["social_media"]:
+                out["social_media"] = sm_a
+
+            # 7. Strip script/style ONLY after extracting links/JSON-LD so visible contact text is clean
+            for tag in soup(["script", "style", "noscript"]):
+                tag.decompose()
+            vis = soup.get_text(" ", strip=True)
+            if vis:
+                visible_text_parts.append(vis)
+        except Exception as e:
+            logger.debug(f"HTML contact parse failed for {domain}: {e}")
+
+    if cleaned_text and cleaned_text.strip():
+        visible_text_parts.append(cleaned_text.strip())
+
+    combined_text = "\n".join(visible_text_parts)
+    if combined_text:
+        for e in _EMAIL_RE.findall(combined_text)[:10]:
+            _add_email(e)
+        if not phones:
+            for p in _PHONE_RE.findall(combined_text)[:5]:
+                _add_phone(p)
+        if not out["fy"]:
+            m_fy = _FY_RE.search(combined_text) or _COPY_RANGE_RE.search(combined_text)
+            if m_fy:
+                out["fy"] = _clean_fy(m_fy.group(1))
+        if not out["linkedin"] or not out["social_media"]:
+            li_t, sm_t = _extract_social_from_text(combined_text)
+            if li_t and not out["linkedin"]:
+                out["linkedin"] = li_t
+            if sm_t and not out["social_media"]:
+                out["social_media"] = sm_t
+
+    if emails:
+        out["email"] = ", ".join(emails[:3])
+    if phones:
+        out["phone"] = ", ".join(phones[:2])
+    return out
+
+
+async def _lookup_tracxn_smcp_api(
+    session: Optional[aiohttp.ClientSession],
+    domain: str,
+    tr_client: Any = None,
+) -> Dict[str, str]:
+    """Live Tracxn `/api/4.0/socialmediainternal` fallback for missing CDP/LinkedIn fields."""
+    if session is None or os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() != "true":
+        return {}
+    dom = _norm_domain(domain)
+    if not dom:
+        return {}
+
+    token = ""
+    if tr_client is not None:
+        try:
+            if hasattr(tr_client, "_acquire_token"):
+                token = await tr_client._acquire_token()
+            elif hasattr(tr_client, "get_token"):
+                token = tr_client.get_token()
+        except Exception:
+            token = ""
+    if not token:
+        raw_toks = [t.strip() for t in os.getenv("TRACXN_API_TOKENS", "").split(",") if t.strip()]
+        token = raw_toks[0] if raw_toks else os.getenv("TRACXN_API_TOKEN", "").strip()
+    if not token:
+        return {}
+
+    variants = []
+    for proto in ("https://", "http://"):
+        for www in ("", "www."):
+            for slash in ("", "/"):
+                variants.append(f"{proto}{www}{dom}{slash}")
+
+    payload = {
+        "dataset": "search",
+        "filter": {"website": variants},
+        "sortField": [{"sortField": "createdDate", "order": "DESC"}],
+        "from": 0,
+        "size": 10,
+    }
+    headers = {
+        "accessToken": token,
+        "x-request-source": _XREQ_SRC,
+        "Content-Type": "application/json",
+    }
+    try:
+        async with session.post(SMCP_API_URL, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            if resp.status != 200:
+                return {}
+            data = await resp.json()
+            for item in data.get("result") or []:
+                w_dom = _norm_domain(item.get("website") or "")
+                if w_dom == dom:
+                    return {
+                        "company_name": str(item.get("companyName") or "").strip(),
+                        "fy": _clean_fy(item.get("foundedYear") or ""),
+                        "logo": str(item.get("logo") or "").strip(),
+                        "address": _format_hq_country(item.get("headquarters") or "", item.get("countryCode") or ""),
+                        "linkedin": str(item.get("linkedInUrl") or "").strip(),
+                    }
     except Exception as e:
-        logger.debug(f"smcp_lookup.sqlite3 lookup skipped for {dom}: {e}")
+        logger.debug(f"Live SMCP lookup failed for {domain}: {e}")
     return {}
 
 
-async def _lookup_companyenrich(session: Any, domain: str) -> Dict[str, str]:
-    """Query CompanyEnrich API if COMPANYENRICH_API_KEY is configured."""
+async def _lookup_serper_linkedin(
+    session: Optional[aiohttp.ClientSession],
+    domain: str,
+    company_name: str = "",
+) -> str:
+    """Optional live Serper Google Search fallback for LinkedIn company URL."""
+    api_key = os.getenv("SERPER_API_KEY", "").strip()
+    if not api_key or session is None:
+        return ""
+    q = f'site:linkedin.com/company "{_norm_domain(domain)}"'
+    if company_name:
+        q = f'site:linkedin.com/company ("{company_name}" OR "{_norm_domain(domain)}")'
+    try:
+        async with session.post(
+            "https://google.serper.dev/search",
+            headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
+            json={"q": q, "num": 5},
+            timeout=aiohttp.ClientTimeout(total=10),
+        ) as resp:
+            if resp.status != 200:
+                return ""
+            data = await resp.json()
+            for item in data.get("organic") or []:
+                link = str(item.get("link") or "").strip()
+                if "linkedin.com/company/" in link.lower():
+                    return _clean_social_url(link)
+    except Exception:
+        pass
+    return ""
+
+
+async def _lookup_companyenrich(session: Optional[aiohttp.ClientSession], domain: str) -> Dict[str, str]:
     api_key = os.getenv("COMPANYENRICH_API_KEY", "").strip()
     if not api_key or session is None:
         return {}
     dom = _norm_domain(domain)
+    url = f"https://api.companyenrich.com/companies/enrich?domain={dom}"
+    headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
     try:
-        url = f"https://api.companyenrich.com/companies/enrich?domain={dom}"
-        headers = {"Authorization": f"Bearer {api_key}"}
-        async with session.get(url, headers=headers, timeout=10) as resp:
-            if resp.status != 200:
-                return {}
-            data = await resp.json()
-            if not isinstance(data, dict):
-                return {}
-            socials = data.get("socials") or {}
-            loc = data.get("location") or {}
-            addr = ", ".join(p for p in [loc.get("city"), loc.get("state"), loc.get("country")] if p)
-            return {
-                "company_name": str(data.get("name") or ""),
-                "fy": str(data.get("foundedYear") or ""),
-                "logo": str(data.get("logoUrl") or ""),
-                "address": addr,
-                "linkedin": str(socials.get("linkedin_url") or ""),
-                "social_media": ", ".join(
-                    str(v) for k, v in socials.items() if k != "linkedin_url" and v
-                ) if isinstance(socials, dict) else "",
-                "email": "",
-                "phone": "",
-            }
+        async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            if resp.status == 200:
+                d = await resp.json()
+                loc = d.get("location") or {}
+                city = loc.get("city", "")
+                state = loc.get("state", "")
+                country = loc.get("country", "")
+                addr = ", ".join(filter(None, [city, state, country]))
+                socials = d.get("socials") or {}
+                social_urls = []
+                for sk in ("twitter_url", "facebook_url", "instagram_url", "youtube_url"):
+                    sv = str(socials.get(sk) or "").strip()
+                    if sv:
+                        social_urls.append(sv)
+                return {
+                    "company_name": str(d.get("name") or "").strip(),
+                    "fy": _clean_fy(d.get("founded_year") or ""),
+                    "logo": str(d.get("logo_url") or "").strip(),
+                    "address": addr,
+                    "linkedin": str(socials.get("linkedin_url") or "").strip(),
+                    "social_media": ", ".join(social_urls),
+                }
     except Exception as e:
-        logger.debug(f"CompanyEnrich lookup failed for {dom}: {e}")
-        return {}
+        logger.debug(f"CompanyEnrich lookup failed for {domain}: {e}")
+    return {}
 
 
-_NVIDIA_KEY_IDX = 0
-
-
-def _get_dedicated_nvidia_keys() -> list[str]:
-    """Return dedicated NVIDIA_KEY_1..N keys reserved for Company Data Points only."""
-    keys = []
-    for k, v in sorted(os.environ.items()):
-        if re.fullmatch(r"NVIDIA_KEY_\d+", k) and v.strip():
+def _get_dedicated_nvidia_keys() -> List[str]:
+    """Collect dedicated NVIDIA_KEY_1..N keys for Company Data Points."""
+    keys: List[str] = []
+    for k, v in os.environ.items():
+        if k.startswith("NVIDIA_KEY_") and v.strip():
             keys.append(v.strip())
-    return keys
+
+    def _key_sort(env_name: str) -> int:
+        try:
+            return int(env_name.split("_")[-1])
+        except Exception:
+            return 999
+
+    env_names = sorted([k for k in os.environ if k.startswith("NVIDIA_KEY_") and os.environ[k].strip()], key=_key_sort)
+    ordered = [os.environ[k].strip() for k in env_names]
+    return list(dict.fromkeys(ordered or keys))
 
 
-async def _call_dedicated_nvidia_nim(session: Any, prompt: str, max_tokens: int = 512) -> str:
-    """Call NVIDIA NIM using the dedicated NVIDIA_KEY_* pool (never touches NIM_API_KEY_*)."""
-    global _NVIDIA_KEY_IDX
+async def _call_dedicated_nvidia_nim(
+    session: Optional[aiohttp.ClientSession],
+    prompt: str,
+    max_tokens: int = 512,
+) -> str:
+    """Call NVIDIA NIM using dedicated `NVIDIA_KEY_1..27`, rotating across keys on error."""
     keys = _get_dedicated_nvidia_keys()
     if not keys or session is None:
         return ""
-    key = keys[_NVIDIA_KEY_IDX % len(keys)]
-    _NVIDIA_KEY_IDX += 1
-    url = "https://integrate.api.nvidia.com/v1/chat/completions"
-    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-    payload = {
-        "model": os.getenv("CPT_NIM_MODEL", "meta/llama-3.3-70b-instruct"),
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.0,
-        "max_tokens": max_tokens,
-    }
-    try:
-        async with session.post(url, headers=headers, json=payload, timeout=20) as resp:
-            if resp.status != 200:
-                return ""
-            data = await resp.json()
-            return str(data["choices"][0]["message"]["content"] or "")
-    except Exception as e:
-        logger.debug(f"Dedicated NVIDIA_KEY_* NIM call failed: {e}")
-        return ""
+    model = os.getenv("NVIDIA_SD_LD_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b").strip()
+    endpoint = os.getenv("NVIDIA_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions").strip()
+
+    max_attempts = min(len(keys), 6)
+    start_idx = abs(hash(prompt[:64])) % len(keys)
+    for offset in range(max_attempts):
+        api_key = keys[(start_idx + offset) % len(keys)]
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": "Return strict JSON only. Leave unknown fields as empty string \"\"."},
+                {"role": "user", "content": prompt},
+            ],
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "stream": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        try:
+            async with session.post(endpoint, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    choices = data.get("choices", [])
+                    if choices:
+                        msg = choices[0].get("message", {})
+                        txt = str(msg.get("content") or "").strip()
+                        if txt:
+                            return txt
+                elif resp.status in (401, 403, 429) or resp.status >= 500:
+                    continue
+        except Exception:
+            continue
+    return ""
+
+
+def _merge_cdp(target: Dict[str, str], source: Dict[str, Any]) -> None:
+    for k in target:
+        if not target[k] and source.get(k):
+            val = str(source[k]).strip()
+            if val and val.lower() not in ("null", "none", "n/a", "na", "-"):
+                target[k] = val
+
+
+def compute_cdp_needs_manual(cdp_data: Dict[str, Any]) -> bool:
+    """
+    Company Data Points manual curation gate:
+      Requires manual work if Company Name is missing OR >=2 of (FY, Address, LinkedIn) are missing.
+    """
+    name_ok = bool(str((cdp_data or {}).get("company_name") or "").strip())
+    if not name_ok:
+        return True
+    missing_core = sum(
+        1 for k in ("fy", "address", "linkedin") if not str((cdp_data or {}).get(k) or "").strip()
+    )
+    return missing_core >= 2
 
 
 async def extract_company_data_points(
-    session: Any,
+    session: Optional[aiohttp.ClientSession],
     domain: str,
-    scraped_text: str = "",
-    nim_caller: Any = None,
+    cleaned_text: str = "",
+    raw_html: str = "",
+    tr_client: Any = None,
 ) -> Dict[str, str]:
     """
-    Populate Company Data Points (AB..AI) using:
-    1. smcp_lookup.sqlite3 + ce_cache.json + logo_picks.json
-    2. CompanyEnrich API (for missing fields)
-    3. LLM fallback (via nim_caller) on scraped_text for any remaining fields
+    Extract all 8 Company Data Points (Cols AB..AI) via local DB/cache lookups,
+    untouched raw HTML contact/meta extraction, optional live APIs, and NIM fallback.
     """
-    result: Dict[str, str] = {k: "" for k in CDP_KEYS}
+    result = {
+        "company_name": "",
+        "fy": "",
+        "logo": "",
+        "address": "",
+        "linkedin": "",
+        "social_media": "",
+        "email": "",
+        "phone": "",
+    }
     dom = _norm_domain(domain)
     if not dom:
         return result
 
-    # 1. Local SQLite & JSON caches
-    for src in (_lookup_smcp_sqlite(dom),):
-        for k in CDP_KEYS:
-            if not result[k] and src.get(k):
-                result[k] = str(src[k]).strip()
+    # 1. Local SQLite (`smcp_lookup.sqlite3`)
+    _merge_cdp(result, _lookup_smcp_sqlite(dom))
 
-    ce_entry = _get_ce_cache().get(dom)
-    if isinstance(ce_entry, dict):
-        for k in CDP_KEYS:
-            if not result[k] and ce_entry.get(k):
-                result[k] = str(ce_entry[k]).strip()
+    # 2. `logo_picks.json` (domain-indexed)
+    if not result["logo"]:
+        lp = _get_logo_picks().get(dom, "")
+        if lp:
+            result["logo"] = lp
 
-    logo_entry = _get_logo_picks().get(dom)
-    if not result["logo"] and isinstance(logo_entry, str) and logo_entry.strip():
-        result["logo"] = logo_entry.strip()
+    # 3. `ce_cache.json`
+    ce_cache = _get_ce_cache()
+    ce_hit = ce_cache.get(dom) or ce_cache.get(f"www.{dom}")
+    if isinstance(ce_hit, dict):
+        _merge_cdp(result, {
+            "company_name": ce_hit.get("name") or ce_hit.get("company_name") or "",
+            "fy": _clean_fy(ce_hit.get("founded_year") or ce_hit.get("fy") or ""),
+            "logo": ce_hit.get("logo_url") or ce_hit.get("logo") or "",
+            "address": ce_hit.get("address") or ce_hit.get("headquarters") or "",
+            "linkedin": ce_hit.get("linkedin_url") or ce_hit.get("linkedin") or "",
+            "social_media": ce_hit.get("social_media") or "",
+            "email": ce_hit.get("email") or "",
+            "phone": ce_hit.get("phone") or "",
+        })
 
-    # 2. CompanyEnrich API if key fields still missing
-    if not result["company_name"] or not result["linkedin"] or not result["fy"]:
+    # 4. Candidate LinkedIn maps (`serper_candidates.json`, `ddgs_candidates.json`)
+    if not result["linkedin"]:
+        cand_li = _get_candidate_linkedin_map().get(dom, "")
+        if cand_li:
+            result["linkedin"] = cand_li
+
+    # 5. Hydrate from untouched `raw_html` first, else `tc_content.db` (`html` / `md`) + `cleaned_text`
+    effective_html = str(raw_html or "")
+    effective_text = str(cleaned_text or "")
+    if not effective_html:
+        db_html, db_md = _lookup_tc_content_db(dom)
+        effective_html = db_html or ""
+        if not effective_text and db_md:
+            effective_text = db_md
+
+    html_meta = extract_html_contacts_and_meta(
+        raw_html=effective_html,
+        cleaned_text=effective_text,
+        domain=dom,
+    )
+    _merge_cdp(result, html_meta)
+
+    # 6. Live `/api/4.0/socialmediainternal` if core fields remain incomplete
+    if session is not None and any(not result[k] for k in ("company_name", "fy", "address", "linkedin", "logo")):
+        smcp_live = await _lookup_tracxn_smcp_api(session, dom, tr_client=tr_client)
+        _merge_cdp(result, smcp_live)
+
+    # 7. Enrich missing core fields via `rw_cache.json` keyed by LinkedIn URL
+    if result["linkedin"]:
+        rw_rec = _get_rw_cache_by_linkedin().get(_norm_linkedin_key(result["linkedin"]))
+        if isinstance(rw_rec, dict):
+            _merge_cdp(result, {
+                "company_name": rw_rec.get("name") or rw_rec.get("company_name") or "",
+                "fy": _clean_fy(rw_rec.get("fy") or rw_rec.get("founded_year") or ""),
+                "logo": rw_rec.get("logo") or rw_rec.get("logo_url") or "",
+                "address": rw_rec.get("location") or rw_rec.get("address") or "",
+            })
+
+    # 8. Optional Serper search for missing LinkedIn
+    if not result["linkedin"] and session is not None:
+        serper_li = await _lookup_serper_linkedin(session, dom, result["company_name"])
+        if serper_li:
+            result["linkedin"] = serper_li
+
+    # 9. Optional CompanyEnrich live API
+    if any(not result[k] for k in ("company_name", "fy", "address", "linkedin", "logo")):
         ce_live = await _lookup_companyenrich(session, dom)
-        for k in CDP_KEYS:
-            if not result[k] and ce_live.get(k):
-                result[k] = str(ce_live[k]).strip()
+        _merge_cdp(result, ce_live)
 
-    # 3. LLM fallback on scraped website text using dedicated NVIDIA_KEY_* pool
-    missing = [k for k in CDP_KEYS if not result[k]]
-    caller = nim_caller or _call_dedicated_nvidia_nim
-    if missing and scraped_text and len(scraped_text.strip()) >= 50:
-        prompt = (
-            f"Extract company data points for {dom} from the website text below. "
-            f"Return ONLY valid JSON with keys: {', '.join(missing)}. "
-            "Use empty string '' if not found.\n\n"
-            f"Website text:\n{scraped_text[:6000]}"
-        )
+    # 10. Dedicated NVIDIA NIM (NVIDIA_KEY_1..27) LLM fallback on remaining empty fields
+    missing = [k for k, v in result.items() if not v]
+    llm_input = effective_text or ""
+    if not llm_input and effective_html:
         try:
-            raw = await caller(session, prompt, max_tokens=512)
-            if raw:
-                m = re.search(r"\{[\s\S]*\}", raw)
-                if m:
-                    parsed = json.loads(m.group(0))
-                    for k in missing:
-                        val = parsed.get(k, "")
-                        if val and not result[k]:
-                            result[k] = str(val).strip()
-        except Exception as e:
-            logger.debug(f"LLM CDP fallback failed for {dom}: {e}")
+            llm_input = BeautifulSoup(effective_html, "html.parser").get_text(" ", strip=True)
+        except Exception:
+            llm_input = ""
+    if missing and llm_input and len(llm_input.strip()) >= 50 and session is not None:
+        prompt = (
+            f"Extract the following Company Data Points for domain `{dom}` ONLY if explicitly present in the website text below. "
+            f"Missing fields requested: {', '.join(missing)}.\n"
+            "Return strict JSON object with keys from the requested fields (values strings, empty string \"\" if not found).\n"
+            f"Text:\n{llm_input[:6000]}"
+        )
+        llm_raw = await _call_dedicated_nvidia_nim(session, prompt, max_tokens=512)
+        if llm_raw:
+            try:
+                m_json = re.search(r"\{.*\}", llm_raw, re.DOTALL)
+                if m_json:
+                    parsed = json.loads(m_json.group(0))
+                    if isinstance(parsed, dict):
+                        if parsed.get("fy"):
+                            parsed["fy"] = _clean_fy(parsed["fy"])
+                        _merge_cdp(result, parsed)
+            except Exception as e:
+                logger.debug(f"Failed parsing NIM CDP JSON for {dom}: {e}")
 
     return result
+
+
+async def _resolve_location_id(
+    session: aiohttp.ClientSession,
+    address: str,
+    token: str,
+) -> Optional[str]:
+    """Query Tracxn `/api/3.0/locations` for a companyLocation ID."""
+    if not address or not token:
+        return None
+    parts = [p.strip() for p in re.split(r"\s*[-,]\s*", address) if p.strip()]
+    if not parts:
+        return None
+    for cand_name in (parts[0], parts[-1]):
+        try:
+            async with session.post(
+                LOCATIONS_EP,
+                json={"filter": {"name": cand_name}},
+                headers={
+                    "accessToken": token,
+                    "cache-control": "no-cache",
+                    "X-Request-Source": _XREQ_SRC,
+                },
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as resp:
+                if resp.status != 200:
+                    continue
+                data = await resp.json()
+                entries = data.get("result") or []
+                if entries and isinstance(entries[0], dict) and entries[0].get("id"):
+                    return str(entries[0]["id"])
+        except Exception:
+            continue
+    return None
+
+
+async def _ensure_not_public(
+    session: aiohttp.ClientSession,
+    domain: str,
+    domain_profile_id: str,
+) -> bool:
+    """
+    Safety guard from console_write_api.py: if Tracxn stage is 'Public' and
+    PUBLIC_REMOVAL_TOKEN is configured, flip isPublic=False before updating profile.
+    """
+    pub_tok = os.getenv("PUBLIC_REMOVAL_TOKEN", "").strip()
+    read_tok = os.getenv("TRACXN_API_TOKEN", "").strip() or pub_tok
+    if not read_tok:
+        return True
+    try:
+        async with session.post(
+            DOMAINS_EP,
+            json={"dataset": "internal", "filter": {"domain": [_norm_domain(domain)]}, "size": 5},
+            headers={"accessToken": read_tok, "cache-control": "no-cache", "X-Request-Source": _XREQ_SRC},
+            timeout=aiohttp.ClientTimeout(total=15),
+        ) as resp:
+            if resp.status != 200:
+                return True
+            body = await resp.json()
+            for item in body.get("result") or []:
+                if _norm_domain(item.get("domain") or "") == _norm_domain(domain):
+                    if (item.get("stage") or "") == "Public":
+                        if not pub_tok:
+                            logger.warning(f"Domain {domain} is stage Public and PUBLIC_REMOVAL_TOKEN is unset; skipping PUT.")
+                            return False
+                        async with session.put(
+                            WRITE_EP,
+                            json={"id": domain_profile_id, "isPublic": {"value": False}},
+                            headers={"accessToken": pub_tok, "cache-control": "no-cache", "X-Request-Source": _XREQ_SRC},
+                            timeout=aiohttp.ClientTimeout(total=20),
+                        ) as put_r:
+                            return put_r.status == 200 or "Successfully updated" in (await put_r.text())
+    except Exception as e:
+        logger.debug(f"Public stage check skipped for {domain}: {e}")
+    return True
+
+
+def _split_social_handles(social_media: str) -> Tuple[str, str]:
+    """Split comma-separated social URLs into (twitterHandle, facebookHandle)."""
+    tw, fb = "", ""
+    for item in str(social_media or "").split(","):
+        u = item.strip()
+        low = u.lower()
+        if not tw and ("twitter.com/" in low or "x.com/" in low):
+            tw = u
+        elif not fb and "facebook.com/" in low:
+            fb = u
+    return tw, fb
+
+
+async def execute_cpt_write_api(
+    session: Optional[aiohttp.ClientSession],
+    domain: str,
+    domain_profile_id: str,
+    cdp_data: Dict[str, Any],
+    publish_eligible: bool = False,
+    hashtags: Optional[List[str]] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """
+    Write Company Data Points (AB..AI) to Tracxn `PUT /data/entities/2.0/domain-profile`
+    regardless of Curation completion. Sets `status="PUBLISHED"` ONLY when
+    `publish_eligible=True` (`Col X, Y, Z, AA` all completed).
+    """
+    if not domain or not domain_profile_id:
+        return {"ok": False, "status": "MISSING_ID"}
+    if not dry_run and os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() != "true":
+        return {"ok": False, "status": "DISABLED"}
+
+    token = (
+        os.getenv("CPT_WRITE_TOKEN", "").strip()
+        or os.getenv("TRACXN_WRITE_TOKEN", "").strip()
+        or os.getenv("TRACXN_API_TOKEN", "").strip()
+    )
+    if not token and not dry_run:
+        return {"ok": False, "status": "MISSING_TOKEN"}
+
+    tw, fb = _split_social_handles(str(cdp_data.get("social_media") or ""))
+    emails = [e.strip() for e in str(cdp_data.get("email") or "").split(",") if e.strip()]
+    phones = [p.strip() for p in str(cdp_data.get("phone") or "").split(",") if p.strip()]
+    fy_val = _clean_fy(cdp_data.get("fy") or "")
+
+    hm: Dict[str, Any] = {
+        "id": str(domain_profile_id).strip(),
+        "domain": {"value": _norm_domain(domain)},
+        "companyName": {"value": str(cdp_data.get("company_name") or "").strip() or None},
+        "foundedYear": {"value": fy_val or None},
+        "twitterHandle": {"value": tw or None},
+        "linkedInHandle": {"value": str(cdp_data.get("linkedin") or "").strip() or None},
+        "facebookHandle": {"value": fb or None},
+        "domainEmailList": {"value": {"others": emails or None}},
+        "domainPhoneList": {"value": phones or None},
+    }
+    logo_val = str(cdp_data.get("logo") or "").strip()
+    if logo_val:
+        hm["companyLogo"] = {"value": logo_val}
+
+    if session is not None and not dry_run and cdp_data.get("address") and token:
+        loc_id = await _resolve_location_id(session, str(cdp_data["address"]), token)
+        if loc_id:
+            hm["companyLocation"] = {"value": [{"id": loc_id}]}
+
+    if hashtags:
+        clean_tags = [str(t).strip() for t in hashtags if str(t).strip()]
+        if clean_tags:
+            hm["keywords"] = {"value": {"HASHTAGS": clean_tags}}
+
+    if publish_eligible:
+        hm["status"] = {"value": "PUBLISHED"}
+
+    if dry_run:
+        return {"ok": True, "status": "DRY_RUN", "payload": hm}
+
+    if session is None:
+        return {"ok": False, "status": "NO_SESSION"}
+
+    can_write = await _ensure_not_public(session, domain, domain_profile_id)
+    if not can_write:
+        return {"ok": False, "status": "BLOCKED_PUBLIC"}
+
+    try:
+        async with session.put(
+            WRITE_EP,
+            json=hm,
+            headers={"X-Request-Source": _XREQ_SRC, "accessToken": token, "cache-control": "no-cache"},
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as resp:
+            txt = await resp.text()
+            if resp.status == 200 or "Successfully updated" in txt:
+                return {"ok": True, "status": "PUBLISHED" if publish_eligible else "UPDATED", "payload": hm}
+            return {"ok": False, "status": f"HTTP_{resp.status}", "error": txt[:200], "payload": hm}
+    except Exception as e:
+        return {"ok": False, "status": "ERROR", "error": str(e)[:200], "payload": hm}

@@ -151,8 +151,19 @@ def clean_tc_markdown(text: str) -> str:
 # ===============================================
 
 WF_NOISE_CLASSES = re.compile(
-    r'(?:header|footer|navbar|nav-menu|cookie|consent|banner|popup|modal|testimonial|reviews?|social-share|sidebar|widget|cart-drawer|newsletter)',
-    re.IGNORECASE
+    r"(?:^|[\s_-])(?:cookie(?:s|[-_]?banner|[-_]?consent|[-_]?notice|[-_]?popup)?|gdpr|consent[-_]?banner|promo[-_]?banner|navbar|nav[-_]?menu|mobile[-_]?menu|cart[-_]?drawer|social[-_]?share|sidebar|widget[-_]?area|site[-_]?footer|page[-_]?footer|newsletter|subscribe|advertisement|ad[-_]?slot|popup[-_]?modal)(?:$|[\s_-])",
+    re.IGNORECASE,
+)
+
+_SAFE_CONTENT_CLASS_TOKENS = (
+    "elementor-widget",
+    "hero-banner",
+    "page-header",
+    "entry-content",
+    "site-content",
+    "main-content",
+    "article-body",
+    "page-content",
 )
 
 RE_WF_SPINNERS = re.compile(r'(?:Cargando|Loading)\s*\d{1,3}%', re.IGNORECASE)
@@ -165,21 +176,82 @@ RE_WF_CART = re.compile(
     re.IGNORECASE
 )
 
+
+def extract_head_metadata_text(soup: BeautifulSoup) -> str:
+    """Extract title, meta descriptions, and JSON-LD company descriptions as fallback text."""
+    parts = []
+    try:
+        if soup.title and soup.title.string:
+            t = soup.title.string.strip()
+            if t:
+                parts.append(t)
+        for attr_key, attr_val in (
+            ("name", "description"),
+            ("property", "og:description"),
+            ("name", "twitter:description"),
+        ):
+            tag = soup.find("meta", attrs={attr_key: attr_val})
+            if tag and tag.get("content"):
+                parts.append(str(tag["content"]).strip())
+        for ld_tag in soup.find_all("script", attrs={"type": "application/ld+json"}):
+            raw_ld = ld_tag.string or ld_tag.get_text() or ""
+            if raw_ld and '"description"' in raw_ld.lower():
+                import json as _json
+                try:
+                    obj = _json.loads(raw_ld)
+                    objs = obj if isinstance(obj, list) else [obj]
+                    for item in objs:
+                        if isinstance(item, dict):
+                            for k in ("name", "description"):
+                                v = item.get(k)
+                                if isinstance(v, str) and v.strip():
+                                    parts.append(v.strip())
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    # Deduplicate preserving order
+    seen = set()
+    uniq = []
+    for p in parts:
+        pl = p.lower()
+        if pl not in seen and len(p) > 2:
+            seen.add(pl)
+            uniq.append(p)
+    return " ".join(uniq)
+
+
 def clean_waterfall_html_dom(soup: BeautifulSoup) -> None:
     """
     In-place decomposition of boilerplate DOM elements in Waterfall Scraper HTML.
-    Removes semantic noise tags and non-semantic noise containers (by class/id/role).
-    Protects semantic content containers (<main>, <article>, <body>).
+    Removes semantic noise tags and non-semantic noise containers (by class/id/role)
+    while preserving Elementor/hero content blocks and <main>/<article>/<body>.
     """
-    # 1. Semantic noise tags
+    # 1. Semantic noise tags (intentionally removed ONLY on cleaned copy for SD/LD,
+    #    while untouched raw_html is retained separately for Company Data Points extraction)
     for tag in soup(["script", "style", "noscript", "header", "footer", "nav", "svg", "canvas", "form", "iframe", "video", "audio"]):
         tag.decompose()
 
     # 2. Noise containers by class and id
-    noise_elements = soup.find_all(attrs={"class": WF_NOISE_CLASSES}) + soup.find_all(attrs={"id": WF_NOISE_CLASSES})
+    noise_elements = []
+    for el in soup.find_all(True):
+        if el.name in ("main", "article", "body", "html"):
+            continue
+        classes = " ".join(el.get("class") or []) if isinstance(el.get("class"), list) else str(el.get("class") or "")
+        el_id = str(el.get("id") or "")
+        combined = f"{classes} {el_id}".strip()
+        if not combined:
+            continue
+        low = combined.lower()
+        if any(safe_tok in low for safe_tok in _SAFE_CONTENT_CLASS_TOKENS):
+            continue
+        if WF_NOISE_CLASSES.search(combined):
+            noise_elements.append(el)
     for el in noise_elements:
-        if el and el.name not in ("main", "article", "body", "html"):
+        try:
             el.decompose()
+        except Exception:
+            pass
 
 def clean_waterfall_text(text: str) -> str:
     """Post-extraction text filtering for Waterfall Scraper output."""

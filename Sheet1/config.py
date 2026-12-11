@@ -43,13 +43,24 @@ class Settings:
     BATCH_SIZE: int = int(os.getenv("BATCH_SIZE", "100"))
 
     # Nvidia NIM Configuration
-    Nvidia_Base_Model: str = os.getenv("NVIDIA_BASE_MODEL", "nvidia/nemotron-3.5-bolt-e4b")
-    Nvidia_IF_Model: str = os.getenv("NVIDIA_IF_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")
-    Nvidia_Feed_Model: str = os.getenv("NVIDIA_Feed_MODEL", os.getenv("NVIDIA_FEED_MODEL", "")).strip()
-    Nvidia_Endpoint: str = os.getenv("NVIDIA_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions")
-    NIM_API_KEYS: List[str] = field(default_factory=lambda: [
-        k.strip() for k in os.getenv("NIM_API_KEYS", "").split(",") if k.strip()
-    ])
+    Nvidia_Base_Model: str = os.getenv(
+        "NVIDIA_SD_LD_MODEL",
+        os.getenv("NVIDIA_BASE_MODEL", "nvidia/nemotron-3.5-bolt-e4b"),
+    ).strip()
+    Nvidia_IF_Model: str = os.getenv("NVIDIA_IF_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b").strip()
+    Nvidia_Feed_Model: str = (
+        os.getenv("NVIDIA_FEED_GENERATION_MODEL")
+        or os.getenv("NVIDIA_FEED_MODEL")
+        or os.getenv("NVIDIA_Feed_MODEL")
+        or ""
+    ).strip()
+    Nvidia_Endpoint: str = os.getenv("NVIDIA_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions").strip()
+    NIM_API_KEYS: List[str] = field(default_factory=lambda: list(dict.fromkeys([
+        k.strip()
+        for env_name in ("NIM_API_KEYS", "NIM_SD_LD_API_KEYS", "NIM_IF_API_KEYS", "NIM_FEED_API_KEYS")
+        for k in os.getenv(env_name, "").split(",")
+        if k.strip()
+    ])))
 
     # Review tags
     To_Review_TAG_NAME: str = "bu_llm_domainformanualreview"

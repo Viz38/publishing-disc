@@ -21,7 +21,34 @@ load_dotenv(os.path.join(BASE_DIR, ".env"))
 from common.key_manager import TracxnKeyManager
 from common.gsheet_circuit_breaker import is_csv_only_mode, set_csv_only_mode, is_doc_too_large_error
 from common.domain_filter_validator import is_domain_leaked, batch_validate_domains
-from common.daily_lifecycle import get_effective_budget, classify_filter_category
+def classify_filter_category(
+    filter_group_name: str = "",
+    filter_name: str = "",
+    payload_str: str = "",
+) -> str:
+    fg_lower = (filter_group_name or "").lower()
+    text = f"{filter_group_name} {filter_name} {payload_str}".lower()
+    if "bu_llm_brightdata_set3" in text or "set 3" in text or "set3" in text or "fy25 & fy24" in text:
+        return "bright_data_set3"
+    elif (
+        "unpublished domains - product" in fg_lower
+        or "unpublished domains" in text
+        or "domaindbwli" in text
+        or "usage" in text
+        or "product - cf" in text
+    ):
+        return "usage_based"
+    return "others"
+
+
+def get_effective_budget(
+    base_budget: float,
+    target_date=None,
+    filter_group_name: str = "",
+    filter_name: str = "",
+    payload_str: str = "",
+) -> float:
+    return base_budget
 from common.dynamic_domain_fetcher import DynamicDomainFetcher
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -235,64 +262,6 @@ class TracxnDomainIngestor:
         row[2] = profile_id     # Col C: Domain Profile ID
         row[3] = platform_link  # Col D: Platform link
         return row
-        row[13] = ", ".join(hash_tags) if isinstance(hash_tags, list) else str(hash_tags or "-")
-
-        # PS2 Variable and Score
-        ps_list = company.get("publishabilityScoreList", []) or []
-        if ps_list and isinstance(ps_list, list) and len(ps_list) > 0:
-            vars_list = ps_list[0].get("variables", []) or []
-            if vars_list and len(vars_list) > 0:
-                row[14] = vars_list[0].get("source", {}).get("variableName", "")
-                row[15] = str(vars_list[0].get("score", ""))
-
-        # Tracxn Platform (Descriptions + Titles + Headings)
-        wk = company.get("websiteKeywords", {}).get("homePage", {}) or {}
-        head = wk.get("head", {}) or {}
-        body = wk.get("body", {}) or {}
-
-        title = head.get("title", {}).get("currentValue", "")
-        h1_list = body.get("h1", {}).get("value", []) or []
-        h2_list = body.get("h2", {}).get("value", []) or []
-        desc_list = head.get("description", {}).get("value", []) or []
-
-        desc_info = (
-            f"Title :- {title}\n"
-            f"Heading 1 :- {', '.join(h1_list) if isinstance(h1_list, list) else str(h1_list)}\n"
-            f"Heading 2 :- {', '.join(h2_list) if isinstance(h2_list, list) else str(h2_list)}\n"
-            f"Description :- {', '.join(desc_list) if isinstance(desc_list, list) else str(desc_list)}"
-        )
-        row[16] = desc_info
-
-        # Col 18 (R): Database Added Time
-        row[17] = added_time_str
-
-        # Check if hashtags contain bu_llm_sr_incorrectprediction
-        raw_tags = []
-        if isinstance(hash_tags, list):
-            raw_tags.extend(str(t).strip().lower() for t in hash_tags)
-        elif isinstance(hash_tags, str):
-            raw_tags.extend(t.strip().lower() for t in hash_tags.split(","))
-        c_ht = company.get("hashTags", [])
-        if isinstance(c_ht, list):
-            raw_tags.extend(str(t).strip().lower() for t in c_ht)
-        elif isinstance(c_ht, str):
-            raw_tags.extend(t.strip().lower() for t in c_ht.split(","))
-
-        if any("bu_llm_sr_incorrectprediction" in t for t in raw_tags):
-            detailed_desc = str(company.get("detailedDescription") or "").strip()
-            if detailed_desc and len(detailed_desc) > 10:
-                ld_summary = detailed_desc if detailed_desc.startswith("Domain URL :") else f"Domain URL : {domain}\n\nCompany Description: \n{detailed_desc}"
-                row[20] = "DONE"
-                row[21] = ""
-                row[23] = "SUCCESS"
-                row[29] = "Raw Data Appended - csv only"
-                row[34] = "SUCCESS"
-                row[35] = ld_summary
-            # If detailedDescription is absent/empty, do NOT bypass scraping/summarization!
-            # Domain proceeds through normal flow (live scraping via TC/Waterfall + NIM 70B summarization).
-
-        # Cols 19-57 remain empty strings for downstream processing (unless bypassed above)
-        return row
 
     def repopulate_clean_domains(
         self,
@@ -458,7 +427,115 @@ class TracxnDomainIngestor:
 
         return clean_rows
 
-    def ingest_domains_for_sheet(self, sheet_cfg: Dict[str, Any], clear_first: bool = True, fleet_seen: Optional[Set[str]] = None) -> int:
+    @staticmethod
+    def _clean_ticket_domain(raw_dom: str) -> str:
+        d = (raw_dom or "").strip().lower()
+        d = d.replace("https://", "").replace("http://", "").split("/")[0].split(":")[0].strip()
+        if d.startswith("www."):
+            d = d[4:]
+        return d
+
+    @staticmethod
+    def _open_ticket_worksheet(sh: Any, tsid: str, is_secondary: bool, secondary_gid: int = 1281303344) -> Any:
+        """Open Tracking Sheet (TS1 index 0) or TS2 `DB` tab (gid=1281303344, never `DB_old`)."""
+        if is_secondary:
+            if hasattr(sh, "get_worksheet_by_id"):
+                try:
+                    return sh.get_worksheet_by_id(secondary_gid)
+                except Exception:
+                    pass
+            try:
+                return sh.worksheet("DB")
+            except Exception:
+                pass
+        return sh.get_worksheet(0)
+
+    def _collect_ticket_maps(
+        self,
+        extra_sheet_id: str,
+        secondary_ticket_sheet_id: str,
+        s_name: str,
+        refresh_fn: Any,
+        secondary_gid: int = 1281303344,
+    ) -> Tuple[Dict[str, str], List[Tuple[str, str, str, str]]]:
+        """
+        Load Ticket IDs across ALL rows in TS1 and TS2 (`DB` gid=1281303344),
+        preferring blank Col Q rows when duplicates exist. Collect extra_open_rows
+        strictly from TS1 open rows with valid Domain Profile IDs.
+        """
+        ticket_sheet_ids: List[str] = []
+        for tsid in (extra_sheet_id, secondary_ticket_sheet_id):
+            if tsid and tsid not in ticket_sheet_ids:
+                ticket_sheet_ids.append(tsid)
+
+        ticket_map: Dict[str, str] = {}
+        ticket_is_open: Dict[str, bool] = {}
+        extra_open_rows: List[Tuple[str, str, str, str]] = []
+        extra_open_seen: Set[str] = set()
+
+        for tsid in ticket_sheet_ids:
+            is_ts1 = (tsid == extra_sheet_id)
+            is_secondary = (tsid == secondary_ticket_sheet_id and not is_ts1)
+            try:
+                logger.info(f"[{s_name}] Pre-fetching tickets from {tsid}...")
+                extra_sh = retry_call(
+                    lambda sid=tsid: self.gc.open_by_key(sid),
+                    max_retries=3,
+                    delay=2,
+                    on_rate_limit=refresh_fn,
+                )
+                extra_ws = self._open_ticket_worksheet(extra_sh, tsid, is_secondary=is_secondary, secondary_gid=secondary_gid)
+                extra_rows = retry_call(
+                    lambda ws=extra_ws: ws.get_all_values(),
+                    max_retries=3,
+                    delay=2,
+                    on_rate_limit=refresh_fn,
+                ) or []
+                for er in extra_rows[1:]:
+                    if not er or len(er) <= 2:
+                        continue
+                    dom_norm = self._clean_ticket_domain(er[2] if len(er) > 2 else "")
+                    if not dom_norm or "tracxn.com" in dom_norm or "." not in dom_norm:
+                        continue
+                    col_q = str(er[16] if len(er) > 16 else "").strip()
+                    is_open = not col_q
+                    ticket_id = str(er[0] or "").strip()
+                    if ticket_id:
+                        prev_open = ticket_is_open.get(dom_norm)
+                        # Always prefer open ticket; otherwise keep/update with latest matching ticket
+                        if dom_norm not in ticket_map or (is_open and not prev_open) or (is_open == prev_open):
+                            ticket_map[dom_norm] = ticket_id
+                            ticket_is_open[dom_norm] = is_open
+
+                    # Only ingest open unassigned extra domains from TS1 (never TS2 historical DB)
+                    if is_ts1 and is_open and dom_norm not in extra_open_seen:
+                        profile_id = str(er[3] if len(er) > 3 else "").strip()
+                        if (
+                            not profile_id
+                            or " " in profile_id
+                            or len(profile_id) > 40
+                            or profile_id.lower().startswith("request")
+                        ):
+                            continue
+                        extra_open_seen.add(dom_norm)
+                        platform_link = (
+                            f"https://platform.tracxn.com/e/company/companyprofile/{profile_id}/"
+                            if profile_id else (str(er[5]).strip() if len(er) > 5 else "")
+                        )
+                        extra_open_rows.append((ticket_id, dom_norm, profile_id, platform_link))
+                logger.info(f"[{s_name}] Mapped {len(ticket_map)} ticket IDs (after {tsid}, extra_open={len(extra_open_rows)}).")
+            except Exception as e:
+                logger.warning(f"[{s_name}] Failed to fetch tickets from {tsid}: {type(e).__name__}: {e!r}")
+
+        return ticket_map, extra_open_rows
+
+    def ingest_domains_for_sheet(
+        self,
+        sheet_cfg: Dict[str, Any],
+        clear_first: bool = True,
+        fleet_seen: Optional[Set[str]] = None,
+        append_only: Optional[bool] = None,
+    ) -> int:
         s_name = sheet_cfg["name"]
         s_id = sheet_cfg["sheet_id"]
         if fleet_seen is None:
@@ -525,7 +602,13 @@ class TracxnDomainIngestor:
             set_csv_only_mode(sheet_dir, False)
             use_csv_only = False
 
-        # 2. Clear Database if requested (Rows 3+, Columns A:AL)
+        if append_only is not None:
+            clear_first = not bool(append_only)
+
+        existing_console_seen: Set[str] = set()
+        base_write_row = 3
+
+        # 2. Clear Database if requested (Rows 3+, Columns A:AL), OR inspect existing rows for incremental append
         if clear_first and not use_csv_only:
             last_row = db_ws.row_count
             if last_row > 2:
@@ -546,10 +629,39 @@ class TracxnDomainIngestor:
                             set_csv_only_mode(sheet_dir, True)
                     else:
                         logger.error(f"[{s_name}] ⚠️ Database clear failed after retries ({ce}); continuing in sheet mode.")
+        elif not clear_first:
+            if not use_csv_only and db_ws is not None:
+                try:
+                    existing_vals = retry_call(
+                        lambda: db_ws.get_all_values(),
+                        max_retries=3,
+                        delay=5,
+                        on_rate_limit=_refresh_gspread_handles,
+                    ) or []
+                    last_pop = 2
+                    for r_idx_1, er in enumerate(existing_vals[2:], start=3):
+                        if er and any(str(c or "").strip() for c in er):
+                            last_pop = r_idx_1
+                        dom_val = self._clean_ticket_domain(er[1] if len(er) > 1 else "")
+                        if dom_val and "." in dom_val:
+                            existing_console_seen.add(dom_val)
+                    base_write_row = last_pop + 1
+                    logger.info(f"[{s_name}] Incremental append mode: {len(existing_console_seen)} existing domains; appending from Row {base_write_row}.")
+                except Exception as ex_read:
+                    logger.warning(f"[{s_name}] Could not read existing Console rows before append: {ex_read}")
+            elif use_csv_only and sheet_dir:
+                local_sheet_csv = os.path.join(sheet_dir, "local_sheet.csv")
+                if os.path.exists(local_sheet_csv):
+                    try:
+                        with open(local_sheet_csv, "r", encoding="utf-8", errors="ignore") as f_ex:
+                            for er in csv.reader(f_ex):
+                                dom_val = self._clean_ticket_domain(er[1] if len(er) > 1 else "")
+                                if dom_val:
+                                    existing_console_seen.add(dom_val)
+                    except Exception:
+                        pass
 
         # 3. Process each payload row
-        # Strictly enforce unique domain ingestion: load today's daily processed registry
-        # and active domains in other fleet sheets before fetching to avoid double processing
         from common.fleet_deduplicator import (
             DailyProcessedRegistry,
             TARGET_SHEETS as FLEET_TARGET_SHEETS,
@@ -561,84 +673,41 @@ class TracxnDomainIngestor:
         logger.info(f"[{s_name}] 7-day historical & daily registry exclusion disabled for OR Engine (unique domains).")
 
         cross_sheet_seen = set()
-        main_sheets = [
-            {"id": "1IWXqnR52IzpFewE0QS0tlJFT65nJE_fmIoJs8ps9nZo", "name": "Main Sheet 1 (CF-1)"},
-            {"id": "1QGraMZOJjc-EIZlt_CieOVpr1jxw6tLa_QnWgWHou5I", "name": "Main Sheet 2 (CF-2)"},
-            {"id": "1MHdkFCsoAY0V7ix_pJ5SpWFq3EFpJEug2ntJk1FkEl8", "name": "Main Sheet 3 (CF-3)"},
-            {"id": "1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM", "name": "Main Sheet 4 (Filter-V2)"},
-        ]
-        seen_sids = {s_id}
-        all_other_sheets = []
-        for s_cfg in list(FLEET_TARGET_SHEETS) + main_sheets:
-            sid = s_cfg.get("id")
-            if sid and sid not in seen_sids:
-                seen_sids.add(sid)
-                all_other_sheets.append(s_cfg)
+        fleet_count_cfg = int(os.getenv("FLEET_SHEETS", str(len(FLEET_TARGET_SHEETS) or 1)) or 1)
+        if fleet_count_cfg > 1 and len(FLEET_TARGET_SHEETS) > 1:
+            seen_sids = {s_id}
+            all_other_sheets = []
+            for s_cfg in list(FLEET_TARGET_SHEETS):
+                sid = s_cfg.get("id")
+                if sid and sid not in seen_sids:
+                    seen_sids.add(sid)
+                    all_other_sheets.append(s_cfg)
+            for other_s in all_other_sheets:
+                try:
+                    other_sh = retry_call(lambda osid=other_s["id"]: self.gc.open_by_key(osid), max_retries=2, delay=2, on_rate_limit=_refresh_gspread_handles)
+                    other_ws = other_sh.worksheet("Console")
+                    col_vals = other_ws.col_values(2)
+                    for d in col_vals[2:]:
+                        if d and d.strip():
+                            cross_sheet_seen.add(d.strip().lower())
+                except Exception as ex:
+                    logger.warning(f"[{s_name}] Could not load domains from {other_s.get('name', other_s.get('id'))} for cross-sheet exclusion: {ex}")
+            logger.info(f"[{s_name}] Loaded {len(cross_sheet_seen)} active domains from other fleet sheets to exclude.")
 
-        for other_s in all_other_sheets:
-            try:
-                other_sh = retry_call(lambda osid=other_s["id"]: self.gc.open_by_key(osid), max_retries=2, delay=2, on_rate_limit=_refresh_gspread_handles)
-                other_ws = None
-                for candidate_name in ("Console", "CF_IF_Engine_Database"):
-                    try:
-                        other_ws = other_sh.worksheet(candidate_name)
-                        break
-                    except Exception:
-                        continue
-                if other_ws is None:
-                    other_ws = other_sh.get_worksheet(0)
-                col_idx = 2 if other_ws.title == "Console" else 1
-                col_vals = other_ws.col_values(col_idx)
-                for d in col_vals[2:]:
-                    if d and d.strip():
-                        cross_sheet_seen.add(d.strip().lower())
-            except Exception as ex:
-                logger.warning(f"[{s_name}] Could not load domains from {other_s['name']} for cross-sheet exclusion: {ex}")
-        logger.info(f"[{s_name}] Loaded {len(cross_sheet_seen)} active domains from other fleet sheets to exclude.")
-
-        # Pre-fetch open ticket map from EXTRA_DOMAINS_SHEET_ID + fallback ticket sheet so payload domains also get Ticket IDs
+        # Pre-fetch Ticket IDs across TS1 (idx 0) and TS2 DB (gid=1281303344)
         extra_sheet_id = os.getenv("EXTRA_DOMAINS_SHEET_ID", "1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo").strip()
-        secondary_ticket_sheet_id = "1N_eEkkNPaKSdNn_gQXVoILAza6uF9rm897eqT4svRMM"
-        ticket_sheet_ids = []
-        for tsid in (extra_sheet_id, secondary_ticket_sheet_id):
-            if tsid and tsid not in ticket_sheet_ids:
-                ticket_sheet_ids.append(tsid)
-        ticket_map: Dict[str, str] = {}
-        extra_open_rows: List[Tuple[str, str, str, str]] = []
-        for tsid in ticket_sheet_ids:
-            try:
-                logger.info(f"[{s_name}] Pre-fetching open tickets from {tsid}...")
-                extra_sh = retry_call(lambda sid=tsid: self.gc.open_by_key(sid), max_retries=3, delay=2, on_rate_limit=_refresh_gspread_handles)
-                extra_ws = extra_sh.get_worksheet(0)
-                extra_rows = retry_call(lambda ws=extra_ws: ws.get_all_values(), max_retries=3, delay=2, on_rate_limit=_refresh_gspread_handles)
-                for er in extra_rows[1:]:
-                    if not er or len(er) <= 2:
-                        continue
-                    # Only pick open tickets where Col Q (index 16) is empty
-                    col_q = er[16].strip() if len(er) > 16 else ""
-                    if col_q:
-                        continue
-                    dom_raw = er[2].strip() if len(er) > 2 else ""
-                    dom_norm = dom_raw.lower().replace("https://", "").replace("http://", "").split("/")[0].split(":")[0].strip()
-                    if dom_norm.startswith("www."):
-                        dom_norm = dom_norm[4:]
-                    if not dom_norm or "tracxn.com" in dom_norm or "." not in dom_norm:
-                        continue
-                    ticket_id = er[0].strip() if len(er) > 0 else ""
-                    if ticket_id and dom_norm not in ticket_map:
-                        ticket_map[dom_norm] = ticket_id
-                    profile_id = er[3].strip() if len(er) > 3 else ""
-                    platform_link = (
-                        f"https://platform.tracxn.com/e/company/companyprofile/{profile_id}/"
-                        if profile_id else (er[5].strip() if len(er) > 5 else "")
-                    )
-                    extra_open_rows.append((ticket_id, dom_norm, profile_id, platform_link))
-                logger.info(f"[{s_name}] Mapped {len(ticket_map)} open ticket IDs (after {tsid}).")
-            except Exception as e:
-                logger.warning(f"[{s_name}] Failed to fetch open tickets from {tsid}: {type(e).__name__}: {e!r}")
+        secondary_ticket_sheet_id = os.getenv("SECONDARY_TICKET_SHEET_ID", "1N_eEkkNPaKSdNn_gQXVoILAza6uF9rm897eqT4svRMM").strip()
+        secondary_gid = int(os.getenv("SECONDARY_TICKET_GID", "1281303344") or 1281303344)
+        ticket_map, extra_open_rows = self._collect_ticket_maps(
+            extra_sheet_id=extra_sheet_id,
+            secondary_ticket_sheet_id=secondary_ticket_sheet_id,
+            s_name=s_name,
+            refresh_fn=_refresh_gspread_handles,
+            secondary_gid=secondary_gid,
+        )
 
         new_rows_57 = []
-        domain_seen = set(daily_seen) | set(historical_seen) | cross_sheet_seen | fleet_seen
+        domain_seen = existing_console_seen | set(daily_seen) | set(historical_seen) | cross_sheet_seen | fleet_seen
         added_time_str = datetime.datetime.now().strftime("%d/%b/%Y  %H:%M:%S")
 
         # Row 0 & 1 are headers, payload data starts at row index 2 (Row 3/4)
@@ -842,7 +911,7 @@ class TracxnDomainIngestor:
                     logger.warning(f"[{s_name}] Post-ingestion audit purged leaked domain '{dom}' (Reason: {reason})")
                     leaked_purged += 1
                     continue
-                if dom in sheet_clean_doms or dom in fleet_seen or dom in daily_seen or (historical_seen and dom in historical_seen):
+                if dom in sheet_clean_doms or dom in existing_console_seen or dom in fleet_seen or dom in daily_seen or (historical_seen and dom in historical_seen):
                     logger.warning(f"[{s_name}] Post-ingestion audit purged duplicate domain '{dom}'")
                     dups_purged += 1
                     continue
@@ -870,7 +939,7 @@ class TracxnDomainIngestor:
             if not use_csv_only:
                 try:
                     # Ensure row capacity (strictly 38 columns A:AL)
-                    target_needed_rows = total_new + 10
+                    target_needed_rows = base_write_row + total_new + 10
                     if db_ws.row_count < target_needed_rows:
                         retry_call(
                             lambda: db_ws.resize(rows=target_needed_rows, cols=38),
@@ -883,7 +952,7 @@ class TracxnDomainIngestor:
                     CHUNK_SIZE = 500
                     for start_idx in range(0, total_new, CHUNK_SIZE):
                         chunk = [((list(r) + [""] * 38)[:38]) for r in new_rows_57[start_idx : start_idx + CHUNK_SIZE]]
-                        write_start_row = 3 + start_idx
+                        write_start_row = base_write_row + start_idx
                         write_end_row = write_start_row + len(chunk) - 1
                         target_range = f"A{write_start_row}:AL{write_end_row}"
                         logger.info(f"[{s_name}] Writing chunk {target_range} ({len(chunk)} rows)...")
@@ -909,7 +978,8 @@ class TracxnDomainIngestor:
             if use_csv_only and sheet_dir:
                 local_sheet_csv = os.path.join(sheet_dir, "local_sheet.csv")
                 logger.info(f"[{s_name}] 📂 [CSV-Only Mode] Staging {total_new} domains directly into {local_sheet_csv}...")
-                with open(local_sheet_csv, "w", encoding="utf-8", newline="") as f_out:
+                csv_mode = "a" if (not clear_first and os.path.exists(local_sheet_csv)) else "w"
+                with open(local_sheet_csv, csv_mode, encoding="utf-8", newline="") as f_out:
                     writer = csv.writer(f_out)
                     writer.writerows(new_rows_57)
                 logger.info(f"[{s_name}] ✅ Staged {total_new} domains into {local_sheet_csv}")
@@ -942,17 +1012,7 @@ class TracxnDomainIngestor:
             summary[s_name] = count
 
             if start_tc_jobs:
-                logger.info(f"[{s_name}] Initiating background Tech Crawler Job ID creation...")
-                try:
-                    from common.fleet_orchestrator import dispatch_job_generation_task
-                    sheet_num = s_cfg.get("sheet_num", 1)
-                    try:
-                        loop = asyncio.get_running_loop()
-                        loop.create_task(dispatch_job_generation_task(sheet_num))
-                    except RuntimeError:
-                        asyncio.run(dispatch_job_generation_task(sheet_num))
-                except Exception as te:
-                    logger.warning(f"[{s_name}] Could not trigger background TC job generation: {te}")
+                logger.info(f"[{s_name}] Tech Crawler background job generation skipped in OR Engine (Waterfall mode).")
 
         logger.info("\n==========================================")
         logger.info("🎉 All 4 Sheets Ingestion Summary:")

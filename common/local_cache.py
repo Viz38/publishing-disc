@@ -7,6 +7,49 @@ import datetime
 import shutil
 from typing import Dict, Any, Optional, Tuple, List
 
+from common.schema_constants import (
+    IDX_ADDRESS,
+    IDX_CF_IF_MOVEMENT,
+    IDX_COMPANY_NAME,
+    IDX_CURATION_TYPE,
+    IDX_DOMAIN,
+    IDX_ELIGIBLE_CPT,
+    IDX_EMAIL,
+    IDX_ENGINE_CLEAR_TIME,
+    IDX_ENGINE_PICK_TIME,
+    IDX_ERROR_CODE,
+    IDX_ERROR_REASON,
+    IDX_FEED_ID,
+    IDX_FEED_NAME,
+    IDX_FEED_NUM,
+    IDX_FEED_VERIFICATION,
+    IDX_FY,
+    IDX_HASHTAGS_ADDED,
+    IDX_IF_PF_MOVEMENT,
+    IDX_INDUSTRY_ID,
+    IDX_INDUSTRY_NAME,
+    IDX_INDUSTRY_NUM,
+    IDX_LD,
+    IDX_LINKEDIN,
+    IDX_LOGO,
+    IDX_MANUAL_WORK,
+    IDX_PHONE,
+    IDX_PICK_TIME,
+    IDX_PLATFORM_LINK,
+    IDX_PROFILE_ID,
+    IDX_PUB_FUNNEL_ID,
+    IDX_PUB_FUNNEL_NAME,
+    IDX_PUBLISHED_STATUS,
+    IDX_SD,
+    IDX_SOCIAL_MEDIA,
+    IDX_STATUS,
+    IDX_TICKET_ID,
+    TOTAL_SCHEMA_COLUMNS,
+    is_sdld_insufficient,
+    pad_row,
+    split_sd_ld,
+)
+
 IST_TZ = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
 def get_now_ist() -> datetime.datetime:
@@ -23,33 +66,17 @@ def _to_ist(current_dt: Optional[datetime.datetime] = None, now_dt: Optional[dat
     return dt.astimezone(IST_TZ)
 
 def is_5am_ist_cutoff(current_dt: Optional[datetime.datetime] = None, now_dt: Optional[datetime.datetime] = None) -> bool:
-    """
-    Returns True if current time in IST (UTC+5:30) is within the daily midnight cutoff window (00:00:00 - 00:04:59 IST).
-    Ingestion / sheet cleanup refreshes domains at 12:00 AM IST, so any pipeline running in this window must halt.
-    """
-    dt = _to_ist(current_dt, now_dt)
-    return dt.hour == 0 and dt.minute < 5
+    """24x7 Continuous Mode: daily cutoff watchdog is disabled."""
+    return False
 
 is_cutoff_window = is_5am_ist_cutoff
 
 def is_pre_cutoff_window(current_dt: Optional[datetime.datetime] = None, now_dt: Optional[datetime.datetime] = None) -> bool:
-    """
-    Returns True if current time in IST (UTC+5:30) is within the Pre-Cutoff Flush window (23:30:00 - 23:59:59 IST).
-    During this 11:30 PM - 12:00 AM window, no new URLs are accepted for scraping; all NIM-summarized domains are flushed
-    through Gemini predictions and Review & Write APIs so they are marked DONE before 12:00 AM.
-    """
-    dt = _to_ist(current_dt, now_dt)
-    return dt.hour == 23 and dt.minute >= 30
+    """24x7 Continuous Mode: pre-cutoff flush window is disabled."""
+    return False
 
 def is_before_4am_ist(current_dt: Optional[datetime.datetime] = None, now_dt: Optional[datetime.datetime] = None) -> bool:
-    """
-    Returns True if current time in IST (UTC+5:30) is outside the nightly wind-down / midnight cutoff window.
-    Between 23:30:00 and 00:04:59 IST, pipeline retries of previously failed phases are halted
-    in preparation for the 12:00 AM daily refresh window.
-    """
-    dt = _to_ist(current_dt, now_dt)
-    if (dt.hour == 23 and dt.minute >= 30) or (dt.hour == 0 and dt.minute < 5):
-        return False
+    """24x7 Continuous Mode: continuous retries are always permitted."""
     return True
 
 is_before_cutoff_retry = is_before_4am_ist
@@ -123,15 +150,20 @@ class LocalSheetCache:
     and supports granular step-level retry.
     """
     CSV_FIELDS = [
-        "domain", "enginePickedTime", "engineClearedTime", "engineClearedStatus", "engineTimeTaken",
+        "ticket_id", "domain", "domain_profile_id", "platform_link",
+        "enginePickedTime", "engineClearedTime", "engineClearedStatus", "engineTimeTaken",
         "tc_job_id", "tc_job_gen_time", "tc_status", "tc_final_url", "tc_s3_html",
         "tc_s3_markdown", "tc_http_status", "tc_signals", "tc_error_code", "tc_error_reason", "scrappingBeautySoup",
-        "summary_status", "output_data_summery",
+        "summary_status", "output_data_summery", "output_data_sd", "output_data_ld",
         "output_data_if", "output_data_if_name", "output_data_if_id",
         "output_data_if_validation", "output_data_feed",
-        "final_feed_name", "final_feed_id", "final_pub_funnel_name", "final_pub_funnel_id",
+        "final_feed_name", "final_feed_id", "feed_verification",
+        "final_pub_funnel_name", "final_pub_funnel_id",
         "cf_if_status", "cf_if_time", "if_pf_status", "if_pf_time",
-        "tag_status_if", "tag_status_pf", "discovery_bq", "gsheet_synced", "updated_at"
+        "tag_status_if", "tag_status_pf", "hashtags_added", "eligible_cpt",
+        "company_name", "fy", "logo", "address", "linkedin", "social_media", "email", "phone",
+        "published_status", "curation_type", "manual_work",
+        "discovery_bq", "gsheet_synced", "updated_at"
     ]
 
     def __init__(self, csv_path: Optional[str] = None, cache_dir: Optional[str] = None, filename: str = ".local_cache.csv"):
@@ -319,61 +351,79 @@ class LocalSheetCache:
         )
         return has_summary and has_if and has_tracxn_movement
 
+    @staticmethod
+    def _apply_record_to_38col_row(row_out: List[Any], rec: Dict[str, Any]) -> List[Any]:
+        """Populate empty 38-column Console cells from a local cache record."""
+        mapping = (
+            ("ticket_id", IDX_TICKET_ID),
+            ("domain", IDX_DOMAIN),
+            ("domain_profile_id", IDX_PROFILE_ID),
+            ("platform_link", IDX_PLATFORM_LINK),
+            ("enginePickedTime", IDX_ENGINE_PICK_TIME),
+            ("engineClearedTime", IDX_ENGINE_CLEAR_TIME),
+            ("tc_job_gen_time", IDX_PICK_TIME),
+            ("tc_status", IDX_STATUS),
+            ("tc_error_code", IDX_ERROR_CODE),
+            ("tc_error_reason", IDX_ERROR_REASON),
+            ("output_data_if", IDX_INDUSTRY_NUM),
+            ("output_data_if_name", IDX_INDUSTRY_NAME),
+            ("output_data_if_id", IDX_INDUSTRY_ID),
+            ("output_data_feed", IDX_FEED_NUM),
+            ("final_feed_name", IDX_FEED_NAME),
+            ("final_feed_id", IDX_FEED_ID),
+            ("feed_verification", IDX_FEED_VERIFICATION),
+            ("final_pub_funnel_name", IDX_PUB_FUNNEL_NAME),
+            ("final_pub_funnel_id", IDX_PUB_FUNNEL_ID),
+            ("cf_if_status", IDX_CF_IF_MOVEMENT),
+            ("if_pf_status", IDX_IF_PF_MOVEMENT),
+            ("hashtags_added", IDX_HASHTAGS_ADDED),
+            ("eligible_cpt", IDX_ELIGIBLE_CPT),
+            ("company_name", IDX_COMPANY_NAME),
+            ("fy", IDX_FY),
+            ("logo", IDX_LOGO),
+            ("address", IDX_ADDRESS),
+            ("linkedin", IDX_LINKEDIN),
+            ("social_media", IDX_SOCIAL_MEDIA),
+            ("email", IDX_EMAIL),
+            ("phone", IDX_PHONE),
+            ("published_status", IDX_PUBLISHED_STATUS),
+            ("curation_type", IDX_CURATION_TYPE),
+            ("manual_work", IDX_MANUAL_WORK),
+        )
+        for key, idx in mapping:
+            if not str(row_out[idx] or "").strip():
+                val = str(rec.get(key) or "").strip()
+                if val:
+                    row_out[idx] = val
+
+        # Fallbacks for alias field names and SD/LD parsing
+        if not str(row_out[IDX_HASHTAGS_ADDED] or "").strip() and rec.get("tag_status_if"):
+            row_out[IDX_HASHTAGS_ADDED] = str(rec.get("tag_status_if") or "").strip()
+
+        sd_val = str(rec.get("output_data_sd") or "").strip()
+        ld_val = str(rec.get("output_data_ld") or "").strip()
+        raw_sum = str(rec.get("output_data_summery") or "").strip()
+        if (not sd_val or not ld_val) and raw_sum and not is_sdld_insufficient(raw_sum):
+            parsed_sd, parsed_ld = split_sd_ld(raw_sum)
+            sd_val = sd_val or parsed_sd
+            ld_val = ld_val or parsed_ld or (raw_sum if not parsed_sd else "")
+        if sd_val and not str(row_out[IDX_SD] or "").strip():
+            row_out[IDX_SD] = sd_val
+        if ld_val and not str(row_out[IDX_LD] or "").strip():
+            row_out[IDX_LD] = ld_val
+        return row_out
+
     def hydrate_row_from_cache(self, domain: str, row: List[Any]) -> Tuple[List[Any], bool]:
         """
         Merges existing sheet row with cached CSV data strictly adhering to the 38-column Console schema (A..AL / idx 0..37).
         Returns (hydrated_row, can_direct_write).
         """
+        hydrated = pad_row(row, TOTAL_SCHEMA_COLUMNS)
         rec = self.get(domain)
         if not rec:
-            return (list(row) + [""] * max(0, 38 - len(row)))[:38], False
+            return hydrated, False
 
-        hydrated = (list(row) + [""] * max(0, 38 - len(row)))[:38]
-
-        # Col E-F (idx 4-5): Engine Pick Time / Engine Clear Time
-        if not hydrated[4] and rec.get("enginePickedTime"):
-            hydrated[4] = rec["enginePickedTime"]
-        if not hydrated[5] and rec.get("engineClearedTime"):
-            hydrated[5] = rec["engineClearedTime"]
-
-        # Col G-L (idx 6-11): TC / Scraper telemetry
-        if not hydrated[6] and rec.get("tc_job_gen_time"):
-            hydrated[6] = rec["tc_job_gen_time"]
-        if not hydrated[8] and rec.get("tc_status"):
-            hydrated[8] = rec["tc_status"]
-        if not hydrated[10] and rec.get("tc_error_code"):
-            hydrated[10] = rec["tc_error_code"]
-        if not hydrated[11] and rec.get("tc_error_reason"):
-            hydrated[11] = rec["tc_error_reason"]
-
-        # Col M-U (idx 12-20): SD, LD, Industry, Feed, Feed Check
-        if not hydrated[13] and rec.get("output_data_summery"):
-            hydrated[13] = rec["output_data_summery"]
-        if not hydrated[14] and rec.get("output_data_if"):
-            hydrated[14] = rec["output_data_if"]
-        if not hydrated[15] and rec.get("output_data_if_name"):
-            hydrated[15] = rec["output_data_if_name"]
-        if not hydrated[16] and rec.get("output_data_if_id"):
-            hydrated[16] = rec["output_data_if_id"]
-        if not hydrated[17] and rec.get("output_data_feed"):
-            hydrated[17] = rec["output_data_feed"]
-        if not hydrated[18] and rec.get("final_feed_name"):
-            hydrated[18] = rec["final_feed_name"]
-        if not hydrated[19] and rec.get("final_feed_id"):
-            hydrated[19] = rec["final_feed_id"]
-
-        # Col V-Z (idx 21-25): PF, Movements, Hashtags
-        if not hydrated[21] and rec.get("final_pub_funnel_name"):
-            hydrated[21] = rec["final_pub_funnel_name"]
-        if not hydrated[22] and rec.get("final_pub_funnel_id"):
-            hydrated[22] = rec["final_pub_funnel_id"]
-        if not hydrated[23] and rec.get("cf_if_status"):
-            hydrated[23] = rec["cf_if_status"]
-        if not hydrated[24] and rec.get("if_pf_status"):
-            hydrated[24] = rec["if_pf_status"]
-        if not hydrated[25] and rec.get("tag_status_if"):
-            hydrated[25] = rec["tag_status_if"]
-
+        self._apply_record_to_38col_row(hydrated, rec)
         can_direct_write = False
         return hydrated, can_direct_write
 
@@ -410,28 +460,10 @@ class LocalSheetCache:
     ) -> List[Any]:
         """Builds a strict 38-column Console row (A..AL / idx 0..37)."""
         rec = record or (cache_instance.get(domain) if cache_instance else {}) or {}
-        in_row = (list(hydrated_row) + [""] * max(0, 38 - len(hydrated_row)))[:38]
-        row_out = list(in_row)
-
-        row_out[4] = in_row[4] or rec.get("enginePickedTime", "")
-        row_out[5] = in_row[5] or rec.get("engineClearedTime", "")
-        row_out[6] = in_row[6] or rec.get("tc_job_gen_time", "")
-        row_out[8] = in_row[8] or rec.get("tc_status", "")
-        row_out[10] = in_row[10] or rec.get("tc_error_code", "")
-        row_out[11] = in_row[11] or rec.get("tc_error_reason", "")
-        row_out[13] = in_row[13] or rec.get("output_data_summery", "")
-        row_out[14] = in_row[14] or rec.get("output_data_if", "")
-        row_out[15] = in_row[15] or rec.get("output_data_if_name", "")
-        row_out[16] = in_row[16] or rec.get("output_data_if_id", "")
-        row_out[17] = in_row[17] or rec.get("output_data_feed", "")
-        row_out[18] = in_row[18] or rec.get("final_feed_name", "")
-        row_out[19] = in_row[19] or rec.get("final_feed_id", "")
-        row_out[21] = in_row[21] or rec.get("final_pub_funnel_name", "")
-        row_out[22] = in_row[22] or rec.get("final_pub_funnel_id", "")
-        row_out[23] = in_row[23] or rec.get("cf_if_status", "")
-        row_out[24] = in_row[24] or rec.get("if_pf_status", "")
-        row_out[25] = in_row[25] or rec.get("tag_status_if", "")
-        return row_out
+        row_out = pad_row(hydrated_row, TOTAL_SCHEMA_COLUMNS)
+        if not str(row_out[IDX_DOMAIN] or "").strip() and domain:
+            row_out[IDX_DOMAIN] = domain
+        return LocalSheetCache._apply_record_to_38col_row(row_out, rec)
 
 
 def is_pid_alive(pid: Optional[int]) -> bool:
@@ -614,26 +646,16 @@ class ExecutionTracker:
         else:
             current_dt = current_dt.astimezone(IST_TZ)
 
-        # 1. User stopped, completed, or 5am cutoff -> NEVER resume
+        # 1. User stopped or completed -> NEVER resume
         term_reason = state.get("termination_reason")
-        if term_reason in ("user_cancelled", "cutoff_5am", "completed"):
+        if term_reason in ("user_cancelled", "completed"):
             return False, None
 
         status = state.get("status")
         if status == "completed":
             return False, None
 
-        # 2. Daily cycle check: If run was from a previous date, sheet was wiped at 11:30 PM cutoff
-        run_date_ist = state.get("date_ist")
-        today_cycle_ist = get_cycle_date_ist(current_dt)
-        if run_date_ist != today_cycle_ist:
-            return False, None
-
-        # 3. 11:30 PM IST blackout window: Do not resume while daily sheet refresh occurs
-        if is_5am_ist_cutoff(current_dt):
-            return False, None
-
-        # 4. Max auto-retries cap to prevent tight crash loops
+        # 2. Max auto-retries cap to prevent tight crash loops
         retry_count = state.get("retry_count", 0)
         if retry_count >= self.MAX_AUTO_RETRIES:
             return False, None

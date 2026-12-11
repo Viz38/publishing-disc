@@ -449,7 +449,7 @@ stop_all() {
     echo -e "${RED}🛑 Stopping all services...${NC}"
 
     if [[ "$OS" == "Darwin" ]]; then
-        local all_labels=("discovery-cf1" "discovery-cf2" "discovery-cf3" "discovery-filterv2" "discovery-sheet1" "discovery-sheet2" "discovery-sheet3" "discovery-sheet4")
+        local all_labels=("discovery-cf1")
         for n in "${all_labels[@]}"; do
             launchctl bootout "gui/$(id -u)/$n" 2>/dev/null
             launchctl unload "$HOME/Library/LaunchAgents/$n.plist" 2>/dev/null
@@ -472,10 +472,6 @@ stop_all() {
 
     # Nuclear Cleanup for orphaned processes
     pkill -f "uvicorn.*8769" 2>/dev/null
-    pkill -f "uvicorn.*8770" 2>/dev/null
-    pkill -f "uvicorn.*8771" 2>/dev/null
-    pkill -f "uvicorn.*8772" 2>/dev/null
-    pkill -f "cloudflared" 2>/dev/null
 
     for p in "${PORTS[@]}"; do lsof -ti :$p 2>/dev/null | xargs kill -9 2>/dev/null; done
     echo -e "${GREEN}Cleanup complete.${NC}"
@@ -644,11 +640,11 @@ create_runner() {
     local runner="$f_path/runner.sh"
 
     $MAYBE_SUDO mkdir -p "$f_path/Logs"
+    touch "$f_path/Logs/api.logs" 2>/dev/null || $MAYBE_SUDO touch "$f_path/Logs/api.logs"
     if [[ "$OS" == "Linux" ]]; then
         sudo chown -R $REAL_USER:$REAL_GROUP "$f_path"
     fi
     $MAYBE_SUDO chmod -R 775 "$f_path/Logs"
-    touch "$f_path/Logs/api.logs"
 
     local uv_bin_path=$(command -v uv)
     local uvicorn_cmd

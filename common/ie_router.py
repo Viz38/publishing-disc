@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -28,7 +29,10 @@ IE_ROSTER_SHEET_ID = "1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU"
 IE_ROSTER_TAB_NAME = "IE - Assignment Schedule"
 DEFAULT_IE_CONSOLE_SHEET_ID = "1WGGb9e-Ln9jgpNHSFXfNJ1s1ST0odQvdC49KMOX_C8w"
 IE_CONSOLE_TAB_NAME = "Console"
+MAIN_CONSOLE_TAB_NAME = "Console"
 EXTRA_DOMAINS_SHEET_ID = "1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo"
+SECONDARY_TICKET_SHEET_ID = "1N_eEkkNPaKSdNn_gQXVoILAza6uF9rm897eqT4svRMM"
+SECONDARY_TICKET_GID = 1281303344
 MAX_BATCH_SIZE = 20
 
 MANUAL_PENDING = "Manual - Pending"
@@ -68,23 +72,75 @@ async def _fetch_sheet_metadata(sh: Any, params: Dict[str, Any]) -> Dict[str, An
     return await asyncio.to_thread(sh.ss.fetch_sheet_metadata, params)
 
 
+async def _open_by_key_with_failover(agc: Any, sheet_id: str) -> Any:
+    """Open spreadsheet with primary async client, failing over to backup/primary SA on PermissionError/429."""
+    try:
+        return await agc.open_by_key(sheet_id)
+    except Exception as primary_err:
+        try:
+            from common.pipeline_engine import get_gspread_client, get_gspread_client_backup
+            for getter in (get_gspread_client_backup, get_gspread_client):
+                mgr = await getter()
+                if mgr:
+                    alt_agc = await mgr.authorize()
+                    if alt_agc is not agc:
+                        return await alt_agc.open_by_key(sheet_id)
+        except Exception:
+            pass
+        raise primary_err
+
+
+def _clean_ticket_dom(raw_dom: Any) -> str:
+    d = _clean(raw_dom).lower()
+    d = d.replace("https://", "").replace("http://", "").split("/")[0].split(":")[0].strip()
+    if d.startswith("www."):
+        d = d[4:]
+    return d
+
+
 async def fetch_ticket_ids_map(
     agc: Any,
     extra_domains_sheet_id: str = EXTRA_DOMAINS_SHEET_ID,
+    secondary_ticket_sheet_id: str = SECONDARY_TICKET_SHEET_ID,
 ) -> Dict[str, str]:
-    """Fetch {domain_lower: ticket_id} from EXTRA_DOMAINS_SHEET_ID (Col A = Ticket ID, Col C = Domain)."""
+    """Fetch {domain_lower: ticket_id} across TS1 and TS2 DB (preferring blank Col Q)."""
     agc = await _ensure_agc(agc)
-    sh = await agc.open_by_key(extra_domains_sheet_id)
-    ws = await sh.get_worksheet(0)
-    rows = await _ws_get_all_values(ws)
     ticket_map: Dict[str, str] = {}
-    for idx, row in enumerate(rows[1:], 2):
-        if len(row) < 3:
-            continue
-        ticket_id = _clean(row[0])
-        domain = _clean(row[2]).lower()
-        if domain and ticket_id:
-            ticket_map[domain] = ticket_id
+    ticket_is_open: Dict[str, bool] = {}
+
+    sheet_ids = [extra_domains_sheet_id]
+    if secondary_ticket_sheet_id and secondary_ticket_sheet_id not in sheet_ids:
+        sheet_ids.append(secondary_ticket_sheet_id)
+
+    for sid in sheet_ids:
+        try:
+            sh = await _open_by_key_with_failover(agc, sid)
+            ws = None
+            if sid == SECONDARY_TICKET_SHEET_ID and hasattr(sh, "get_worksheet_by_id"):
+                try:
+                    ws = await sh.get_worksheet_by_id(SECONDARY_TICKET_GID)
+                except Exception:
+                    try:
+                        ws = await sh.worksheet("DB")
+                    except Exception:
+                        ws = None
+            if ws is None:
+                ws = await sh.get_worksheet(0)
+            rows = await _ws_get_all_values(ws)
+            for row in rows[1:]:
+                if len(row) < 3:
+                    continue
+                ticket_id = _clean(row[0])
+                domain = _clean_ticket_dom(row[2])
+                col_q = _clean(row[16]) if len(row) > 16 else ""
+                is_open = not col_q
+                if domain and ticket_id:
+                    prev_open = ticket_is_open.get(domain)
+                    if domain not in ticket_map or (is_open and not prev_open) or (is_open == prev_open):
+                        ticket_map[domain] = ticket_id
+                        ticket_is_open[domain] = is_open
+        except Exception as err:
+            logging.debug(f"IE Router: ticket map fetch skipped for {sid}: {err}")
     return ticket_map
 
 
@@ -283,15 +339,19 @@ def distribute_domains_to_ies(
 
 def _record_needs_curation(rec: Dict[str, Any]) -> bool:
     curation_type = _clean(rec.get("curation_type")).lower()
-    if "curation" in curation_type:
+    if "both" in curation_type or "curation" in curation_type:
         return True
+    if "company" in curation_type:
+        return False
     return any(not _clean(rec.get(k)) for k in ("sd", "ld", "industry_name", "industry_funnel_id", "feed_name", "feed_id"))
 
 
 def _record_needs_company(rec: Dict[str, Any]) -> bool:
     curation_type = _clean(rec.get("curation_type")).lower()
-    if "company" in curation_type:
+    if "both" in curation_type or "company" in curation_type:
         return True
+    if "curation" in curation_type:
+        return False
     if not _clean(rec.get("company_name")):
         return True
     missing_sec = sum(1 for k in ("fy", "address", "linkedin") if not _clean(rec.get(k)))
@@ -326,7 +386,7 @@ async def dispatch_manual_curation_batches(
         sid = ie["sheet_id"]
         try:
             if sid not in ws_cache:
-                sh = await agc.open_by_key(sid)
+                sh = await _open_by_key_with_failover(agc, sid)
                 ws = await sh.worksheet(IE_CONSOLE_TAB_NAME)
                 ws_cache[sid] = ws
                 ws_rows = await _ws_get_all_values(ws)
@@ -341,12 +401,20 @@ async def dispatch_manual_curation_batches(
         except Exception as err:
             logging.warning(f"IE Router: Could not inspect Console for {ie['name']} ({sid}): {err}")
 
+    # Hydrate missing Ticket IDs before dispatching to IEs
+    if any(not _clean(d.get("ticket_id")) for d in pending_domains):
+        try:
+            tmap = await fetch_ticket_ids_map(agc)
+            for d in pending_domains:
+                if not _clean(d.get("ticket_id")):
+                    dk = _clean_ticket_dom(d.get("domain"))
+                    if dk in tmap:
+                        d["ticket_id"] = tmap[dk]
+        except Exception:
+            pass
+
     curation_domains = [d for d in pending_domains if _record_needs_curation(d)]
-    # Route to Company Data Points only if company data is explicitly requested/needed AND not already covered solely as Curation
-    company_domains = [
-        d for d in pending_domains
-        if ("company" in _clean(d.get("curation_type")).lower()) or (not _record_needs_curation(d) and _record_needs_company(d))
-    ]
+    company_domains = [d for d in pending_domains if _record_needs_company(d)]
 
     curation_plan = distribute_domains_to_ies(curation_domains, eligible_curation, category="curation", max_batch=max_batch)
     company_plan = distribute_domains_to_ies(company_domains, eligible_company, category="company", max_batch=max_batch)
@@ -440,13 +508,24 @@ async def sync_ie_clear_times(
     completed_ie_rows: List[List[str]] = []
 
     for idx, rd in enumerate(row_data, 2):
+        r_meta = roster_rows[idx - 1] if (idx - 1) < len(roster_rows) else []
+        avail = _clean(r_meta[2]).lower() if len(r_meta) > 2 else ""
+        # Skip inactive 'Out' IE sheets that have no outstanding assigned count to eliminate PermissionError noise
+        if avail and avail != "in":
+            try:
+                cur_a = int(_clean(r_meta[11]) or 0) if len(r_meta) > 11 else 0
+                cur_c = int(_clean(r_meta[12]) or 0) if len(r_meta) > 12 else 0
+            except ValueError:
+                cur_a, cur_c = 0, 0
+            if cur_a <= cur_c:
+                continue
         cell = rd.get("values", [{}])[0]
         link = cell.get("hyperlink", "") or cell.get("formattedValue", "")
         sid = _extract_sheet_id(link)
         if not sid:
             continue
         try:
-            target = await agc.open_by_key(sid)
+            target = await _open_by_key_with_failover(agc, sid)
             ws = await target.worksheet(IE_CONSOLE_TAB_NAME)
             rows = await _ws_get_all_values(ws)
             updates = []
@@ -465,7 +544,8 @@ async def sync_ie_clear_times(
                 cleared_total += len(updates)
                 completed_delta_by_row[idx] = completed_delta_by_row.get(idx, 0) + len(updates)
         except Exception as err:
-            logging.warning(f"IE Clear Time Sync: Error on row {idx} ({sid}): {type(err).__name__}: {err!r}")
+            log_fn = logging.debug if (avail and avail != "in") else logging.warning
+            log_fn(f"IE Clear Time Sync: Error on row {idx} ({sid}): {type(err).__name__}: {err!r}")
 
     if completed_delta_by_row:
         await increment_ie_roster_counts(agc, {}, completed_delta_by_row=completed_delta_by_row, roster_sheet_id=roster_sheet_id)
@@ -482,18 +562,22 @@ async def sync_completed_ie_rows_to_main_sheet(
     main_sheet_id: str = "",
 ) -> int:
     """
-    Sync completed IE Console rows back to the main Console sheet:
-    - Curation done (Col U == 'done'): sync SD (M), LD (N), IF Name/ID (P/Q), Feed Name/ID (S/T).
-    - Company Data Points done (Col V == 'done'): sync AB..AI (Company Name..Phone).
-    - If X, Y, Z, AA are all done on the main row, mark AJ (Published) = 'Published'.
+    Sync completed IE Console rows back to the main Console sheet and execute
+    downstream Tracxn actions:
+    - Curation done (Col U == 'done'): sync M, N, P, Q, S, T; run downstream
+      CF->IF / IF->PF / Hashtags Write APIs when enabled; mark X, Y, Z, AA.
+    - Company Data Points done (Col V == 'done'): sync AB..AI (Company Name..Phone);
+      run CPT Write API (status='PUBLISHED' only if X, Y, Z, AA are all done).
+    - Also runs CPT Publish Write API when Curation finishes after automated CDP
+      already succeeded and X, Y, Z, AA become complete.
     """
     target_sheet_id = main_sheet_id or os.getenv("SHEET_ID_1", "").strip() or "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA"
     if not completed_rows or not target_sheet_id:
         return 0
 
     agc = await _ensure_agc(agc)
-    sh = await agc.open_by_key(target_sheet_id)
-    ws = await sh.worksheet(IE_CONSOLE_TAB_NAME)
+    sh = await _open_by_key_with_failover(agc, target_sheet_id)
+    ws = await sh.worksheet(MAIN_CONSOLE_TAB_NAME)
     main_rows = await _ws_get_all_values(ws)
 
     domain_to_row: Dict[str, Tuple[int, List[str]]] = {}
@@ -504,44 +588,156 @@ async def sync_completed_ie_rows_to_main_sheet(
 
     updates: List[Dict[str, Any]] = []
     synced_count = 0
-    for ie_row in completed_rows:
-        dom = (ie_row[1] if len(ie_row) > 1 else "").strip().lower()
-        if not dom or dom not in domain_to_row:
-            continue
-        m_rnum, m_row = domain_to_row[dom]
-        u_val = (ie_row[20] if len(ie_row) > 20 else "").strip().lower()
-        v_val = (ie_row[21] if len(ie_row) > 21 else "").strip().lower()
+    write_apis_enabled = os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() == "true"
 
-        if u_val == "done":
-            curation_vals = [
-                ie_row[6] if len(ie_row) > 6 else "",   # M: SD
-                ie_row[7] if len(ie_row) > 7 else "",   # N: LD
-            ]
-            if any(c.strip() for c in curation_vals):
-                updates.append({"range": f"M{m_rnum}:N{m_rnum}", "values": [curation_vals]})
-            if_name = ie_row[8] if len(ie_row) > 8 else ""
-            if_id = ie_row[9] if len(ie_row) > 9 else ""
-            if if_name.strip() or if_id.strip():
-                updates.append({"range": f"P{m_rnum}:Q{m_rnum}", "values": [[if_name, if_id]]})
-            feed_name = ie_row[10] if len(ie_row) > 10 else ""
-            feed_id = ie_row[11] if len(ie_row) > 11 else ""
-            if feed_name.strip() or feed_id.strip():
-                updates.append({"range": f"S{m_rnum}:T{m_rnum}", "values": [[feed_name, feed_id]]})
+    from common.cpt_extractor import compute_cdp_needs_manual, execute_cpt_write_api
+    import aiohttp
 
-        if v_val == "done":
-            cdp_vals = [ie_row[c] if len(ie_row) > c else "" for c in range(12, 20)]  # AB..AI
-            if any(c.strip() for c in cdp_vals):
-                updates.append({"range": f"AB{m_rnum}:AI{m_rnum}", "values": [cdp_vals]})
+    http_sess: Optional[aiohttp.ClientSession] = aiohttp.ClientSession() if write_apis_enabled else None
+    try:
+        for ie_row in completed_rows:
+            dom = (ie_row[1] if len(ie_row) > 1 else "").strip().lower()
+            if not dom or dom not in domain_to_row:
+                continue
+            m_rnum, raw_m_row = domain_to_row[dom]
+            m_row = (list(raw_m_row) + [""] * 38)[:38]
+            u_val = _clean(ie_row[20] if len(ie_row) > 20 else "").lower()
+            v_val = _clean(ie_row[21] if len(ie_row) > 21 else "").lower()
 
-        # Publish gate: only mark Published (AJ) if X, Y, Z, AA are all done
-        x_done = (m_row[23] if len(m_row) > 23 else "").strip().lower() == "yes"
-        y_done = (m_row[24] if len(m_row) > 24 else "").strip().lower() == "yes"
-        z_done = bool((m_row[25] if len(m_row) > 25 else "").strip())
-        aa_done = (m_row[26] if len(m_row) > 26 else "").strip().lower() == "yes"
-        if x_done and y_done and z_done and aa_done:
-            updates.append({"range": f"AJ{m_rnum}", "values": [["Published"]]})
+            if u_val == "done":
+                sd_v = _clean(ie_row[6] if len(ie_row) > 6 else "")
+                ld_v = _clean(ie_row[7] if len(ie_row) > 7 else "")
+                if sd_v or ld_v:
+                    m_row[12] = sd_v or m_row[12]
+                    m_row[13] = ld_v or m_row[13]
+                    updates.append({"range": f"M{m_rnum}:N{m_rnum}", "values": [[m_row[12], m_row[13]]]})
+                if_name = _clean(ie_row[8] if len(ie_row) > 8 else "")
+                if_id = _clean(ie_row[9] if len(ie_row) > 9 else "")
+                if if_name or if_id:
+                    m_row[15] = if_name or m_row[15]
+                    m_row[16] = if_id or m_row[16]
+                    updates.append({"range": f"P{m_rnum}:Q{m_rnum}", "values": [[m_row[15], m_row[16]]]})
+                feed_name = _clean(ie_row[10] if len(ie_row) > 10 else "")
+                feed_id = _clean(ie_row[11] if len(ie_row) > 11 else "")
+                if feed_name or feed_id:
+                    m_row[18] = feed_name or m_row[18]
+                    m_row[19] = feed_id or m_row[19]
+                    updates.append({"range": f"S{m_rnum}:T{m_rnum}", "values": [[m_row[18], m_row[19]]]})
 
-        synced_count += 1
+                # Trigger CF->IF, IF->PF, and Hashtags Write APIs on newly curated row when enabled
+                if write_apis_enabled and http_sess is not None and _clean(m_row[2]) and _clean(m_row[16]):
+                    try:
+                        from common.pipeline_engine import (
+                            TRACXN_CLIENT,
+                            TRACXN_KEY_MANAGER,
+                            WriteAPI_Domain_Funnel_async,
+                            sync_post_movement_hashtags_async,
+                        )
+                        from common.industry_funnel_map import resolve_publish_funnel_from_feed
+
+                        tok = await TRACXN_CLIENT._acquire_token() if TRACXN_CLIENT else (await TRACXN_KEY_MANAGER.acquire() if hasattr(TRACXN_KEY_MANAGER, "acquire") else "")
+                        cf_fid = getattr(TRACXN_CLIENT, "CENTRAL_FUNNEL_ID", "5dc559138787070a80be21ba") if TRACXN_CLIENT else "5dc559138787070a80be21ba"
+                        prof_id = _clean(m_row[2])
+                        ind_fid = _clean(m_row[16])
+                        pf_id = _clean(m_row[22])
+                        if not pf_id and (_clean(m_row[18]) or _clean(m_row[19])):
+                            pf_name, resolved_pf_id = resolve_publish_funnel_from_feed(_clean(m_row[18]) or _clean(m_row[19]))
+                            if resolved_pf_id:
+                                m_row[21] = m_row[21] or pf_name
+                                m_row[22] = resolved_pf_id
+                                pf_id = resolved_pf_id
+                                updates.append({"range": f"V{m_rnum}:W{m_rnum}", "values": [[m_row[21], m_row[22]]]})
+
+                        if _clean(m_row[23]).lower() != "yes" and ind_fid:
+                            cf_res = await WriteAPI_Domain_Funnel_async(prof_id, cf_fid, "", "", ind_fid, "MOVED_OUT", "IE Curation Sync", tok, session=http_sess)
+                            if cf_res in ("TRUE", "DONE"):
+                                m_row[23] = "Yes"
+                        if _clean(m_row[24]).lower() != "yes" and ind_fid and pf_id:
+                            pf_res = await WriteAPI_Domain_Funnel_async(prof_id, ind_fid, None, None, pf_id, "MOVED_OUT", "IE Curation Sync", tok, session=http_sess, is_pf_move=True)
+                            if pf_res in ("TRUE", "DONE"):
+                                m_row[24] = "Yes"
+
+                        t_if, t_pf, t_disc, _ = await sync_post_movement_hashtags_async(
+                            dom,
+                            "DONE" if _clean(m_row[23]).lower() == "yes" else _clean(m_row[23]),
+                            "DONE" if _clean(m_row[24]).lower() == "yes" else _clean(m_row[24]),
+                            "",
+                            "",
+                            _clean(m_row[25]),
+                            industry_funnel_id=ind_fid,
+                            output_data_if=_clean(m_row[15]),
+                            token=tok,
+                            session=http_sess,
+                            is_moved=(_clean(m_row[23]).lower() == "yes" or _clean(m_row[24]).lower() == "yes"),
+                        )
+                        tags_str = ", ".join(t for t in (t_if, t_pf, t_disc) if t and t.upper() != "FAILED") or _clean(m_row[25])
+                        m_row[25] = tags_str
+                        eligible_now = (
+                            _clean(m_row[23]).lower() == "yes"
+                            and _clean(m_row[24]).lower() == "yes"
+                            and bool(_clean(m_row[25]))
+                            and bool(pf_id)
+                        )
+                        m_row[26] = "Yes" if eligible_now else "No"
+                        updates.append({"range": f"X{m_rnum}:AA{m_rnum}", "values": [[m_row[23], m_row[24], m_row[25], m_row[26]]]})
+                    except Exception as api_err:
+                        logging.warning(f"IE Sync: post-curation movement error for {dom}: {api_err}")
+
+            if v_val == "done":
+                cdp_vals = [_clean(ie_row[c]) if len(ie_row) > c else "" for c in range(12, 20)]  # AB..AI
+                if any(cdp_vals):
+                    for idx_off, val_c in enumerate(cdp_vals):
+                        if val_c:
+                            m_row[27 + idx_off] = val_c
+                    updates.append({"range": f"AB{m_rnum}:AI{m_rnum}", "values": [m_row[27:35]]})
+
+            x_done = _clean(m_row[23]).lower() in ("yes", "done")
+            y_done = _clean(m_row[24]).lower() in ("yes", "done")
+            z_done = bool(_clean(m_row[25]))
+            aa_done = _clean(m_row[26]).lower() == "yes"
+            movements_complete = x_done and y_done and z_done and aa_done
+
+            merged_cdp = {
+                "company_name": m_row[27],
+                "fy": m_row[28],
+                "logo": m_row[29],
+                "address": m_row[30],
+                "linkedin": m_row[31],
+                "social_media": m_row[32],
+                "email": m_row[33],
+                "phone": m_row[34],
+            }
+            cdp_complete = not compute_cdp_needs_manual(merged_cdp)
+
+            if write_apis_enabled and http_sess is not None and _clean(m_row[2]) and (v_val == "done" or (movements_complete and cdp_complete)):
+                try:
+                    tags_list = [t.strip() for t in m_row[25].split(",") if t.strip()]
+                    cpt_out = await execute_cpt_write_api(
+                        session=http_sess,
+                        domain=dom,
+                        domain_profile_id=_clean(m_row[2]),
+                        cdp_data=merged_cdp,
+                        publish_eligible=(movements_complete and cdp_complete),
+                        hashtags=tags_list or None,
+                    )
+                    if cpt_out.get("status") == "PUBLISHED":
+                        m_row[35] = "Published"
+                except Exception as cpt_err:
+                    logging.warning(f"IE Sync: CPT write error for {dom}: {cpt_err}")
+
+            # Publish gate & Manual-work status cleanup
+            if movements_complete and (v_val == "done" or cdp_complete):
+                updates.append({"range": f"AJ{m_rnum}", "values": [["Published"]]})
+                updates.append({"range": f"AL{m_rnum}", "values": [[""]]})
+            elif u_val == "done" and not cdp_complete:
+                updates.append({"range": f"AK{m_rnum}", "values": [["Company Data Points"]]})
+            elif v_val == "done" and not movements_complete:
+                updates.append({"range": f"AK{m_rnum}", "values": [["Curation"]]})
+
+            synced_count += 1
+    finally:
+        if http_sess is not None:
+            await http_sess.close()
 
     if updates:
         await ws.batch_update(updates, value_input_option="USER_ENTERED")

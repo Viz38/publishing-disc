@@ -1,6 +1,38 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-11] End-to-End Audit Stabilization: Sheet Writer Fix, Raw HTML CDP & CPT Write API, 38-Col Alignment & 24x7 Mode
+Files changed:
+- common/schema_constants.py
+- common/pipeline_engine.py
+- common/local_cache.py
+- common/dashboard_metrics.py
+- common/tracxn_domain_ingestor.py
+- common/raw_data_cleaner.py
+- common/waterfall_scraper.py
+- common/cpt_extractor.py
+- common/ie_router.py
+- common/__init__.py
+- Sheet1/config.py
+- Sheet1/api.py
+- control.sh
+- .env (non-secret runtime flags: `ENABLE_TRACXN_WRITE_APIS=true`, `USE_TECH_CRAWLER=false`)
+- .env.temp (non-secret runtime flags: `ENABLE_TRACXN_WRITE_APIS=true`, `USE_TECH_CRAWLER=false`)
+- Removed deprecated legacy modules: `Sheet1/backlog_manager.py`, `Sheet1/apps_script.gs`, `common/backlog_manager.py`, `common/bulk_pusher.py`, `common/bulk_sync.py`, `common/daily_eligible_exporter.py`, `common/daily_lifecycle.py`, `common/fleet_cluster.py`, `common/fleet_orchestrator.py`, `common/fleet_rebalancer.py`, `common/pipeline_stream.py`, `scripts/`
+Reason:
+Fixed 7 interlocking root causes uncovered in full codebase + live sheet audit:
+1. Extracted `_STREAM_WRITE_BUFFER` and `flush_stream_write_buffer()` cleanly above `write_sheet_data()` in `common/pipeline_engine.py` (restoring broken sheet writes), removed legacy `ad_offset = 30 - start_col` clobbering of `Col AD` (`Logo`), enforced 50-row / 60s coalesced `batch_update`, flushed buffers before IE dispatch and after `"Assigned"`, and aligned `schema_constants.py`, `local_cache.py`, `dashboard_metrics.py`, `Execute_Phase4_Ingestion_Write_APIs`, and TC helpers strictly to 38-column `Console` (`A..AL`) / 22-column `IE Console` (`A..V`).
+2. Updated `common/tracxn_domain_ingestor.py` to query `TS2` `DB` (`gid=1281303344`, never `DB_old`), map Ticket IDs across all TS1/TS2 rows (preferring blank `Col Q`), ingest extra open rows strictly from `TS1` with valid Profile IDs, skip deleted `Sheet2–4` cross-sheet calls when `FLEET_SHEETS=1`, remove unreachable dead lines, and support incremental append-only ingestion (`clear_first=False`) in the 15-min loop and `/sheet1/fetch-domains`.
+3. Fixed substring regex `WF_NOISE_CLASSES` in `common/raw_data_cleaner.py` so Elementor/hero containers are preserved (`aiocorp.io` restored from 4 chars to 4,612 chars), extracted head metadata/JSON-LD before DOM pruning, and added `scrape_domain_with_html()` in `common/waterfall_scraper.py` returning DOM-cleaned text for SD/LD and untouched `raw_html` for Company Data Points while cascading SPAs (`<100` cleaned chars) and bare/`www.` URLs directly without `precheck_resp_ok` false skips.
+4. Resolved `Nvidia_Feed_Model` via `NVIDIA_FEED_GENERATION_MODEL`, honored separate `NIM_SD_LD_API_KEYS`/`NIM_IF_API_KEYS`/`NIM_FEED_API_KEYS` pools, wired `chat_template_kwargs={"enable_thinking": ...}` and `8192` token budgets cleanly into `Nvidia_API_ASYNC`, prevented raw `reasoning_content` leakage into `SD/LD`, handled `"Content insufficient for generating SD or LD"` abstention gates cleanly, guarded `load_centralised_prompts()` against caching empty maps, and added `_if_name_variants()` plural/singular lookup for `Business Services` / `Consumer Services`.
+5. Rebuilt `common/cpt_extractor.py` to query `smcp_lookup.sqlite3` (`headquarters` + `country_code`), domain-indexed `logo_picks.json`, `ce_cache.json`, `ddgs/serper_candidates.json`, `rw_cache.json`, `tc_content.db`/`tc_content_cache.json`, deterministic untouched `raw_html` contact/social/logo parser, live `/api/4.0/socialmediainternal`, Serper, CompanyEnrich, multi-key `NVIDIA_KEY_1..27` NIM fallback, `compute_cdp_needs_manual()`, and `execute_cpt_write_api()` (`PUT /data/entities/2.0/domain-profile` with `/api/3.0/locations` & `isPublic` guard, `PUBLISHED` gated strictly on `X, Y, Z, AA`), running in parallel even when Stage 1 scraping/SD-LD fails.
+6. Added `import os`, SA failover, `Out`-sheet skipping, Ticket ID hydration, independent Curation + Company Data Points routing (including `"Both"`), and post-IE sync downstream Tracxn movement + CPT Write API execution in `common/ie_router.py`.
+7. Removed 12:00 AM / 23:30 IST cutoffs across `pipeline_engine.py`, `local_cache.py`, and `Sheet1/api.py`, restored the `_process_supervisor_loop()` child PID crash watchdog, updated `_continuous_24x7_loop()` to append-only fetches, removed `pkill -f "cloudflared"` and Sheet2–4 ports from `control.sh`, and removed unused legacy modules.
+Related tests:
+- `python3 -m py_compile common/*.py Sheet1/*.py` + `bash -n control.sh`: passed
+- `python3 -m unittest Temp_Test.verify_or_engine_audit -v`: 17/17 tests passing (unit, E2E mocks, static/syntax, regression suite, and live read-only Console/Config/Roster check)
+- Live read-only verification: `13,512` Ticket IDs mapped (`TS1 + TS2 DB`), `Business Services` / `Consumer Services` Feed prompts resolved, `aiocorp.io` (`4,612` clean / `130,840` raw) & `vibrant.club` (`1,592` clean / `19,066` raw) scraped with live `AB..AI` CDP extraction & valid NIM `SD/LD` generation.
+
 ## [2026-12-11] Full Code Audit, 38-Col Console Alignment, SA Failover & IE Wiring
 Files changed:
 - common/tracxn_domain_ingestor.py

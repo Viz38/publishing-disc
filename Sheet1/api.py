@@ -40,28 +40,25 @@ api_log_path = os.path.join(LOGS_DIR, 'api.logs')
 
 from common import (
     LocalSheetCache,
-    is_5am_ist_cutoff,
-    is_pre_cutoff_window,
     get_now_ist,
     ExecutionTracker,
-    BacklogManager,
-    FleetSummarizeRequest,
-    should_trigger_daily_guardian,
-    reload_all_common_modules,
 )
 from common.local_cache import is_pid_alive
 from common.dashboard_metrics import build_sheet_status_payload
-from common.daily_lifecycle import (
-    append_carryover_backlog_sync,
-    coordinate_daily_eligible_export,
-    get_eligible_domains_payload,
-    get_sheet_num_from_dir,
-    snapshot_sheet_before_clear,
-)
 
 EXEC_STATE_FILE = os.path.join(BASE_DIR, ".execution_state.json")
 EXEC_TRACKER = ExecutionTracker(EXEC_STATE_FILE)
-BACKLOG_MANAGER = BacklogManager(os.path.join(BASE_DIR, ".scraped_backlog.json"))
+
+
+def reload_all_common_modules() -> None:
+    """Reload mutable common submodules in-process before scheduled fetch cycles."""
+    import importlib
+    for name, mod in list(sys.modules.items()):
+        if name.startswith("common.") and mod is not None:
+            try:
+                importlib.reload(mod)
+            except Exception:
+                pass
 
 try:
     LOCAL_CACHE = LocalSheetCache(CACHE_FILE)
@@ -101,198 +98,34 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-async def _daily_5am_ist_watchdog():
+async def _process_supervisor_loop():
     """
-    Background watchdog checking every 15 seconds:
-    At 12:00 AM IST daily (00:00:00 - 00:04:59 IST), daily sheet clearing and domain refresh occurs.
-    1. Terminates any active pipeline running for this sheet to prevent writing stale results.
-    2. Snapshots eligible next-department domains & uncompleted carryover backlog before clear/rotation,
-       and exports consolidated fleet eligible domains to Discovery Daily Processing sheet.
-    3. Clears the Google Sheet (keeping rows 1 & 2) when online and rotates discovery_cache.csv.
-    4. Auto-triggers clear-and-fetch rollover once cutoff passes (00:05 - 00:59 IST).
+    24x7 Continuous Process Supervisor (every 15 seconds):
+      1. Detects unexpected child pipeline termination and schedules Smart Resume.
+      2. Auto-starts idle uncompleted batches when domains remain unfinished.
     """
-    last_rotated_date = None
-    last_cleared_date = None
-    last_snapshot_date = None
     last_auto_start_attempt_ts = 0.0
-    local_eligible_recs = []
-    FLUSH_FILE = os.path.join(BASE_DIR, ".flush_requested")
-    sheet_num = get_sheet_num_from_dir(BASE_DIR)
-    logger.info("🕒 24x7 Continuous Mode enabled (Daily 12:00 AM cutoff watchdog disabled).")
-    return
+    logger.info("🕒 24x7 Continuous Mode enabled (Crash Supervisor active; daily cutoffs disabled).")
     while True:
         try:
-            now_ist = get_now_ist()
-            current_date_str = now_ist.strftime("%Y-%m-%d")
-
-            if is_pre_cutoff_window(now_ist):
-                # 11:30 PM IST Pre-Cutoff Flush: Signal active pipeline to stop taking new scrapes
-                if not os.path.exists(FLUSH_FILE):
-                    try:
-                        with open(FLUSH_FILE, "w") as f:
-                            f.write(f"flush_requested_at={now_ist.isoformat()}")
-                        logger.warning("🚨 [11:30 PM IST Watchdog] Created .flush_requested to trigger pre-cutoff flush!")
-                    except Exception as fe:
-                        logger.error(f"Error creating .flush_requested: {fe}")
-
-            # Outside wind-down / cutoff (00:05 AM - 23:29 PM IST): Clear .flush_requested
-            if not is_pre_cutoff_window(now_ist) and not is_5am_ist_cutoff(now_ist):
-                if os.path.exists(FLUSH_FILE):
-                    try:
-                        os.remove(FLUSH_FILE)
-                        logger.info("Cleared .flush_requested after 12:00 AM cutoff window.")
-                    except Exception:
-                        pass
-
             is_one_shot = os.getenv("ONE_SHOT_MODE", "false").strip().lower() in ("true", "1", "yes")
-            if is_5am_ist_cutoff(now_ist):
-                if is_one_shot:
-                    logger.info("ℹ️ [12:00 AM Cutoff] ONE_SHOT_MODE active. Preserving active pipeline across cutoff.")
+            if state.get("active_pid") is None and state.get("current_task") is None:
+                if is_one_shot and state.get("status") == "succeeded":
+                    pass
                 else:
-                    # 1. Terminate any running pipeline
-                    active_pid = state.get("active_pid")
-                    if active_pid or state.get("status") in ("running", "stopping"):
-                        logger.warning(
-                            f"⏰ 12:00 AM IST Daily Cutoff reached! Terminating active pipeline PID {active_pid} "
-                            "so daily domain refresh can run cleanly."
-                        )
-                        if active_pid:
-                            try:
-                                os.kill(active_pid, signal.SIGTERM)
-                                await asyncio.sleep(1)
-                                try:
-                                    os.kill(active_pid, 0)
-                                    os.kill(active_pid, signal.SIGKILL)
-                                except OSError:
-                                    pass
-                            except Exception as e:
-                                logger.error(f"Error terminating PID {active_pid}: {e}")
-
-                        async with state_lock:
-                            state["status"] = "idle"
-                            state["is_stopping"] = False
-                            state["active_pid"] = None
-                            state["current_task"] = None
-
-                        EXEC_TRACKER.record_5am_cutoff()
-
-                        if os.path.exists(STOP_FILE):
-                            try: os.remove(STOP_FILE)
-                            except Exception: pass
-                        if os.path.exists(ACTIVE_FILE):
-                            try: os.remove(ACTIVE_FILE)
-                            except Exception: pass
-
-                target_sheet_id = settings.CF_SHEET_ID
-                target_sheet_name = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
-                sync_gc = None
-                try:
-                    from common.tracxn_domain_ingestor import get_gspread_client as get_sync_gspread_client
-                    sync_gc = await asyncio.to_thread(get_sync_gspread_client)
-                except Exception as sge:
-                    logger.warning(f"Could not init sync GSpread client during 12:00 AM cutoff: {sge}")
-
-                # 2a. BEFORE clear & cache rotation: snapshot eligible domains & uncompleted carryover backlog
-                if last_snapshot_date != current_date_str:
-                    try:
-                        local_eligible_recs = await asyncio.to_thread(
-                            snapshot_sheet_before_clear,
-                            base_dir=BASE_DIR,
-                            sync_gc=sync_gc,
-                            sheet_id=target_sheet_id,
-                            sheet_name=target_sheet_name,
-                            local_cache=LOCAL_CACHE,
-                            backlog_manager=BACKLOG_MANAGER,
-                            snapshot_date=current_date_str,
-                        )
-                        last_snapshot_date = current_date_str
-                    except Exception as se:
-                        logger.error(f"Error capturing 12:00 AM pre-clear snapshot: {se}")
-
-                # 2b. Consolidated fleet export to Discovery Daily Processing sheet
-                try:
-                    await coordinate_daily_eligible_export(
-                        base_dir=BASE_DIR,
-                        sync_gc=sync_gc,
-                        sheet_num=sheet_num,
-                        snapshot_date=current_date_str,
-                        local_records=local_eligible_recs,
-                        now_ist=now_ist,
-                    )
-                except Exception as ee:
-                    logger.error(f"Error coordinating 12:00 AM daily eligible export: {ee}")
-
-                # 2c. When not in CSV-only mode, clear sheet keeping only row 1 and 2
-                if last_cleared_date != current_date_str:
-                    try:
-                        from main import get_gspread_client
-                        from common.bulk_pusher import handle_5am_sheet_cleanup
-                        primary_mgr = await get_gspread_client()
-                        if primary_mgr and target_sheet_id:
-                            gc = await primary_mgr.authorize()
-                            cleared, reason = await handle_5am_sheet_cleanup(
-                                sheet_dir=BASE_DIR,
-                                client=gc,
-                                sheet_id=target_sheet_id,
-                                sheet_name=target_sheet_name,
-                                keep_rows=2
+                    prog = state.get("progress", {})
+                    total_domains = prog.get("total", 0)
+                    current_done = prog.get("fully_completed", 0) or prog.get("current", 0)
+                    if total_domains > 0 and current_done < total_domains:
+                        now_ts = time.time()
+                        if now_ts - last_auto_start_attempt_ts >= 60:
+                            last_auto_start_attempt_ts = now_ts
+                            logger.info(
+                                f"🌟 [Self-Healing Supervisor] Unstarted domains detected in sheet "
+                                f"({current_done}/{total_domains} completed). Auto-starting pipeline from Row 3..."
                             )
-                            if cleared:
-                                logger.info(f"🧹 [12:00 AM Cutoff] Sheet {target_sheet_id} cleared (kept rows 1 & 2).")
-                                async with state_lock:
-                                    state["status"] = "idle"
-                                    state["is_stopping"] = False
-                                    state["active_pid"] = None
-                                    state["current_task"] = None
-                            else:
-                                logger.info(f"ℹ️ [12:00 AM Cutoff] Sheet cleanup skipped: {reason}")
-                        last_cleared_date = current_date_str
-                    except Exception as ce:
-                        logger.error(f"Error during 12:00 AM sheet cleanup: {ce}")
-
-                # 3. Rotate daily cache once per day during the 12:00 AM window
-                if last_rotated_date != current_date_str and LOCAL_CACHE:
-                    try:
-                        archived = LOCAL_CACHE.rotate_daily_cache(ARCHIVE_CACHE_DIR, current_dt=now_ist)
-                        last_rotated_date = current_date_str
-                        logger.info(f"📦 12:00 AM IST Daily Cache Rotation complete. Archived to {archived}, fresh cache active.")
-                    except Exception as re:
-                        logger.error(f"Error during daily cache rotation: {re}")
-
-            # 4. Autonomous Daily Guardian (Self-healing daily restart & rollover)
-            saved_exec_state = EXEC_TRACKER.get_state()
-            should_start_today, start_reason = should_trigger_daily_guardian(saved_exec_state, state, current_dt=now_ist)
-            if should_start_today:
-                now_ts = time.time()
-                if now_ts - last_auto_start_attempt_ts >= 60:
-                    last_auto_start_attempt_ts = now_ts
-                    logger.info(
-                        f"🌟 [Autonomous Daily Guardian] Triggering daily batch start: reason={start_reason} "
-                        f"for date {current_date_str} at {now_ist.strftime('%H:%M:%S')} IST..."
-                    )
-                    asyncio.create_task(run_clear_and_fetch_task(settings.CF_SHEET_ID))
-
-            # 5. Autonomous Self-Healing Pipeline Launcher (Runs outside maintenance cutoff)
-            is_one_shot = os.getenv("ONE_SHOT_MODE", "false").strip().lower() in ("true", "1", "yes")
-            if not is_pre_cutoff_window(now_ist) and not is_5am_ist_cutoff(now_ist):
-                if state.get("active_pid") is None and state.get("current_task") is None:
-                    # In one-shot mode, do not self-heal or restart if pipeline succeeded
-                    if is_one_shot and state.get("status") == "succeeded":
-                        pass
-                    else:
-                        prog = state.get("progress", {})
-                        total_domains = prog.get("total", 0)
-                        current_done = prog.get("fully_completed", 0) or prog.get("current", 0)
-                        if total_domains > 0 and current_done < total_domains:
-                            now_ts = time.time()
-                            if now_ts - last_auto_start_attempt_ts >= 60:
-                                last_auto_start_attempt_ts = now_ts
-                                logger.info(
-                                    f"🌟 [Self-Healing Watchdog] Unstarted domains detected in sheet "
-                                    f"({current_done}/{total_domains} completed). Auto-starting pipeline from Row 3..."
-                                )
-                                pipeline_req = RunRequest(start_row=3, mode="full", sheet_id=settings.CF_SHEET_ID)
-                                asyncio.create_task(run_pipeline_task(pipeline_req))
+                            pipeline_req = RunRequest(start_row=3, mode="full", sheet_id=settings.CF_SHEET_ID)
+                            asyncio.create_task(run_pipeline_task(pipeline_req))
 
             # Supervisor: check if active_pid died unexpectedly while state was running
             active_pid = state.get("active_pid")
@@ -318,16 +151,14 @@ async def _daily_5am_ist_watchdog():
 
             await asyncio.sleep(15)
         except Exception as e:
-            logger.error(f"Exception in _daily_5am_ist_watchdog: {e}")
+            logger.error(f"Exception in _process_supervisor_loop: {e}")
             await asyncio.sleep(15)
+
 
 async def _delayed_smart_resume(req: RunRequest, delay_sec: int):
     """Waits for a buffer, then autonomously smart-resumes the pipeline where it left off."""
     logger.info(f"⏳ Waiting {delay_sec}s buffer before autonomous smart resume...")
     await asyncio.sleep(delay_sec)
-    if is_5am_ist_cutoff():
-        logger.warning("11:30 PM IST cutoff reached during resume delay. Postponing resume.")
-        return
     if state["status"] in ("running", "stopping"):
         logger.info("Pipeline already running or stopping. Skipping auto-resume.")
         return
@@ -349,7 +180,7 @@ async def _ie_clear_time_monitor_loop():
 
 
 async def _continuous_24x7_loop():
-    """24x7 continuous loop: at launch (after 5s) and every 15 minutes, fetch fresh domains and run pipeline if idle."""
+    """24x7 continuous loop: at launch (after 5s) and every 15 minutes, append non-duplicate new domains and run pipeline if idle."""
     await asyncio.sleep(5)
     while True:
         try:
@@ -361,15 +192,15 @@ async def _continuous_24x7_loop():
             if busy:
                 logger.info("⏳ [24x7 Loop] Pipeline/fetch already in progress; skipping this 15-min cycle.")
             else:
-                logger.info("🔄 [24x7 Loop] Starting automatic domain fetch + pipeline run...")
-                await run_clear_and_fetch_task(settings.CF_SHEET_ID)
+                logger.info("🔄 [24x7 Loop] Starting incremental non-duplicate domain fetch + pipeline run...")
+                await run_clear_and_fetch_task(settings.CF_SHEET_ID, clear_first=False)
         except Exception as e:
             logger.error(f"❌ [24x7 Loop] Error in 15-min cycle: {e}", exc_info=True)
         await asyncio.sleep(900)
 
 @app.on_event("startup")
 async def startup_event():
-    asyncio.create_task(_daily_5am_ist_watchdog())
+    asyncio.create_task(_process_supervisor_loop())
     asyncio.create_task(_continuous_24x7_loop())
     asyncio.create_task(_ie_clear_time_monitor_loop())
 
@@ -528,10 +359,6 @@ async def run_pipeline_task(request: RunRequest):
             logger.info("CF-1 pipeline stopped gracefully by user")
             EXEC_TRACKER.record_user_stop()
             state["status"] = "stopped"
-        elif is_5am_ist_cutoff():
-            logger.warning("CF-1 pipeline stopped due to 11:30 PM IST daily cutoff")
-            EXEC_TRACKER.record_5am_cutoff()
-            state["status"] = "idle"
         elif process.returncode == 0:
             logger.info("CF-1 pipeline completed successfully")
             EXEC_TRACKER.record_completion()
@@ -589,14 +416,15 @@ def _get_status_response():
             raw_tokens = [settings.Tracxn_API_Token]
         active_tc = len(raw_tokens) if raw_tokens else 30
 
+    all_env_nim = list(dict.fromkeys([
+        k.strip()
+        for env_name in ("NIM_SD_LD_API_KEYS", "NIM_IF_API_KEYS", "NIM_FEED_API_KEYS", "NIM_API_KEYS")
+        for k in os.getenv(env_name, "").split(",")
+        if k.strip()
+    ]))
     active_nim = prog.get("active_nim_keys", 0)
     if not active_nim and state["status"] in ("running", "stopping"):
-        nim_keys = [k.strip() for k in os.getenv("NIM_API_KEYS", "").split(",") if k.strip()]
-        from common import get_fleet_sheet_count, get_sharded_nim_keys
-        svc_name = getattr(settings, "SERVICE_NAME", "")
-        shard_idx = 2 if ("CF-2" in svc_name or "Sheet2" in BASE_DIR) else (4 if ("Filter-V2" in svc_name or "Sheet4" in BASE_DIR) else (3 if ("CF-3" in svc_name or "Sheet3" in BASE_DIR) else 1))
-        sharded = get_sharded_nim_keys(shard_idx, total_sheets=get_fleet_sheet_count(), keys=nim_keys)
-        active_nim = len(sharded) if sharded else 8
+        active_nim = len(all_env_nim) or 8
     
     active_workers_count = prog.get("active_workers", 48 if state["status"] in ("running", "stopping") else 0)
     nim_w = prog.get("nim_workers", 16)
@@ -714,7 +542,7 @@ def _get_status_response():
         "active_tc_keys": active_tc,
         "total_tc_keys": prog.get("total_tc_keys", 13),
         "active_nim_keys": active_nim,
-        "total_nim_keys": len([k for k in os.getenv("NIM_API_KEYS", "").split(",") if k.strip()]) or 37,
+        "total_nim_keys": len(all_env_nim) or 37,
         "workers_per_phase": workers_phase,
         "active_workers": active_workers_count,
         "cpu_percent": cpu_pct,
@@ -831,12 +659,6 @@ for prefix in ["/discovery", "/sheet1"]:
 @app.post("/discovery/start", dependencies=[Depends(verify_token)])
 @app.post("/sheet1/start", dependencies=[Depends(verify_token)])
 async def start_pipeline(req: RunRequest, background_tasks: BackgroundTasks):
-    if is_5am_ist_cutoff():
-        return {
-            "status": "error",
-            "message": "Cannot start pipeline between 12:00 - 12:05 AM IST. Daily domain refresh in progress."
-        }
-
     if state.get("current_task") == "clear_and_fetch" or state["status"] in ("running", "stopping"):
         return {"status": "error", "message": "Pipeline or domain fetch already running/stopping for this sheet"}
 
@@ -854,10 +676,10 @@ async def start_pipeline(req: RunRequest, background_tasks: BackgroundTasks):
     background_tasks.add_task(run_pipeline_task, req)
     return {"status": "accepted", "sheet_id": req.sheet_id or settings.CF_SHEET_ID}
 
-async def run_clear_and_fetch_task(sheet_id: str):
+async def run_clear_and_fetch_task(sheet_id: str, clear_first: bool = False):
     async with state_lock:
         if state.get("current_task") == "clear_and_fetch":
-            logger.info(f"ℹ️ Clear & Fetch already in progress for sheet {sheet_id}. Skipping redundant call.")
+            logger.info(f"ℹ️ Fetch already in progress for sheet {sheet_id}. Skipping redundant call.")
             return
         state["current_task"] = "clear_and_fetch"
 
@@ -871,50 +693,42 @@ async def run_clear_and_fetch_task(sheet_id: str):
             "name": f"Sheet-{sheet_id[:8]}",
             "sheet_id": sheet_id
         }
-        count = await asyncio.to_thread(ingestor.ingest_domains_for_sheet, sheet_cfg, clear_first=True)
-        logger.info(f"✅ Live Ingestion completed for sheet {sheet_id}: {count} domains ingested.")
+        count = await asyncio.to_thread(ingestor.ingest_domains_for_sheet, sheet_cfg, clear_first=clear_first)
+        logger.info(f"✅ Live Ingestion completed for sheet {sheet_id} (clear_first={clear_first}): {count} domains ingested.")
 
-        if count and count > 0:
-            init_prog = {
-                "current": 0,
-                "total": count,
-                "success": 0,
-                "fail": 0,
-                "scraped_count": 0,
-                "tc_success": 0,
-                "nim_count": 0,
-                "gemini_count": 0,
-                "tracxn_count": 0,
-                "eligible_completed": 0,
-                "phase": "Starting fresh daily batch",
-                "stage_details": f"Ingested {count} fresh domains",
-                "pending_tc": 0,
-                "mode": "full"
-            }
-            try:
-                with open(PROGRESS_FILE, "w") as pf:
-                    json.dump(init_prog, pf)
-            except Exception:
-                pass
-            state["progress"] = init_prog
-
-            if is_5am_ist_cutoff():
-                dt = get_now_ist()
-                wait_secs = max(5, (5 - dt.minute) * 60 - dt.second + 2)
-                logger.info(f"⏳ Clear & Fetch completed ({count} domains). Waiting {wait_secs}s for 12:05 AM IST cutoff window to pass before starting pipeline...")
-                await asyncio.sleep(wait_secs)
+        if (count and count > 0) or (not clear_first):
+            if count and count > 0:
+                init_prog = {
+                    "current": 0,
+                    "total": count,
+                    "success": 0,
+                    "fail": 0,
+                    "scraped_count": 0,
+                    "tc_success": 0,
+                    "nim_count": 0,
+                    "gemini_count": 0,
+                    "tracxn_count": 0,
+                    "eligible_completed": 0,
+                    "phase": "Starting fresh batch",
+                    "stage_details": f"Ingested {count} new unique domains",
+                    "pending_tc": 0,
+                    "mode": "full"
+                }
+                try:
+                    with open(PROGRESS_FILE, "w") as pf:
+                        json.dump(init_prog, pf)
+                except Exception:
+                    pass
+                state["progress"] = init_prog
 
             logger.info(f"🚀 Auto-starting discovery engine pipeline for sheet {sheet_id} (start_row=3, mode=full)...")
             EXEC_TRACKER.reset_retry_count()
             pipeline_req = RunRequest(start_row=3, mode="full", sheet_id=sheet_id)
             await run_pipeline_task(pipeline_req)
-
-            # Note: Advance pre-crawl is scheduled daily at 11:05 PM IST via crontab (run_daily_precrawl.sh).
-            # No redundant spawn needed here.
         else:
             logger.warning(f"⚠️ Clear & Fetch returned {count} domains for sheet {sheet_id}. Downstream pipeline auto-start skipped to prevent running on an empty sheet.")
     except Exception as e:
-        logger.error(f"❌ Clear & Fetch failed for sheet {sheet_id}: {e}", exc_info=True)
+        logger.error(f"❌ Fetch task failed for sheet {sheet_id}: {e}", exc_info=True)
     finally:
         async with state_lock:
             if state.get("current_task") == "clear_and_fetch":
@@ -922,14 +736,23 @@ async def run_clear_and_fetch_task(sheet_id: str):
 
 @app.post("/discovery/clear-and-fetch", dependencies=[Depends(verify_token)])
 @app.post("/sheet1/clear-and-fetch", dependencies=[Depends(verify_token)])
-@app.post("/discovery/fetch-domains", dependencies=[Depends(verify_token)])
-@app.post("/sheet1/fetch-domains", dependencies=[Depends(verify_token)])
 async def clear_and_fetch_domains_route(background_tasks: BackgroundTasks, req: Optional[RunRequest] = None):
     target_sheet_id = (req.sheet_id if req else None) or settings.CF_SHEET_ID
-    background_tasks.add_task(run_clear_and_fetch_task, target_sheet_id)
+    background_tasks.add_task(run_clear_and_fetch_task, target_sheet_id, True)
     return {
         "status": "accepted",
         "message": "Clear and fetch domains initiated in background",
+        "sheet_id": target_sheet_id
+    }
+
+@app.post("/discovery/fetch-domains", dependencies=[Depends(verify_token)])
+@app.post("/sheet1/fetch-domains", dependencies=[Depends(verify_token)])
+async def fetch_domains_route(background_tasks: BackgroundTasks, req: Optional[RunRequest] = None):
+    target_sheet_id = (req.sheet_id if req else None) or settings.CF_SHEET_ID
+    background_tasks.add_task(run_clear_and_fetch_task, target_sheet_id, False)
+    return {
+        "status": "accepted",
+        "message": "Incremental non-duplicate domain fetch initiated in background",
         "sheet_id": target_sheet_id
     }
 
@@ -960,171 +783,6 @@ async def get_fleet_cache(domain: str):
         if rec:
             return {"status": "ok", "found": True, "domain": clean_d, "record": rec}
     return {"status": "ok", "found": False, "domain": clean_d, "record": None}
-
-@app.post("/fleet/co-process/nim-summarize", dependencies=[Depends(verify_token)])
-async def co_process_nim_summarize(req: FleetSummarizeRequest):
-    results = []
-    try:
-        from main import Nvidia_API_ASYNC
-    except ImportError:
-        Nvidia_API_ASYNC = None
-
-    for item in req.items:
-        domain = item.get("domain", "")
-        prompt = item.get("prompt", "")
-        summary = ""
-        success = False
-        if Nvidia_API_ASYNC and prompt:
-            try:
-                summary = await Nvidia_API_ASYNC(prompt)
-                success = bool(summary and len(summary) > 20)
-            except Exception as e:
-                logger.error(f"Peer co-processing failed for {domain}: {e}")
-        results.append({
-            "domain": domain,
-            "success": success,
-            "summary": summary
-        })
-    return {"status": "ok", "results": results}
-
-@app.get("/fleet/staged-domains", dependencies=[Depends(verify_token)])
-async def get_sheet_staged_domains():
-    folder_name = os.path.basename(BASE_DIR)
-    domains = set()
-    staged_json = os.path.join(BASE_DIR, "staged_domains.json")
-    if os.path.exists(staged_json):
-        try:
-            with open(staged_json, "r", encoding="utf-8") as f:
-                d_list = json.load(f)
-                if isinstance(d_list, list):
-                    domains.update(d.strip().lower() for d in d_list if d)
-        except Exception:
-            pass
-
-    precrawl_csv = os.path.join(BASE_DIR, "next_day_pre_crawl.csv")
-    if os.path.exists(precrawl_csv):
-        try:
-            import csv
-            with open(precrawl_csv, "r", encoding="utf-8") as cf:
-                for row in csv.reader(cf):
-                    if row and row[0].strip():
-                        domains.add(row[0].strip().lower())
-        except Exception:
-            pass
-
-    return {
-        "status": "ok",
-        "sheet": folder_name,
-        "count": len(domains),
-        "domains": list(domains)
-    }
-
-@app.get("/fleet/historical-domains", dependencies=[Depends(verify_token)])
-async def get_sheet_historical_domains(days: int = 7):
-    from common.fleet_deduplicator import DailyProcessedRegistry
-    registry = DailyProcessedRegistry()
-    domains = registry.get_historical_processed(days=days, include_peer_endpoints=False)
-    return {
-        "status": "ok",
-        "sheet": os.path.basename(BASE_DIR),
-        "days": days,
-        "count": len(domains),
-        "domains": list(domains)
-    }
-
-class FleetFetchAndStageRequest(BaseModel):
-    exclusions: Optional[List[str]] = None
-
-@app.post("/fleet/fetch-and-stage", dependencies=[Depends(verify_token)])
-async def fetch_and_stage_route(req: Optional[FleetFetchAndStageRequest] = None):
-    folder_name = os.path.basename(BASE_DIR)
-    sheet_num = int(folder_name.replace("Sheet", "") if "Sheet" in folder_name else 1)
-    from common.fleet_orchestrator import FLEET_NODES, fetch_and_stage_sheet, get_peer_staged_domains, initialize_fleet_exclusion_pool
-    exclusions = initialize_fleet_exclusion_pool()
-    if req and req.exclusions:
-        exclusions.update(d.strip().lower() for d in req.exclusions if d)
-    preceding_sheets = [s for s in sorted(FLEET_NODES.keys()) if s < sheet_num]
-    if preceding_sheets:
-        peer_doms = await get_peer_staged_domains(preceding_sheets)
-        exclusions.update(peer_doms)
-
-    rows = await fetch_and_stage_sheet(sheet_num, exclusions)
-    return {
-        "status": "ok",
-        "sheet": folder_name,
-        "domains_staged": len(rows)
-    }
-
-@app.post("/fleet/generate-job-ids", dependencies=[Depends(verify_token)])
-async def generate_job_ids_route():
-    folder_name = os.path.basename(BASE_DIR)
-    sheet_num = int(folder_name.replace("Sheet", "") if "Sheet" in folder_name else 1)
-    from common.fleet_orchestrator import dispatch_job_generation_task
-    await dispatch_job_generation_task(sheet_num)
-    return {
-        "status": "ok",
-        "sheet": folder_name,
-        "message": "Background Tech Crawler Job ID generation dispatched"
-    }
-
-@app.get("/fleet/eligible-domains", dependencies=[Depends(verify_token)])
-async def fleet_eligible_domains_route(date: Optional[str] = None):
-    try:
-        from common.tracxn_domain_ingestor import get_gspread_client as get_sync_gspread_client
-        sync_gc = await asyncio.to_thread(get_sync_gspread_client)
-    except Exception:
-        sync_gc = None
-    target_sheet_name = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "Console")
-    return await asyncio.to_thread(
-        get_eligible_domains_payload,
-        base_dir=BASE_DIR,
-        sync_gc=sync_gc,
-        sheet_id=settings.CF_SHEET_ID,
-        sheet_name=target_sheet_name,
-        local_cache=LOCAL_CACHE,
-        date_param=date,
-    )
-
-@app.post("/fleet/orchestrate-precrawl", dependencies=[Depends(verify_token)])
-async def orchestrate_precrawl_route():
-    from common.fleet_orchestrator import orchestrate_fleet_precrawl_relay
-    report = await orchestrate_fleet_precrawl_relay()
-    return report
-
-class ExportEligibleRequest(BaseModel):
-    sheet_num: Optional[int] = None
-    snapshot_date: Optional[str] = None
-    trigger_next: bool = True
-
-@app.post("/fleet/export-eligible", dependencies=[Depends(verify_token)])
-async def fleet_export_eligible_route(
-    background_tasks: BackgroundTasks,
-    req: Optional[ExportEligibleRequest] = None
-):
-    folder_name = os.path.basename(BASE_DIR)
-    default_num = int(folder_name.replace("Sheet", "") if "Sheet" in folder_name else 1)
-    from common.key_manager import get_fleet_role
-    if get_fleet_role() == "nim" and (req is None or not req.sheet_num):
-        target_num = 5
-    else:
-        target_num = req.sheet_num if (req and req.sheet_num) else default_num
-
-    snap_date = req.snapshot_date if req else None
-    trig_next = req.trigger_next if req else True
-
-    from common.daily_eligible_exporter import export_sheet_eligible_relay_node
-    background_tasks.add_task(
-        export_sheet_eligible_relay_node,
-        sheet_num=target_num,
-        snapshot_date=snap_date,
-        trigger_next=trig_next,
-    )
-    return {
-        "status": "accepted",
-        "sheet_num": target_num,
-        "folder": folder_name,
-        "message": f"Relay export started in background for node {target_num}"
-    }
 
 if __name__ == "__main__":
     import uvicorn

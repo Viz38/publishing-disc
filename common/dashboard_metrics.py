@@ -10,19 +10,37 @@ from common.gsheet_circuit_breaker import is_csv_only_mode
 logger = logging.getLogger(__name__)
 
 # 57-column 0-based indices
-IDX_DOMAIN = 0                 # Col A
-IDX_PROFILE_ID = 10            # Col K
-IDX_TC_JOB_ID = 21             # Col V
-IDX_TC_STATUS = 23             # Col X
-IDX_RAW_DATA = 29              # Col AD
-IDX_NIM_STATUS = 34            # Col AI
-IDX_NIM_SUMMARY = 35           # Col AJ
-IDX_GEMINI_IF = 37             # Col AL
-IDX_GEMINI_FEED = 43           # Col AR
-IDX_PUB_FUNNEL_NAME = 46       # Col AU
-IDX_PUB_FUNNEL_ID = 47         # Col AV
-IDX_CF_IF_STATUS = 49          # Col AX
-IDX_IF_PF_STATUS = 51          # Col AZ
+from common.schema_constants import (
+    IDX_CF_IF_MOVEMENT,
+    IDX_DOMAIN,
+    IDX_ELIGIBLE_CPT,
+    IDX_ENGINE_CLEAR_TIME,
+    IDX_ENGINE_PICK_TIME,
+    IDX_FEED_ID,
+    IDX_FEED_NAME,
+    IDX_FEED_NUM,
+    IDX_FEED_VERIFICATION,
+    IDX_HASHTAGS_ADDED,
+    IDX_IF_PF_MOVEMENT,
+    IDX_INDUSTRY_ID,
+    IDX_INDUSTRY_NAME,
+    IDX_INDUSTRY_NUM,
+    IDX_LD,
+    IDX_PLATFORM_LINK,
+    IDX_PROFILE_ID,
+    IDX_PUB_FUNNEL_ID,
+    IDX_PUB_FUNNEL_NAME,
+    IDX_SD,
+    IDX_STATUS,
+    IDX_TICKET_ID,
+    TOTAL_SCHEMA_COLUMNS,
+    pad_row,
+    split_sd_ld,
+)
+
+# Compatibility aliases for any callers referencing old IDX_* names
+IDX_CF_IF_STATUS = IDX_CF_IF_MOVEMENT
+IDX_IF_PF_STATUS = IDX_IF_PF_MOVEMENT
 
 _DONE_STATUSES = {
     "DONE", "TRUE", "YES", "MOVED", "MOVED_OUT",
@@ -45,19 +63,28 @@ def normalize_domain(domain: Any) -> str:
     return d
 
 
-def _pad_57(row: Sequence[Any]) -> List[str]:
-    out = [str(x) if x is not None else "" for x in row[:57]]
-    if len(out) < 57:
-        out.extend([""] * (57 - len(out)))
-    return out
+def _pad_38(row: Sequence[Any]) -> List[str]:
+    return pad_row(row, TOTAL_SCHEMA_COLUMNS)
+
+
+_pad_57 = _pad_38
+
+
+def _extract_row_domain(raw_row: Sequence[Any]) -> str:
+    if not raw_row or len(raw_row) <= IDX_DOMAIN:
+        return ""
+    dom = str(raw_row[IDX_DOMAIN] or "").strip()
+    if not dom or dom.lower() == "domain":
+        return ""
+    return dom
 
 
 def hydrate_row_from_cache(
     row: Sequence[Any],
     cache_map: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[str]:
-    """Pads row to 57 cols and fills empty/stale phase fields from discovery cache."""
-    padded = _pad_57(row)
+    """Pads row to 38 cols and fills empty/stale phase fields from discovery cache."""
+    padded = _pad_38(row)
     if not cache_map:
         return padded
 
@@ -66,17 +93,30 @@ def hydrate_row_from_cache(
     if not rec:
         return padded
 
+    summary_raw = str(rec.get("output_data_summery") or "").strip()
+    sd_val, ld_val = split_sd_ld(summary_raw)
+
     field_map = (
-        ("tc_job_id", IDX_TC_JOB_ID),
-        ("tc_status", IDX_TC_STATUS),
-        ("summary_status", IDX_NIM_STATUS),
-        ("output_data_summery", IDX_NIM_SUMMARY),
-        ("output_data_if", IDX_GEMINI_IF),
-        ("output_data_feed", IDX_GEMINI_FEED),
+        ("ticket_id", IDX_TICKET_ID),
+        ("domain_profile_id", IDX_PROFILE_ID),
+        ("platform_link", IDX_PLATFORM_LINK),
+        ("engine_pick_time", IDX_ENGINE_PICK_TIME),
+        ("engine_clear_time", IDX_ENGINE_CLEAR_TIME),
+        ("status", IDX_STATUS),
+        ("tc_status", IDX_STATUS),
+        ("ind_num", IDX_INDUSTRY_NUM),
+        ("output_data_if", IDX_INDUSTRY_NAME),
+        ("ind_id", IDX_INDUSTRY_ID),
+        ("feed_num", IDX_FEED_NUM),
+        ("output_data_feed", IDX_FEED_NAME),
+        ("feed_id", IDX_FEED_ID),
+        ("feed_verification", IDX_FEED_VERIFICATION),
         ("final_pub_funnel_name", IDX_PUB_FUNNEL_NAME),
         ("final_pub_funnel_id", IDX_PUB_FUNNEL_ID),
-        ("cf_if_status", IDX_CF_IF_STATUS),
-        ("if_pf_status", IDX_IF_PF_STATUS),
+        ("cf_if_status", IDX_CF_IF_MOVEMENT),
+        ("if_pf_status", IDX_IF_PF_MOVEMENT),
+        ("hashtags_added", IDX_HASHTAGS_ADDED),
+        ("eligible_cpt", IDX_ELIGIBLE_CPT),
     )
     for key, idx in field_map:
         cval = str(rec.get(key, "") or "").strip()
@@ -92,29 +132,22 @@ def hydrate_row_from_cache(
                 key == "final_pub_funnel_id" and cval
             ):
                 padded[idx] = cval
+
+    if sd_val and not padded[IDX_SD].strip():
+        padded[IDX_SD] = sd_val
+    if ld_val and not padded[IDX_LD].strip():
+        padded[IDX_LD] = ld_val
     return padded
 
 
 def is_row_eligible_for_next_dept(row: Sequence[Any]) -> bool:
-    """
-    Returns True iff CF->IF == 'Done', IF->PF == 'Done', and Publish Funnel Name is present
-    (supports both 38-col Console layout and legacy 57-col layout).
-    """
-    if not row:
+    """Returns True iff CF->IF == 'Done', IF->PF == 'Done', and Publish Funnel Name is present."""
+    if not row or len(row) <= IDX_IF_PF_MOVEMENT:
         return False
-    if len(row) <= 38:
-        if len(row) <= 24:
-            return False
-        cf_s = str(row[23] or "").strip().upper()
-        pf_s = str(row[24] or "").strip().upper()
-        pub_n = str(row[21] or "").strip().lower()
-        return cf_s == "DONE" and pf_s == "DONE" and bool(pub_n)
-    if len(row) <= IDX_IF_PF_STATUS:
-        return False
-    ax = str(row[IDX_CF_IF_STATUS] or "").strip().upper()
-    az = str(row[IDX_IF_PF_STATUS] or "").strip().upper()
-    au = str(row[IDX_PUB_FUNNEL_NAME] or "").strip().lower()
-    return ax == "DONE" and az == "DONE" and au.startswith("publishing funnel")
+    cf_s = str(row[IDX_CF_IF_MOVEMENT] or "").strip().upper()
+    pf_s = str(row[IDX_IF_PF_MOVEMENT] or "").strip().upper()
+    pub_n = str(row[IDX_PUB_FUNNEL_NAME] or "").strip().lower()
+    return cf_s in ("DONE", "YES") and pf_s in ("DONE", "YES") and bool(pub_n)
 
 
 def extract_eligible_domain_records(
@@ -129,7 +162,7 @@ def extract_eligible_domain_records(
     seen = set()
     records: List[List[str]] = []
     for raw_row in rows:
-        if not raw_row or not str(raw_row[0] or "").strip():
+        if not _extract_row_domain(raw_row):
             continue
         row = hydrate_row_from_cache(raw_row, cache_map=cache_map)
         if not is_row_eligible_for_next_dept(row):
@@ -187,8 +220,8 @@ def load_local_sheet_rows(base_dir: str) -> List[List[str]]:
         with open(path, mode="r", encoding="utf-8", newline="", errors="ignore") as f:
             reader = csv.reader(f)
             for r in reader:
-                if r and str(r[0] or "").strip():
-                    rows.append(_pad_57(r))
+                if _extract_row_domain(r):
+                    rows.append(_pad_38(r))
     except Exception as e:
         logger.warning(f"Failed reading {path}: {e}")
     return rows
@@ -238,22 +271,22 @@ def compute_sheet_metrics_from_rows(
     eligible_domains = set()
 
     for raw_row in rows:
-        if not raw_row or not str(raw_row[0] or "").strip():
+        if not _extract_row_domain(raw_row):
             continue
         total += 1
         row = hydrate_row_from_cache(raw_row, cache_map=cache_map)
-        tc_s = row[IDX_TC_STATUS].strip().upper()
-        raw_d = row[IDX_RAW_DATA].strip()
-        nim_s = row[IDX_NIM_STATUS].strip().upper()
-        nim_txt = row[IDX_NIM_SUMMARY].strip()
-        if_val = row[IDX_GEMINI_IF].strip().upper()
-        feed_val = row[IDX_GEMINI_FEED].strip()
-        ax = row[IDX_CF_IF_STATUS].strip().upper()
-        az = row[IDX_IF_PF_STATUS].strip().upper()
+        tc_s = row[IDX_STATUS].strip().upper()
+        nim_sd = row[IDX_SD].strip()
+        nim_ld = row[IDX_LD].strip()
+        nim_txt = f"SD: {nim_sd} LD: {nim_ld}".strip() if (nim_sd or nim_ld) else ""
+        if_val = row[IDX_INDUSTRY_NAME].strip().upper()
+        feed_val = row[IDX_FEED_NAME].strip()
+        ax = row[IDX_CF_IF_MOVEMENT].strip().upper()
+        az = row[IDX_IF_PF_MOVEMENT].strip().upper()
 
-        if tc_s == "SUCCESS" or (raw_d and not raw_d.startswith(("Error", "FAILED", "N/A"))):
+        if tc_s in ("SUCCESS", "LIVE", "DONE", "WORKING"):
             scraped += 1
-        if nim_s == "SUCCESS":
+        if nim_sd and nim_ld:
             nim += 1
         if feed_val:
             gemini += 1
@@ -265,8 +298,8 @@ def compute_sheet_metrics_from_rows(
             eligible_completed += 1
             eligible_domains.add(normalize_domain(row[IDX_DOMAIN]))
 
-        has_nim_ok = (nim_s == "SUCCESS" and bool(nim_txt)) or nim_s == "NO_CONTENT"
-        if (nim_s == "NO_CONTENT") or (has_nim_ok and bool(if_val) and (ax in _DONE_STATUSES or az in _DONE_STATUSES)):
+        has_nim_ok = (bool(nim_sd and nim_ld) and bool(nim_txt)) or (tc_s == "NO_CONTENT")
+        if (tc_s == "NO_CONTENT") or (has_nim_ok and bool(if_val) and (ax in _DONE_STATUSES or az in _DONE_STATUSES)):
             fully_completed += 1
 
     return {
@@ -324,7 +357,7 @@ def build_sheet_status_payload(
                 progress["progress_success"] = max(int(progress.get("progress_success", 0) or 0), progress["tc_success"])
             progress["eligible_completed"] = metrics["eligible_completed"]
         elif cache_map:
-            synth_rows = [[dom] + [""] * 56 for dom in cache_map.keys()]
+            synth_rows = [["", dom] + [""] * (TOTAL_SCHEMA_COLUMNS - 2) for dom in cache_map.keys()]
             metrics = compute_sheet_metrics_from_rows(synth_rows, cache_map=cache_map)
             progress["total"] = max(int(progress.get("total", 0) or 0), metrics["total"])
             progress["scraped_count"] = max(int(progress.get("scraped_count", 0) or 0), metrics["scraped_count"])
