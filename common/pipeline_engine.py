@@ -798,7 +798,60 @@ async def write_sheet_data(client, SHEET_ID, sheet_name, data, start_row, start_
         worksheet = await sheet.worksheet(sheet_name)
         _WORKSHEET_CACHE[cache_key] = worksheet
 
+_STREAM_WRITE_BUFFER: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+_STREAM_LAST_FLUSH: Dict[Tuple[str, str], float] = {}
+
+
+async def flush_stream_write_buffer(SHEET_ID: str = "", sheet_name: str = "") -> None:
+    """Flush any buffered single-row streaming updates via worksheet.batch_update."""
+    keys = (
+        [(SHEET_ID, sheet_name)]
+        if (SHEET_ID and sheet_name)
+        else list(_STREAM_WRITE_BUFFER.keys())
+    )
+    for cache_key in keys:
+        batch = _STREAM_WRITE_BUFFER.get(cache_key)
+        if not batch:
+            continue
+        ws = _WORKSHEET_CACHE.get(cache_key)
+        if ws is None:
+            continue
+        to_send = list(batch)
+        _STREAM_WRITE_BUFFER[cache_key] = []
+        _STREAM_LAST_FLUSH[cache_key] = time.monotonic()
+        try:
+            await ws.batch_update(to_send, value_input_option="USER_ENTERED")
+            GSHEET_CIRCUIT_BREAKER.record_write_success()
+        except Exception as err:
+            if not GSHEET_CIRCUIT_BREAKER.handle_error(err):
+                logging.warning(f"Buffered batch_update failed ({err}); {len(to_send)} ranges dropped.")
+
+
     cell_range = f"{get_column_letter(start_col)}{start_row}:{get_column_letter(start_col + len(data[0]) - 1)}{start_row + len(data) - 1}"
+    if len(data) == 1:
+        buf = _STREAM_WRITE_BUFFER.setdefault(cache_key, [])
+        buf.append({"range": cell_range, "values": data})
+        last_flush = _STREAM_LAST_FLUSH.setdefault(cache_key, time.monotonic())
+        if len(buf) < 50 and (time.monotonic() - last_flush) < 60.0:
+            return
+        to_send = list(buf)
+        _STREAM_WRITE_BUFFER[cache_key] = []
+        _STREAM_LAST_FLUSH[cache_key] = time.monotonic()
+        try:
+            await worksheet.batch_update(to_send, value_input_option="USER_ENTERED")
+            GSHEET_CIRCUIT_BREAKER.record_write_success()
+        except Exception as update_err:
+            if GSHEET_CIRCUIT_BREAKER.handle_error(update_err):
+                return
+            logging.warning(f"Buffered batch_update failed ({update_err}). Invalidating cache and retrying...")
+            _WORKSHEET_CACHE.pop(cache_key, None)
+            gc = await (second_mgr or first_mgr).authorize() if second_mgr else await first_mgr.authorize()
+            sheet = await gc.open_by_key(SHEET_ID)
+            worksheet = await sheet.worksheet(sheet_name)
+            _WORKSHEET_CACHE[cache_key] = worksheet
+            await worksheet.batch_update(to_send, value_input_option="USER_ENTERED")
+            GSHEET_CIRCUIT_BREAKER.record_write_success()
+        return
     try:
         try:
             await worksheet.update(values=data, range_name=cell_range, value_input_option='USER_ENTERED')
