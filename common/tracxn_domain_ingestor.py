@@ -596,16 +596,21 @@ class TracxnDomainIngestor:
                 logger.warning(f"[{s_name}] Could not load domains from {other_s['name']} for cross-sheet exclusion: {ex}")
         logger.info(f"[{s_name}] Loaded {len(cross_sheet_seen)} active domains from other fleet sheets to exclude.")
 
-        # Pre-fetch open ticket map from EXTRA_DOMAINS_SHEET_ID so payload domains also get Ticket IDs
+        # Pre-fetch open ticket map from EXTRA_DOMAINS_SHEET_ID + fallback ticket sheet so payload domains also get Ticket IDs
         extra_sheet_id = os.getenv("EXTRA_DOMAINS_SHEET_ID", "1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo").strip()
+        secondary_ticket_sheet_id = "1N_eEkkNPaKSdNn_gQXVoILAza6uF9rm897eqT4svRMM"
+        ticket_sheet_ids = []
+        for tsid in (extra_sheet_id, secondary_ticket_sheet_id):
+            if tsid and tsid not in ticket_sheet_ids:
+                ticket_sheet_ids.append(tsid)
         ticket_map: Dict[str, str] = {}
         extra_open_rows: List[Tuple[str, str, str, str]] = []
-        if extra_sheet_id:
+        for tsid in ticket_sheet_ids:
             try:
-                logger.info(f"[{s_name}] Pre-fetching open tickets from {extra_sheet_id}...")
-                extra_sh = retry_call(lambda: self.gc.open_by_key(extra_sheet_id), max_retries=3, delay=2, on_rate_limit=_refresh_gspread_handles)
+                logger.info(f"[{s_name}] Pre-fetching open tickets from {tsid}...")
+                extra_sh = retry_call(lambda sid=tsid: self.gc.open_by_key(sid), max_retries=3, delay=2, on_rate_limit=_refresh_gspread_handles)
                 extra_ws = extra_sh.get_worksheet(0)
-                extra_rows = retry_call(lambda: extra_ws.get_all_values(), max_retries=3, delay=2, on_rate_limit=_refresh_gspread_handles)
+                extra_rows = retry_call(lambda ws=extra_ws: ws.get_all_values(), max_retries=3, delay=2, on_rate_limit=_refresh_gspread_handles)
                 for er in extra_rows[1:]:
                     if not er or len(er) <= 2:
                         continue
@@ -628,9 +633,9 @@ class TracxnDomainIngestor:
                         if profile_id else (er[5].strip() if len(er) > 5 else "")
                     )
                     extra_open_rows.append((ticket_id, dom_norm, profile_id, platform_link))
-                logger.info(f"[{s_name}] Mapped {len(ticket_map)} open ticket IDs from {extra_sheet_id}.")
+                logger.info(f"[{s_name}] Mapped {len(ticket_map)} open ticket IDs (after {tsid}).")
             except Exception as e:
-                logger.warning(f"[{s_name}] Failed to fetch open tickets from {extra_sheet_id}: {e}")
+                logger.warning(f"[{s_name}] Failed to fetch open tickets from {tsid}: {type(e).__name__}: {e!r}")
 
         new_rows_57 = []
         domain_seen = set(daily_seen) | set(historical_seen) | cross_sheet_seen | fleet_seen
