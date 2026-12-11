@@ -5342,3 +5342,28 @@ Reason:
 Removed `Pull Remote Fleet Logs (5321 & 5080)` from `control.sh` menu and case statement (now Options 1-9).
 Related tests:
 - bash -n control.sh
+
+## [2026-12-11] Keep cloudflared running during stop_all() in control.sh
+Files changed:
+- control.sh
+Reason:
+Removed `cloudflared` stop/disable from `stop_all()` so restarting engines over SSH/Cloudflare Tunnel does not drop the connection.
+Related tests:
+- bash -n control.sh
+
+## [2026-12-11] Write Ticket ID in Col A and shift Domain/Profile/Link to Cols B-D in TracxnDomainIngestor
+Files changed:
+- common/tracxn_domain_ingestor.py
+Reason:
+Updated `_format_row` and `extra_sheet_id` ingestion in `common/tracxn_domain_ingestor.py` to write `Ticket ID` in Col A and shift `Domain`, `Domain Profile ID`, and `Platform link` to Cols B-D (38-column layout).
+Related tests:
+- python3 -m py_compile common/tracxn_domain_ingestor.py
+
+## [2026-12-11] Remove unreferenced legacy modules
+Files changed:
+- Deleted: common/budget_allocator.py, common/storage_cleaner.py, common/upload_local_csv_to_sheet.py
+Reason:
+Removed unreferenced legacy modules not used by the 24x7 OR Engine.
+Related tests:
+- python3 -m compileall -q common/ Sheet1/
+- Import audit of Sheet1.api, common.pipeline_engine, common.ie_router, common.tracxn_domain_ingestor
