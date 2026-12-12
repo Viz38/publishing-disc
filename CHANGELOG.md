@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-12] Enforce Role-Split AL..AN Links, Immediate Writeback, Col U=No Handling & Email Guard
+Files changed:
+- common/ie_router.py
+- common/cpt_extractor.py
+- Temp_Test/verify_or_engine_audit.py
+Reason:
+1. Updated `dispatch_manual_curation_batches` and `dispatch_pending_ie_from_main_sheet` (`common/ie_router.py`) to invoke `on_sheet_assigned` immediately per IE sheet right after `ws.append_rows` + Roster count increment so `AL..AN` links write to Main Console with zero delay, skip already-assigned `AM` (`Curation`) or `AN` (`CDP`) sides, and keep `Col AL = "Yes"` until **every** needed side (`Curation` / `Company Data Points`) is assigned.
+2. Updated `build_ie_console_row` so when Main Console `Col U (Feed Verification)` is `"No"`, generated `SD`/`LD` stay intact while rejected `Industry Name/ID` and `Feed Name/ID` become `"Manual - Pending"` for Curation IEs (and `"Do not Update"` on CDP-only IE sheets).
+3. Updated `_valid_email` (`common/cpt_extractor.py`) and `_sanitize_ie_email` (`common/ie_router.py`) to reject Cloudflare `[email protected]` placeholders (`"Manual - Pending"` on IE sheets), and backfilled all 40 assigned rows across `IE1`, `IE2`, and Main Console `AL..AN`.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-12] Detach IE Manual Curation Dispatch into 5-Minute Background Monitor
 Files changed:
 - common/ie_router.py

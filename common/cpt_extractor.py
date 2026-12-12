@@ -342,9 +342,13 @@ def _valid_email(email: str) -> bool:
     e = email.strip().lower()
     if not e or "@" not in e or len(e) > 100:
         return False
+    if "[email" in e or e.startswith("[") or "protected]" in e:
+        return False
     if e.endswith(_IGNORED_EMAIL_EXTS):
         return False
     dom_part = e.split("@", 1)[1]
+    if "." not in dom_part:
+        return False
     if any(bad in dom_part for bad in _IGNORED_EMAIL_DOMAINS):
         return False
     return True

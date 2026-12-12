@@ -18,7 +18,7 @@ import logging
 import os
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
@@ -255,6 +255,16 @@ async def get_pending_count(ws: Any, status_col_idx: int) -> int:
     return _count_pending_from_rows(await _ws_get_all_values(ws), status_col_idx)
 
 
+def _sanitize_ie_email(val: Any) -> str:
+    s = _clean(val)
+    sl = s.lower()
+    if not s or "@" not in sl or "[email" in sl or sl.startswith("[") or "protected]" in sl:
+        return ""
+    if "." not in sl.split("@", 1)[1]:
+        return ""
+    return s
+
+
 def build_ie_console_row(
     domain_record: Dict[str, Any],
     *,
@@ -277,13 +287,21 @@ def build_ie_console_row(
         owned = assigned_curation if is_curation_field else assigned_company
         return MANUAL_PENDING if owned else DO_NOT_UPDATE
 
+    # When Main Console Col U (Feed Verification) == "No", keep generated SD/LD as-is
+    # while flagging Industry & Feed as needing manual curation (not showing rejected AI values).
+    feed_rejected = _clean(domain_record.get("feed_verification")).lower().startswith("no")
+    ind_name = "" if feed_rejected else domain_record.get("industry_name")
+    ind_id = "" if feed_rejected else domain_record.get("industry_funnel_id")
+    feed_name = "" if feed_rejected else domain_record.get("feed_name")
+    feed_id = "" if feed_rejected else domain_record.get("feed_id")
+
     curation_fields = [
         _cell(domain_record.get("sd"), True),
         _cell(domain_record.get("ld"), True),
-        _cell(domain_record.get("industry_name"), True),
-        _cell(domain_record.get("industry_funnel_id"), True),
-        _cell(domain_record.get("feed_name"), True),
-        _cell(domain_record.get("feed_id"), True),
+        _cell(ind_name, True),
+        _cell(ind_id, True),
+        _cell(feed_name, True),
+        _cell(feed_id, True),
     ]
     company_fields = [
         _cell(domain_record.get("company_name"), False),
@@ -292,7 +310,7 @@ def build_ie_console_row(
         _cell(domain_record.get("address"), False),
         _cell(domain_record.get("linkedin"), False),
         _cell(domain_record.get("social_media"), False),
-        _cell(domain_record.get("email"), False),
+        _cell(_sanitize_ie_email(domain_record.get("email")), False),
         _cell(domain_record.get("phone"), False),
     ]
 
@@ -379,6 +397,7 @@ async def dispatch_manual_curation_batches(
     *,
     assigned_time: str = "",
     max_batch: int = MAX_BATCH_SIZE,
+    on_sheet_assigned: Optional[Callable[[Dict[str, Dict[str, str]]], Awaitable[None]]] = None,
 ) -> Dict[str, Any]:
     """
     Load 'In' IEs from the Roster, check each IE's active pending count in their Console tab,
@@ -447,8 +466,14 @@ async def dispatch_manual_curation_batches(
         except Exception:
             pass
 
-    curation_domains = [d for d in pending_domains if _record_needs_curation(d)]
-    company_domains = [d for d in pending_domains if _record_needs_company(d)]
+    curation_domains = [
+        d for d in pending_domains
+        if _record_needs_curation(d) and not _clean(d.get("existing_curation_sheet"))
+    ]
+    company_domains = [
+        d for d in pending_domains
+        if _record_needs_company(d) and not _clean(d.get("existing_company_sheet"))
+    ]
 
     curation_plan = distribute_domains_to_ies(curation_domains, eligible_curation, category="curation", max_batch=max_batch)
     company_plan = distribute_domains_to_ies(company_domains, eligible_company, category="company", max_batch=max_batch)
@@ -491,6 +516,8 @@ async def dispatch_manual_curation_batches(
             continue
         ws = ws_cache[sid]
         rows_to_append = []
+        batch_details: Dict[str, Dict[str, str]] = {}
+        batch_delta_by_row: Dict[int, int] = {}
         for dk, info in dom_map.items():
             rows_to_append.append(
                 build_ie_console_row(
@@ -501,26 +528,32 @@ async def dispatch_manual_curation_batches(
                 )
             )
             det = assigned_details.setdefault(dk, {"curation": "", "company": ""})
+            b_det = batch_details.setdefault(dk, {"curation": "", "company": ""})
             if info["cur"]:
                 total_curation += 1
                 c_ie = info.get("cur_ie") or {}
                 c_sid = c_ie.get("sheet_id", sid)
                 c_name = str(c_ie.get("name") or info.get("ie_name") or c_sid).replace('"', "'")
-                det["curation"] = f'=HYPERLINK("https://docs.google.com/spreadsheets/d/{c_sid}/edit", "{c_name}")'
+                c_link = f'=HYPERLINK("https://docs.google.com/spreadsheets/d/{c_sid}/edit", "{c_name}")'
+                det["curation"] = c_link
+                b_det["curation"] = c_link
             if info["comp"]:
                 total_company += 1
                 p_ie = info.get("comp_ie") or {}
                 p_sid = p_ie.get("sheet_id", sid)
                 p_name = str(p_ie.get("name") or info.get("ie_name") or p_sid).replace('"', "'")
-                det["company"] = f'=HYPERLINK("https://docs.google.com/spreadsheets/d/{p_sid}/edit", "{p_name}")'
+                p_link = f'=HYPERLINK("https://docs.google.com/spreadsheets/d/{p_sid}/edit", "{p_name}")'
+                det["company"] = p_link
+                b_det["company"] = p_link
             assigned_domains_set.add(dk)
             ie_row_num = info["ie_row"]
-            assigned_delta_by_row[ie_row_num] = assigned_delta_by_row.get(ie_row_num, 0) + 1
+            batch_delta_by_row[ie_row_num] = batch_delta_by_row.get(ie_row_num, 0) + 1
         if rows_to_append:
             await ws.append_rows(rows_to_append, value_input_option="USER_ENTERED")
-
-    if assigned_delta_by_row:
-        await increment_ie_roster_counts(agc, assigned_delta_by_row)
+            if batch_delta_by_row:
+                await increment_ie_roster_counts(agc, batch_delta_by_row)
+            if on_sheet_assigned is not None and batch_details:
+                await on_sheet_assigned(batch_details)
 
     return {
         "assigned_curation": total_curation,
@@ -652,7 +685,7 @@ async def sync_completed_ie_rows_to_main_sheet(
             if not dom or dom not in domain_to_row:
                 continue
             m_rnum, raw_m_row = domain_to_row[dom]
-            m_row = (list(raw_m_row) + [""] * 38)[:38]
+            m_row = (list(raw_m_row) + [""] * 41)[:41]
             u_val = _clean(ie_row[20] if len(ie_row) > 20 else "").lower()
             v_val = _clean(ie_row[21] if len(ie_row) > 21 else "").lower()
 
@@ -791,8 +824,12 @@ async def sync_completed_ie_rows_to_main_sheet(
                 })
             elif u_val == "done" and not cdp_complete:
                 updates.append({"range": f"AK{m_rnum}", "values": [["Company Data Points"]]})
+                if not _clean(m_row[39]):
+                    updates.append({"range": f"AL{m_rnum}", "values": [["Yes"]]})
             elif v_val == "done" and not movements_complete:
                 updates.append({"range": f"AK{m_rnum}", "values": [["Curation"]]})
+                if not _clean(m_row[38]):
+                    updates.append({"range": f"AL{m_rnum}", "values": [["Yes"]]})
 
             synced_count += 1
     finally:
@@ -839,7 +876,8 @@ async def dispatch_pending_ie_from_main_sheet(
         all_rows = await _ws_get_all_values(ws)
 
         curation_candidates: List[Dict[str, str]] = []
-        row_num_by_domain: Dict[str, int] = {}
+        rec_by_domain: Dict[str, Dict[str, str]] = {}
+        row_meta_by_domain: Dict[str, Dict[str, Any]] = {}
         for idx, row in enumerate(all_rows[max(start_row - 1, 0):], start=start_row):
             if not row or len(row) <= 1 or not _clean(row[1]):
                 continue
@@ -847,8 +885,10 @@ async def dispatch_pending_ie_from_main_sheet(
             if manual_flag != "YES":
                 continue
             dom = _clean(row[1])
-            row_num_by_domain[dom.lower()] = idx
-            curation_candidates.append({
+            dkey = dom.lower()
+            existing_am = _clean(row[38] if len(row) > 38 else "")
+            existing_an = _clean(row[39] if len(row) > 39 else "")
+            rec = {
                 "ticket_id": _clean(row[0]),
                 "domain": dom,
                 "domain_profile_id": _clean(row[2] if len(row) > 2 else ""),
@@ -859,6 +899,7 @@ async def dispatch_pending_ie_from_main_sheet(
                 "industry_funnel_id": _clean(row[16] if len(row) > 16 else ""),
                 "feed_name": _clean(row[18] if len(row) > 18 else ""),
                 "feed_id": _clean(row[19] if len(row) > 19 else ""),
+                "feed_verification": _clean(row[20] if len(row) > 20 else ""),
                 "company_name": _clean(row[27] if len(row) > 27 else ""),
                 "fy": _clean(row[28] if len(row) > 28 else ""),
                 "logo": _clean(row[29] if len(row) > 29 else ""),
@@ -868,30 +909,53 @@ async def dispatch_pending_ie_from_main_sheet(
                 "email": _clean(row[33] if len(row) > 33 else ""),
                 "phone": _clean(row[34] if len(row) > 34 else ""),
                 "curation_type": _clean(row[36] if len(row) > 36 else ""),
-            })
+                "existing_curation_sheet": existing_am,
+                "existing_company_sheet": existing_an,
+            }
+            rec_by_domain[dkey] = rec
+            row_meta_by_domain[dkey] = {"row_number": idx, "am": existing_am, "an": existing_an}
+            curation_candidates.append(rec)
 
         if not curation_candidates:
             return {"assigned_curation": 0, "assigned_company": 0, "assigned_domains": [], "assigned_details": {}}
 
-        dispatch_res = await dispatch_manual_curation_batches(agc, curation_candidates)
-        assigned_list = dispatch_res.get("assigned_domains", []) if isinstance(dispatch_res, dict) else []
-        assigned_details = dispatch_res.get("assigned_details", {}) if isinstance(dispatch_res, dict) else {}
+        flushed_domains: set = set()
 
-        updates: List[Dict[str, Any]] = []
-        for adom in assigned_list:
-            dkey = str(adom).strip().lower()
-            rnum = row_num_by_domain.get(dkey)
-            if not rnum:
-                continue
-            det = assigned_details.get(dkey, {}) if isinstance(assigned_details, dict) else {}
-            cur_target = _clean(det.get("curation") or "")
-            comp_target = _clean(det.get("company") or "")
-            updates.append({
-                "range": f"AL{rnum}:AN{rnum}",
-                "values": [["Assigned", cur_target, comp_target]],
-            })
-        if updates:
-            await ws.batch_update(updates, value_input_option="USER_ENTERED")
+        async def _flush_batch_to_main(batch_details: Dict[str, Dict[str, str]]) -> None:
+            updates: List[Dict[str, Any]] = []
+            for adom, det in (batch_details or {}).items():
+                dkey = str(adom).strip().lower()
+                meta = row_meta_by_domain.get(dkey)
+                rec = rec_by_domain.get(dkey)
+                if not meta or not rec:
+                    continue
+                new_am = _clean(det.get("curation")) or meta["am"]
+                new_an = _clean(det.get("company")) or meta["an"]
+                meta["am"] = new_am
+                meta["an"] = new_an
+                needs_cur = _record_needs_curation(rec)
+                needs_comp = _record_needs_company(rec)
+                all_assigned = (not needs_cur or bool(new_am)) and (not needs_comp or bool(new_an))
+                new_al = "Assigned" if all_assigned else "Yes"
+                rnum = meta["row_number"]
+                updates.append({
+                    "range": f"AL{rnum}:AN{rnum}",
+                    "values": [[new_al, new_am, new_an]],
+                })
+                flushed_domains.add(dkey)
+            if updates:
+                await ws.batch_update(updates, value_input_option="USER_ENTERED")
+
+        dispatch_res = await dispatch_manual_curation_batches(
+            agc, curation_candidates, on_sheet_assigned=_flush_batch_to_main
+        )
+        assigned_details = dispatch_res.get("assigned_details", {}) if isinstance(dispatch_res, dict) else {}
+        remaining_details = {
+            dk: det for dk, det in (assigned_details or {}).items()
+            if str(dk).strip().lower() not in flushed_domains
+        }
+        if remaining_details:
+            await _flush_batch_to_main(remaining_details)
         return dispatch_res
 
 
