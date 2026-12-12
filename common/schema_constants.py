@@ -215,18 +215,52 @@ def build_ie_status_col_w_requests(sheet_id: int, row_count: int) -> List[Dict[s
                 "source": {
                     "sheetId": int(sheet_id),
                     "startRowIndex": 0,
+                    "endRowIndex": 1,
+                    "startColumnIndex": IE_IDX_CURATION_STATUS,
+                    "endColumnIndex": IE_IDX_CURATION_STATUS + 1,
+                },
+                "destination": {
+                    "sheetId": int(sheet_id),
+                    "startRowIndex": 0,
+                    "endRowIndex": 1,
+                    "startColumnIndex": IE_IDX_STATUS,
+                    "endColumnIndex": IE_IDX_STATUS + 1,
+                },
+                "pasteType": "PASTE_FORMAT",
+            }
+        },
+        {
+            "copyPaste": {
+                "source": {
+                    "sheetId": int(sheet_id),
+                    "startRowIndex": 1,
                     "endRowIndex": 2,
                     "startColumnIndex": IE_IDX_CDP_STATUS,
                     "endColumnIndex": IE_IDX_CDP_STATUS + 1,
                 },
                 "destination": {
                     "sheetId": int(sheet_id),
-                    "startRowIndex": 0,
+                    "startRowIndex": 1,
                     "endRowIndex": 2,
                     "startColumnIndex": IE_IDX_STATUS,
                     "endColumnIndex": IE_IDX_STATUS + 1,
                 },
                 "pasteType": "PASTE_FORMAT",
+            }
+        },
+        {
+            "updateBorders": {
+                "range": {
+                    "sheetId": int(sheet_id),
+                    "startRowIndex": 0,
+                    "endRowIndex": end_row,
+                    "startColumnIndex": IE_IDX_STATUS,
+                    "endColumnIndex": IE_IDX_STATUS + 1,
+                },
+                "left": {
+                    "style": "SOLID_MEDIUM",
+                    "colorStyle": {"rgbColor": {"red": 0.0, "green": 0.0, "blue": 0.0}},
+                },
             }
         },
         {
