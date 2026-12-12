@@ -29,8 +29,15 @@ except ImportError:
     except ImportError:
         CAMOUFOX_AVAILABLE = False
 
-# Global semaphore to limit concurrent browser instances per process
+try:
+    from playwright.async_api import async_playwright
+    PLAYWRIGHT_AVAILABLE = True
+except ImportError:
+    PLAYWRIGHT_AVAILABLE = False
+
+# Global semaphores to limit concurrent browser instances per process
 _camoufox_semaphore = asyncio.Semaphore(2)
+_playwright_semaphore = asyncio.Semaphore(2)
 
 
 def clean_html_to_text(html: str, base_url: str) -> Tuple[str, List[str]]:
@@ -145,6 +152,8 @@ def is_parked_domain(html: str, text: str) -> bool:
         "domain may be for sale",
         "is parked free",
         "parked by",
+        "parked domain",
+        "domain name on hostinger",
         "domain parking",
         "inquire about this domain",
         "the domain is available for sale",
@@ -202,10 +211,39 @@ class WaterfallScraper:
         return True
 
     @staticmethod
-    def _usable_text_len(html: Optional[str], url: str) -> int:
+    def _is_browser_or_proxy_error(html: Optional[str]) -> bool:
+        """Detect browser neterror pages or HTTP proxy plain-text errors wrapped by Firefox/Chromium."""
         if not html or not html.strip():
+            return True
+        hl = html.lower()
+        error_markers = (
+            "backend error: dial tcp:",
+            "chrome-error://chromewebdata",
+            "about:neterror",
+            "err_name_not_resolved",
+            "err_connection_refused",
+            "err_connection_timed_out",
+            "err_ssl_protocol_error",
+            "this site can't be reached",
+            "this site can\u2019t be reached",
+            "hmm. we're having trouble finding that site",
+            "hmm. we\u2019re having trouble finding that site",
+        )
+        if any(m in hl for m in error_markers):
+            return True
+        if "backend error:" in hl and "no such host" in hl:
+            return True
+        if "resource://content-accessible/plaintext.css" in hl and len(hl) < 1000 and (
+            "error" in hl or "no such host" in hl or "lookup " in hl or "bad gateway" in hl
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _usable_text_len(html: Optional[str], url: str) -> int:
+        if WaterfallScraper._is_browser_or_proxy_error(html):
             return 0
-        txt, _ = clean_html_to_text(html, url)
+        txt, _ = clean_html_to_text(html or "", url)
         return len(txt.strip())
 
     async def _try_http(
@@ -262,8 +300,15 @@ class WaterfallScraper:
                         headless=True, block_images=True, i_know_what_im_doing=True
                     ) as browser:
                         page = await browser.new_page()
-                        await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                        resp = await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                        await page.wait_for_timeout(3000)
+                        if self._is_external_redirect(url, page.url):
+                            return None, "REDIRECTING"
                         content = await page.content()
+                        if self._is_browser_or_proxy_error(content) or (
+                            resp is not None and resp.status >= 500 and self._usable_text_len(content, url) < 250
+                        ):
+                            return None, ""
                         if content and content.strip():
                             return content, "Camoufox Basic"
                 except Exception:
@@ -274,8 +319,13 @@ class WaterfallScraper:
                     def _sync_camoufox():
                         with Camoufox(headless=True, block_images=True, i_know_what_im_doing=True) as browser:
                             page = browser.new_page()
-                            page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
-                            return page.content()
+                            resp = page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                            content = page.content()
+                            if self._is_browser_or_proxy_error(content) or (
+                                resp is not None and resp.status >= 500 and self._usable_text_len(content, url) < 250
+                            ):
+                                return None
+                            return content
 
                     content = await asyncio.wait_for(
                         loop.run_in_executor(None, _sync_camoufox), timeout=timeout_sec + 2.0
@@ -298,12 +348,66 @@ class WaterfallScraper:
                         headless=True, humanize=True, block_images=True, i_know_what_im_doing=True
                     ) as browser:
                         page = await browser.new_page()
-                        await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                        resp = await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                        await page.wait_for_timeout(3000)
+                        if self._is_external_redirect(url, page.url):
+                            return None, "REDIRECTING"
                         content = await page.content()
+                        if self._is_browser_or_proxy_error(content) or (
+                            resp is not None and resp.status >= 500 and self._usable_text_len(content, url) < 250
+                        ):
+                            return None, ""
                         if content and len(content.strip()) > 50:
                             return content, "Camoufox Full Stealth"
                 except Exception:
                     pass
+        except Exception:
+            pass
+        return None, ""
+
+    async def _try_playwright(self, url: str, timeout_sec: float = 18.0) -> Tuple[Optional[str], str]:
+        """Tier 4: Headless Playwright Chromium fallback for JS SPAs and anti-bot challenges."""
+        if not PLAYWRIGHT_AVAILABLE:
+            return None, ""
+        try:
+            async with _playwright_semaphore:
+                async with async_playwright() as p:
+                    browser = await p.chromium.launch(
+                        headless=True,
+                        args=["--disable-blink-features=AutomationControlled"],
+                    )
+                    try:
+                        context = await browser.new_context(
+                            user_agent=self.headers["User-Agent"],
+                            ignore_https_errors=True,
+                        )
+                        page = await context.new_page()
+                        resp = await page.goto(
+                            url,
+                            wait_until="domcontentloaded",
+                            timeout=int(timeout_sec * 1000),
+                        )
+                        # Allow SPAs and JS cookie/challenge scripts (e.g., aes.js) time to settle
+                        for _ in range(7):
+                            await page.wait_for_timeout(600)
+                            if self._is_external_redirect(url, page.url):
+                                return None, "REDIRECTING"
+                            candidate = await page.content()
+                            if self._is_browser_or_proxy_error(candidate):
+                                continue
+                            if self._usable_text_len(candidate, url) >= 120:
+                                return candidate, "Playwright"
+                        if self._is_external_redirect(url, page.url):
+                            return None, "REDIRECTING"
+                        content = await page.content()
+                        if self._is_browser_or_proxy_error(content) or (
+                            resp is not None and resp.status >= 500 and self._usable_text_len(content, url) < 250
+                        ):
+                            return None, ""
+                        if content and content.strip():
+                            return content, "Playwright"
+                    finally:
+                        await browser.close()
         except Exception:
             pass
         return None, ""
@@ -318,7 +422,7 @@ class WaterfallScraper:
 
         def _consider(candidate_html: Optional[str], candidate_method: str) -> bool:
             nonlocal best_html, best_method, best_len
-            if not candidate_html or not candidate_html.strip():
+            if self._is_browser_or_proxy_error(candidate_html):
                 return False
             c_len = self._usable_text_len(candidate_html, url)
             if best_html is None or c_len > best_len:
@@ -344,11 +448,22 @@ class WaterfallScraper:
 
         # Tier 2: Camoufox Basic
         html, method = await self._try_camoufox(url)
+        if method == "REDIRECTING":
+            return None, "Redirecting"
         if _consider(html, method):
             return best_html, best_method
 
         # Tier 3: Camoufox Full Stealth
         html, method = await self._try_camoufox_stealth(url)
+        if method == "REDIRECTING":
+            return None, "Redirecting"
+        if _consider(html, method):
+            return best_html, best_method
+
+        # Tier 4: Headless Playwright Chromium (handles JS SPAs / challenges when Camoufox binary is absent)
+        html, method = await self._try_playwright(url)
+        if method == "REDIRECTING":
+            return None, "Redirecting"
         if _consider(html, method):
             return best_html, best_method
 

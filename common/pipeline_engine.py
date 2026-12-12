@@ -342,15 +342,24 @@ def is_row_tracxn_movement_completed(row: list) -> bool:
 def is_row_fully_completed(row: list) -> bool:
     """
     Returns True if full end-to-end processing is completed on the 38-col Console schema (Cols A-AL):
-    - Either Tracxn movements succeeded (CF->IF & IF->PF), OR
-    - Terminal Manual Work flag in Col AL (idx 37) is already marked ("Yes" / "Assigned").
+    - Col AJ is Published, OR
+    - Terminal Manual Work flag in Col AL (idx 37) is already marked ("Yes" / "Assigned"), OR
+    - Tracxn movements succeeded AND no pending Curation Type remains in Col AK (idx 36).
     """
     if not row or len(row) <= 1 or not str(row[1]).strip():
         return False
 
+    pub_status = str(row[35]).strip().upper() if len(row) > 35 else ""
+    if pub_status == "PUBLISHED":
+        return True
+
     manual_work = str(row[37]).strip().upper() if len(row) > 37 else ""
     if manual_work in ("YES", "ASSIGNED", "DONE"):
         return True
+
+    curation_type = str(row[36]).strip() if len(row) > 36 else ""
+    if curation_type:
+        return False
 
     return is_row_tracxn_movement_completed(row)
 
@@ -858,6 +867,18 @@ async def flush_stream_write_buffer(SHEET_ID: str = "", sheet_name: str = "") ->
             logging.warning(f"Buffered batch_update failed for {cache_key} ({err}); {len(to_send)} ranges dropped.")
 
 
+def _format_sheet_cell(val: Any) -> Any:
+    """Truncate oversized strings and preserve leading '+' on E.164 phones under USER_ENTERED."""
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        if len(val) > 49000:
+            val = val[:49000]
+        if val.startswith("+") and re.match(r"^\+\d+(?:\s*,\s*\+\d+)*$", val):
+            return f"'{val}"
+    return val
+
+
 async def write_sheet_data(
     client,
     SHEET_ID,
@@ -869,21 +890,15 @@ async def write_sheet_data(
 ):
     """
     Write tabular rows to Google Sheets (38-column Console or IE Console).
-    Preserves all column values (including Col AD / Logo) and batches single-row writes
-    up to 50 rows or 60s before flushing via worksheet.batch_update.
+    Preserves all column values (including Col AD / Logo and E.164 '+' Phones)
+    and batches single-row writes up to 50 rows or 60s before flushing via worksheet.batch_update.
     """
     if not data or not data[0]:
         return
     if GSHEET_CIRCUIT_BREAKER.should_skip_gsheet():
         return
 
-    cleaned_data = [
-        [
-            val[:49000] if isinstance(val, str) and len(val) > 49000 else ("" if val is None else val)
-            for val in row
-        ]
-        for row in data
-    ]
+    cleaned_data = [[_format_sheet_cell(val) for val in row] for row in data]
     data = cleaned_data
 
     worksheet, cache_key = await _open_worksheet_with_failover(str(SHEET_ID), str(sheet_name))
@@ -1750,6 +1765,117 @@ def ensure_valid_gemini_cache(
 
     return new_cache_name, True
 
+def _load_centralised_prompts_from_sheet(sh, ws_titles: Optional[List[str]] = None) -> dict:
+    """Parse centralised prompts from an already-opened Config spreadsheet."""
+    result = {
+        "summarization_prompt": "",
+        "industry_prompt": "",
+        "feed_prompts_by_industry": {},
+        "industry_funnel_ids": {},
+        "industry_display_names": {},
+        "sd_ld_prompt": "",
+        "feed_check_general_prompt": "",
+        "feed_check_prompts_by_feed": {},
+    }
+    titles = set(ws_titles) if ws_titles is not None else {w.title for w in sh.worksheets()}
+
+    # 1. Discovery - Prompts
+    if "Discovery - Prompts" in titles:
+        ws_disc = sh.worksheet("Discovery - Prompts")
+        for r in ws_disc.get_all_values()[1:]:
+            if len(r) < 4:
+                continue
+            step = r[1].strip().lower()
+            industry_raw = r[2].strip()
+            industry = industry_raw.lower()
+            prompt = r[3].strip()
+            ind_funnel_id = r[4].strip() if len(r) > 4 else ""
+            if not prompt:
+                continue
+            if step == "summarization":
+                result["summarization_prompt"] = prompt
+            elif step == "industry prediction":
+                result["industry_prompt"] = prompt
+            elif step in ("sd/ld", "gemini prompt sd ld"):
+                result["sd_ld_prompt"] = prompt
+            elif step == "feed prediction" and industry:
+                result["feed_prompts_by_industry"][industry] = prompt
+                if ind_funnel_id:
+                    result["industry_funnel_ids"][industry] = ind_funnel_id
+                result["industry_display_names"][industry] = industry_raw
+
+    # 2. Feed Check - Prompts (Row 2 = general fallback; Rows 3+ = dynamic feed-specific prompts)
+    if "Feed Check - Prompts" in titles:
+        ws_fc = sh.worksheet("Feed Check - Prompts")
+        fc_rows = ws_fc.get_all_values()
+        if len(fc_rows) > 1 and len(fc_rows[1]) >= 4:
+            result["feed_check_general_prompt"] = fc_rows[1][3].strip()
+        for r in fc_rows[2:]:
+            if len(r) < 4:
+                continue
+            feed_name = r[2].strip().lower()
+            prompt = r[3].strip()
+            if feed_name and prompt:
+                result["feed_check_prompts_by_feed"][feed_name] = prompt
+
+    return result
+
+
+def _build_funnel_prompt_maps_from_centralised(prompts: dict) -> Tuple[Dict[str, list], Dict[str, list]]:
+    """Build (FunnelIdPromptMap, FunnelNamePromptMap) from centralised prompts payload."""
+    ind_prompt = prompts.get("industry_prompt", "") if isinstance(prompts, dict) else ""
+    ind_ids = prompts.get("industry_funnel_ids", {}) if isinstance(prompts, dict) else {}
+    ind_display = prompts.get("industry_display_names", {}) if isinstance(prompts, dict) else {}
+    name_map: Dict[str, list] = {}
+    id_map: Dict[str, list] = {}
+    for ind_key, feed_prompt in (prompts.get("feed_prompts_by_industry", {}) if isinstance(prompts, dict) else {}).items():
+        f_id = ind_ids.get(ind_key, "")
+        display_name = ind_display.get(ind_key, "") or ind_key
+        try:
+            from common.industry_funnel_map import resolve_industry_funnel as _resolve_if_fn
+            _res_name, _res_id = _resolve_if_fn(display_name)
+            if not f_id and _res_id:
+                f_id = _res_id
+            if _res_name:
+                display_name = _res_name
+        except Exception:
+            pass
+        row_stub = [display_name, f_id, "Live", "", ind_prompt, feed_prompt, "", "", "", "", "", "", "", "", "", ""]
+        for variant in _if_name_variants(display_name) + _if_name_variants(ind_key):
+            if variant not in name_map:
+                name_map[variant] = row_stub
+        if f_id and f_id not in id_map:
+            id_map[f_id] = row_stub
+    return id_map, name_map
+
+
+def _parse_sr_prompts_rows(sr_rows: List[List[Any]]) -> Tuple[Dict[str, list], Dict[str, list]]:
+    """Build (FeedNumFunnelMap, FeedNameFunnelMap) from 'SR - Prompts' worksheet rows."""
+    num_map: Dict[str, list] = {}
+    name_map: Dict[str, list] = {}
+    for r in (sr_rows or [])[1:]:
+        if len(r) < 3:
+            continue
+        ind_name = str(r[0]).strip().lower()
+        sl_no = str(r[1]).strip()
+        f_name = str(r[2]).strip()
+        if sl_no:
+            if sl_no not in num_map:
+                num_map[sl_no] = r
+            if ind_name:
+                num_map[f"{ind_name}::{sl_no}"] = r
+                num_map[f"{ind_name}$${sl_no}"] = r
+        if f_name:
+            name_map[f_name] = r
+            name_map[f_name.lower()] = r
+            if ind_name:
+                name_map[f"{ind_name}$${f_name}"] = r
+                name_map[f"{ind_name}$${f_name.lower()}"] = r
+                name_map[f"{ind_name}::{f_name}"] = r
+                name_map[f"{ind_name}::{f_name.lower()}"] = r
+    return num_map, name_map
+
+
 def load_centralised_prompts(gc, cfg_id: str = "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k", force_refresh: bool = False) -> dict:
     """
     Loads prompts from the centralised prompts spreadsheet and caches them in _RUN_CACHE:
@@ -1767,51 +1893,7 @@ def load_centralised_prompts(gc, cfg_id: str = "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJ
         ):
             return cached_cp
     sh = gc.open_by_key(cfg_id)
-    result = {
-        "summarization_prompt": "",
-        "industry_prompt": "",
-        "feed_prompts_by_industry": {},
-        "industry_funnel_ids": {},
-        "sd_ld_prompt": "",
-        "feed_check_general_prompt": "",
-        "feed_check_prompts_by_feed": {},
-    }
-
-    # 1. Discovery - Prompts
-    ws_disc = sh.worksheet("Discovery - Prompts")
-    for r in ws_disc.get_all_values()[1:]:
-        if len(r) < 4:
-            continue
-        step = r[1].strip().lower()
-        industry = r[2].strip().lower()
-        prompt = r[3].strip()
-        ind_funnel_id = r[4].strip() if len(r) > 4 else ""
-        if not prompt:
-            continue
-        if step == "summarization":
-            result["summarization_prompt"] = prompt
-        elif step == "industry prediction":
-            result["industry_prompt"] = prompt
-        elif step in ("sd/ld", "gemini prompt sd ld"):
-            result["sd_ld_prompt"] = prompt
-        elif step == "feed prediction" and industry:
-            result["feed_prompts_by_industry"][industry] = prompt
-            if ind_funnel_id:
-                result["industry_funnel_ids"][industry] = ind_funnel_id
-
-    # 2. Feed Check - Prompts (Row 2 = general fallback; Rows 3+ = dynamic feed-specific prompts)
-    ws_fc = sh.worksheet("Feed Check - Prompts")
-    fc_rows = ws_fc.get_all_values()
-    if len(fc_rows) > 1 and len(fc_rows[1]) >= 4:
-        result["feed_check_general_prompt"] = fc_rows[1][3].strip()
-    for r in fc_rows[2:]:
-        if len(r) < 4:
-            continue
-        feed_name = r[2].strip().lower()
-        prompt = r[3].strip()
-        if feed_name and prompt:
-            result["feed_check_prompts_by_feed"][feed_name] = prompt
-
+    result = _load_centralised_prompts_from_sheet(sh)
     if (
         isinstance(_RUN_CACHE, dict)
         and (result["summarization_prompt"] or result["industry_prompt"] or result["feed_prompts_by_industry"])
@@ -1956,7 +2038,9 @@ def load_or_refresh_run_config(gc, force_refresh=False):
             ws_titles = [w.title for w in cfg_sheet.worksheets()]
 
             if "Discovery - Prompts" in ws_titles:
-                cp = load_centralised_prompts(gc, Config_Sheet_ID, force_refresh=force_refresh)
+                cp = _load_centralised_prompts_from_sheet(cfg_sheet, ws_titles=ws_titles)
+                if cp["summarization_prompt"] or cp["industry_prompt"] or cp["feed_prompts_by_industry"]:
+                    _RUN_CACHE["centralised_prompts"] = cp
                 replacable_charecter = "YYYY"
                 replacable_charecter_Dom = "XXXX"
                 Basic_Prompt_Summery = cp.get("sd_ld_prompt", "") or cp.get("summarization_prompt", "")
@@ -1969,6 +2053,7 @@ def load_or_refresh_run_config(gc, force_refresh=False):
                 exp_date_IF = ""
                 bp_rows = []
             else:
+                cp = {}
                 # 1. Base_Prompt_FunnelWise (CF>>IF>>Feed)
                 ws_bp = cfg_sheet.worksheet("Base_Prompt_FunnelWise (CF>>IF>>Feed)")
                 bp_rows = ws_bp.get_all_values()
@@ -1991,38 +2076,47 @@ def load_or_refresh_run_config(gc, force_refresh=False):
                 "Basic_Prompt_IF_Predctn": Basic_Prompt_IF_Pred
             }
 
-            funnel_id_map = {}
-            funnel_name_map = {}
-            funnel_num_map = {}
-            feed_cache_id_map = {}
-            feed_api_token_map = {}
-            feed_model_map = {}
-            feed_gen_date_map = {}
-            feed_status_map = {}
+            if "Discovery - Prompts" in ws_titles and cp:
+                funnel_id_map, funnel_name_map = _build_funnel_prompt_maps_from_centralised(cp)
+                funnel_num_map = {}
+                feed_cache_id_map = {}
+                feed_api_token_map = {}
+                feed_model_map = {}
+                feed_gen_date_map = {}
+                feed_status_map = {}
+            else:
+                funnel_id_map = {}
+                funnel_name_map = {}
+                funnel_num_map = {}
+                feed_cache_id_map = {}
+                feed_api_token_map = {}
+                feed_model_map = {}
+                feed_gen_date_map = {}
+                feed_status_map = {}
 
-            for row in bp_rows[7:]:
-                if len(row) < 3:
-                    continue
-                f_name = str(row[0]).strip()
-                f_id = str(row[1]).strip()
-                status = str(row[2]).strip()
-                f_num = str(row[7]).strip() if len(row) > 7 else ""
-                if status.lower() == "live" and f_name:
-                    funnel_name_map[f_name] = row
-                    if f_id:
-                        funnel_id_map[f_id] = row
-                    if f_num:
-                        funnel_num_map[f_num] = row
-                    if len(row) > 10:
-                        feed_cache_id_map[f_name] = row[10]
-                    if len(row) > 13:
-                        feed_api_token_map[f_name] = row[13]
-                    if len(row) > 15:
-                        feed_model_map[f_name] = row[15]
-                    if len(row) > 16:
-                        feed_gen_date_map[f_name] = row[16]
-                    if len(row) > 21:
-                        feed_status_map[f_name] = row[21]
+                for row in bp_rows[7:]:
+                    if len(row) < 3:
+                        continue
+                    f_name = str(row[0]).strip()
+                    f_id = str(row[1]).strip()
+                    status = str(row[2]).strip()
+                    f_num = str(row[7]).strip() if len(row) > 7 else ""
+                    if status.lower() == "live" and f_name:
+                        funnel_name_map[f_name] = row
+                        if f_id:
+                            funnel_id_map[f_id] = row
+                        if f_num:
+                            funnel_num_map[f_num] = row
+                        if len(row) > 10:
+                            feed_cache_id_map[f_name] = row[10]
+                        if len(row) > 13:
+                            feed_api_token_map[f_name] = row[13]
+                        if len(row) > 15:
+                            feed_model_map[f_name] = row[15]
+                        if len(row) > 16:
+                            feed_gen_date_map[f_name] = row[16]
+                        if len(row) > 21:
+                            feed_status_map[f_name] = row[21]
 
             funnel_prompts = {
                 "FunnelIdPromptMap": funnel_id_map,
@@ -2033,23 +2127,28 @@ def load_or_refresh_run_config(gc, force_refresh=False):
                 "Feed_cache_Info_Model": feed_model_map,
                 "Feed_cache_Info_Gen_Date": feed_gen_date_map,
                 "Feed_cache_Info_Final_Status": feed_status_map,
+                "Validation_cache_Id": {},
                 "inputResult": []
             }
 
-            # 2. Feed_Mapping_PF (optional in centralised prompt sheet)
-            feed_num_map = {}
-            feed_name_map_dict = {}
-            feed_rows = cfg_sheet.worksheet("Feed_Mapping_PF").get_all_values() if "Feed_Mapping_PF" in ws_titles else []
-            for row in feed_rows[3:]:
-                if len(row) < 3:
-                    continue
-                if_col = str(row[0]).strip()
-                sl_col = str(row[1]).strip()
-                feed_col = str(row[2]).strip()
-                number_key = f"{if_col}$${sl_col}"
-                name_key = f"{if_col}$${feed_col}"
-                feed_num_map[number_key] = row
-                feed_name_map_dict[name_key] = row
+            # 2. SR - Prompts or legacy Feed_Mapping_PF
+            if "SR - Prompts" in ws_titles:
+                sr_rows = cfg_sheet.worksheet("SR - Prompts").get_all_values()
+                feed_num_map, feed_name_map_dict = _parse_sr_prompts_rows(sr_rows)
+            else:
+                feed_num_map = {}
+                feed_name_map_dict = {}
+                feed_rows = cfg_sheet.worksheet("Feed_Mapping_PF").get_all_values() if "Feed_Mapping_PF" in ws_titles else []
+                for row in feed_rows[3:]:
+                    if len(row) < 3:
+                        continue
+                    if_col = str(row[0]).strip()
+                    sl_col = str(row[1]).strip()
+                    feed_col = str(row[2]).strip()
+                    number_key = f"{if_col}$${sl_col}"
+                    name_key = f"{if_col}$${feed_col}"
+                    feed_num_map[number_key] = row
+                    feed_name_map_dict[name_key] = row
 
             feed_mappings = {
                 "FeedNumFunnelMap": feed_num_map,
@@ -2074,6 +2173,7 @@ def load_or_refresh_run_config(gc, force_refresh=False):
                 "date_IF_Prediction": date_IF,
                 "status_IF_Prediction": status_IF,
                 "exp_date_IF_Prediction": exp_date_IF,
+                "centralised_prompts": cp if cp else _RUN_CACHE.get("centralised_prompts"),
                 "timestamp": time.time()
             }
 
@@ -2178,8 +2278,8 @@ def Return_Basic_Config_Info(gc):
 
 def Return_Base_Prompt_FunnelWise(client, funnel_id="", funnel_name=""):
     global _RUN_CACHE
-    if _RUN_CACHE.get("funnel_prompts"):
-        cached = _RUN_CACHE["funnel_prompts"]
+    cached = _RUN_CACHE.get("funnel_prompts")
+    if isinstance(cached, dict) and (cached.get("FunnelIdPromptMap") or cached.get("FunnelNamePromptMap")):
         res = dict(cached)
         res["inputResult"] = []
         if funnel_id and funnel_id in res["FunnelIdPromptMap"]:
@@ -2189,25 +2289,7 @@ def Return_Base_Prompt_FunnelWise(client, funnel_id="", funnel_name=""):
         return res
 
     prompts = load_centralised_prompts(client, Config_Sheet_ID or "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k")
-    ind_prompt = prompts.get("industry_prompt", "")
-    ind_ids = prompts.get("industry_funnel_ids", {})
-    name_map = {}
-    id_map = {}
-    for ind_key, feed_prompt in prompts.get("feed_prompts_by_industry", {}).items():
-        f_id = ind_ids.get(ind_key, "")
-        if not f_id:
-            try:
-                from common.industry_funnel_map import resolve_industry_funnel as _resolve_if_fn
-                _res_name, _res_id = _resolve_if_fn(ind_key)
-                f_id = _res_id or ""
-            except Exception:
-                f_id = ""
-        row_stub = [ind_key, f_id, "Live", "", ind_prompt, feed_prompt, "", "", "", "", "", "", "", "", "", ""]
-        for variant in _if_name_variants(ind_key):
-            if variant not in name_map:
-                name_map[variant] = row_stub
-        if f_id and f_id not in id_map:
-            id_map[f_id] = row_stub
+    id_map, name_map = _build_funnel_prompt_maps_from_centralised(prompts)
     res = {
         "FunnelIdPromptMap": id_map,
         "FunnelNamePromptMap": name_map,
@@ -2235,8 +2317,8 @@ def Return_Base_Prompt_FunnelWise(client, funnel_id="", funnel_name=""):
 
 def Return_Funnel_FeedWise(Client, feed_num="", feed_name=""):
     global _RUN_CACHE
-    if _RUN_CACHE.get("feed_mappings"):
-        cached = _RUN_CACHE["feed_mappings"]
+    cached = _RUN_CACHE.get("feed_mappings")
+    if isinstance(cached, dict) and (cached.get("FeedNumFunnelMap") or cached.get("FeedNameFunnelMap")):
         res = dict(cached)
         res["inputResult"] = []
         if feed_num and feed_num in res["FeedNumFunnelMap"]:
@@ -2261,26 +2343,9 @@ def Return_Funnel_FeedWise(Client, feed_num="", feed_name=""):
         ws_titles = [w.title for w in sh.worksheets()]
         if "SR - Prompts" in ws_titles:
             sr_rows = sh.worksheet("SR - Prompts").get_all_values()
-            for r in sr_rows[1:]:
-                if len(r) < 3:
-                    continue
-                ind_name = r[0].strip().lower()
-                sl_no = r[1].strip()
-                f_name = r[2].strip()
-                if sl_no:
-                    if sl_no not in result_map["FeedNumFunnelMap"]:
-                        result_map["FeedNumFunnelMap"][sl_no] = r
-                    if ind_name:
-                        result_map["FeedNumFunnelMap"][f"{ind_name}::{sl_no}"] = r
-                        result_map["FeedNumFunnelMap"][f"{ind_name}$${sl_no}"] = r
-                if f_name:
-                    result_map["FeedNameFunnelMap"][f_name] = r
-                    result_map["FeedNameFunnelMap"][f_name.lower()] = r
-                    if ind_name:
-                        result_map["FeedNameFunnelMap"][f"{ind_name}$${f_name}"] = r
-                        result_map["FeedNameFunnelMap"][f"{ind_name}$${f_name.lower()}"] = r
-                        result_map["FeedNameFunnelMap"][f"{ind_name}::{f_name}"] = r
-                        result_map["FeedNameFunnelMap"][f"{ind_name}::{f_name.lower()}"] = r
+            num_map, name_map = _parse_sr_prompts_rows(sr_rows)
+            result_map["FeedNumFunnelMap"] = num_map
+            result_map["FeedNameFunnelMap"] = name_map
             _RUN_CACHE["feed_mappings"] = result_map
             if feed_num and feed_num in result_map["FeedNumFunnelMap"]:
                 result_map["inputResult"] = result_map["FeedNumFunnelMap"][feed_num]
@@ -3017,8 +3082,8 @@ async def sync_post_movement_hashtags_async(
             )
         )
     )
-    cf_moved_to_if = (cf_up == "DONE") and not is_non_if_terminal
-    pf_moved_done = (pf_up == "DONE")
+    cf_moved_to_if = (cf_up in ("DONE", "YES")) and not is_non_if_terminal
+    pf_moved_done = (pf_up in ("DONE", "YES"))
     both_done = cf_moved_to_if and pf_moved_done
 
     tag_name_if = "bu_llm_industry_prediction"
@@ -3056,6 +3121,39 @@ async def sync_post_movement_hashtags_async(
         discovery_bq = "no" if moved_any else ""
 
     return cur_tag_if, cur_tag_pf, cur_tag_disc, discovery_bq
+
+
+def _format_added_hashtags_col(
+    tag_status_if: Any = "",
+    tag_status_pf: Any = "",
+    tag_status_discovery: Any = "",
+    discovery_bq: Any = "",
+) -> str:
+    """Format Col Z ('Hashtags Added') with added Tracxn hashtag names or 'No'."""
+    tags: List[str] = []
+
+    def _collect_explicit(raw: Any) -> None:
+        for tok in str(raw or "").split(","):
+            t = tok.strip()
+            if t.lower().startswith("bu_"):
+                tags.append(t)
+
+    _collect_explicit(tag_status_if)
+    _collect_explicit(tag_status_pf)
+    _collect_explicit(tag_status_discovery)
+
+    if_up = safe_str(tag_status_if).strip().upper()
+    pf_up = safe_str(tag_status_pf).strip().upper()
+    disc_up = safe_str(tag_status_discovery).strip().upper()
+    bq_up = safe_str(discovery_bq).strip().upper()
+    if if_up in ("YES", "TRUE"):
+        tags.append("bu_llm_industry_prediction")
+    if pf_up in ("YES", "TRUE"):
+        tags.append("bu_llm_feed_prediction")
+    if disc_up in ("YES", "TRUE") or bq_up in ("YES", "TRUE"):
+        tags.append(Discovery_Processing_TAG_NAME)
+    deduped = list(dict.fromkeys(tags))
+    return ", ".join(deduped) if deduped else "No"
 
 
 #**************************** Tag Remove ***********************************
@@ -3960,56 +4058,16 @@ config_feed_name_funnel_map = {}
 
 try:
     client = get_gspread_client_General()
-    spreadsheet = open_sheet_with_fallback(client, CF_SHEET_ID)
-    ws_titles_main = [w.title for w in spreadsheet.worksheets()]
-
-    config = None
-    if Config_Sheet_ID:
-        try:
-            Config_spreadsheet = open_sheet_with_fallback(client, Config_Sheet_ID)
-            cfg_titles = [w.title for w in Config_spreadsheet.worksheets()]
-            if "Base_Prompt_FunnelWise (CF>>IF>>Feed)" in cfg_titles:
-                config = Config_spreadsheet.worksheet("Base_Prompt_FunnelWise (CF>>IF>>Feed)")
-        except Exception as e:
-            logging.debug(f"Could not open Config sheet {Config_Sheet_ID}: {e}")
-
-    sheet = spreadsheet.worksheet(CF_EXTRACTING_SHEET_NAME if CF_EXTRACTING_SHEET_NAME in ws_titles_main else ("Console" if "Console" in ws_titles_main else ws_titles_main[0]))
-    funnel_data = spreadsheet.worksheet("Funnel_Details").get_all_values()[1:] if "Funnel_Details" in ws_titles_main else []
+    load_or_refresh_run_config(client)
     token = Tracxn_API_Token
-    comment = spreadsheet.worksheet("Backend").acell("B9").value if "Backend" in ws_titles_main else "OR Discovery Engine"
-    sheet_data = sheet.get_all_values()[2 : sheet.row_count]
+    comment = "OR Discovery Engine"
 
     basic_config = Return_Basic_Config_Info(client)
     replacable_char = basic_config["Replacable_Charecter"]
     replacable_char_Domain = basic_config["Replacable_Charecter_Domain"]
     summery_base_prompt = basic_config["Basic_Prompt_Summery"]
-
-    if config:
-        try:
-            if_pred_base_prompt = config.acell("D3").value
-        except Exception:
-            if_pred_base_prompt = basic_config.get("Basic_Prompt_IF_Predctn", "")
-        try:
-            if_pred_base_prompt_cache = config.acell("E3").value
-        except Exception:
-            if_pred_base_prompt_cache = ""
-    else:
-        if_pred_base_prompt = basic_config.get("Basic_Prompt_IF_Predctn", "")
-        if_pred_base_prompt_cache = _load_local_gemini_cache_meta().get("cache_id", "")
-
-    for e in funnel_data:
-        if e[0] not in funnel_name_map:
-            funnel_name_map[e[0]] = e
-            funnel_name_map["name"].append(e[0])
-            funnel_name_map["id"].append(e[1])
-        if e[1] not in funnel_id_map:
-            funnel_id_map[e[1]] = e
-            funnel_id_map["name"].append(e[0])
-            funnel_id_map["id"].append(e[1])
-        if e[8] not in funnel_num_map:
-            funnel_num_map[e[8]] = e
-            funnel_num_map["name"].append(e[0])
-            funnel_num_map["id"].append(e[1])
+    if_pred_base_prompt = basic_config.get("Basic_Prompt_IF_Predctn", "")
+    if_pred_base_prompt_cache = _RUN_CACHE.get("cache_id_IF_Prediction") or _load_local_gemini_cache_meta().get("cache_id", "")
 
     config_funnel_prompt = Return_Base_Prompt_FunnelWise(client)
     config_funnel_id_prompt = config_funnel_prompt["FunnelIdPromptMap"]
@@ -4261,7 +4319,7 @@ async def Extract_AI_Engine_Output(
                 output_data_if_name = safe_str(row[15]).strip()
             if len(row) > 16 and safe_str(row[16]).strip():
                 output_data_if_id = safe_str(row[16]).strip()
-            if not output_data_if_name or not output_data_if_id:
+            if not output_data_if_name or output_data_if_name.islower() or not output_data_if_id:
                 res_name, res_id = _resolve_if_output_dynamically(
                     output_data_if,
                     config_funnel_prompt=config_funnel_prompt,
@@ -4270,7 +4328,7 @@ async def Extract_AI_Engine_Output(
                     if_prompt_text=if_pred_base_prompt,
                 )
                 if res_name and res_id:
-                    output_data_if_name = output_data_if_name or res_name
+                    output_data_if_name = res_name
                     output_data_if_id = output_data_if_id or res_id
             logging.info(f"Smart resume: reusing existing IF prediction for {domain}: {output_data_if}")
         elif output_data_summery:
@@ -4728,7 +4786,7 @@ async def Extract_AI_Engine_Output(
             token = await TRACXN_KEY_MANAGER.acquire() if hasattr(TRACXN_KEY_MANAGER, "acquire") else TRACXN_KEY_MANAGER.get_token()
 
         terminal_action = classify_terminal_if_action(output_data_if)
-        cf_terminal_set = {"DONE"}
+        cf_terminal_set = {"DONE", "YES"}
         cf_st_upper = safe_str(cf_if_status).strip().upper()
         if cf_st_upper in cf_terminal_set:
             cf_if_status = "DONE"
@@ -4741,12 +4799,12 @@ async def Extract_AI_Engine_Output(
         else:
             # Never snooze or mark irrelevant/escalate automatically: route unresolved/22/23/missing-feed to Manual Curation.
             cf_if_status = "No"
-            cf_if_time = datetime.datetime.now().strftime("%d/%b/%Y  %H:%M:%S")
+            cf_if_time = ""
             logging.info(f"Domain {domain} queued for Manual Curation (IF={output_data_if}, IF_ID={industry_funnel_id}, Feed_ID={final_feed_id}).")
 
         #********************************************* Write API - Publish Funnel ************************************************
 
-        if safe_str(if_pf_status).strip().upper() == "DONE":
+        if safe_str(if_pf_status).strip().upper() in ("DONE", "YES"):
             if_pf_status = "DONE"
             logging.info(f"Smart resume: IF->PF write API already completed for {domain}")
         elif industry_funnel_id and publish_funnel_id and safe_str(cf_if_status).strip().upper() == "DONE":
@@ -4844,6 +4902,7 @@ async def Integrated_Process_domain(
     skip_movement=False,
     token_rotator_feed=None,
     precomputed_raw_html="",
+    precomputed_clean_text="",
 ):
     async with semaphore:
         try:
@@ -4884,10 +4943,19 @@ async def Integrated_Process_domain(
 
             rec_cache = LOCAL_CACHE.get_record(domain) if "LOCAL_CACHE" in globals() else None
             cached_soup = rec_cache.get("scrappingBeautySoup", "") if isinstance(rec_cache, dict) else ""
-            if cached_soup and len(str(cached_soup).strip()) >= 50 and str(cached_soup).strip() != "['Website is not working.']":
+            if precomputed_clean_text and len(str(precomputed_clean_text).strip()) >= 50:
+                home_body = str(precomputed_clean_text)
+                scrappingBeautySoup = str(precomputed_clean_text)
+            elif cached_soup and len(str(cached_soup).strip()) >= 50 and str(cached_soup).strip() != "['Website is not working.']":
                 home_body = str(cached_soup)
                 scrappingBeautySoup = str(cached_soup)
                 status_code = ""
+            elif precomputed_raw_html and len(str(precomputed_raw_html).strip()) >= 50:
+                from common.waterfall_scraper import clean_html_to_text as _clean_pre_html
+                _pre_txt, _ = _clean_pre_html(precomputed_raw_html, f"https://{domain}")
+                if _pre_txt and len(_pre_txt.strip()) >= 50:
+                    home_body = _pre_txt
+                    scrappingBeautySoup = _pre_txt
             elif tc_error_code or tc_error_reason:
                 tc_client = None
             else:
@@ -5130,6 +5198,7 @@ async def Integrated_Process_domain(
                     "tc_error_code": tc_error_code,
                     "tc_error_reason": tc_error_reason,
                     "summary_status": summary_status,
+                    "scrappingBeautySoup": scrappingBeautySoup,
                     "raw_html": raw_html_for_cdp,
                     "output_data_summery": output_data_summery,
                     "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
@@ -5143,6 +5212,7 @@ async def Integrated_Process_domain(
                     "tc_job_id": tc_job_id,
                     "summary_status": summary_status,
                     "raw_html": raw_html_for_cdp,
+                    "clean_text": scrappingBeautySoup,
                     "summary": output_data_summery,
                     "rowData": new_row_data,
                     "write_data": phase2_data,
@@ -5224,9 +5294,12 @@ async def Integrated_Process_domain(
                 final_feed_id=final_feed_id,
                 is_feed_rejected=is_feed_rejected,
             )
-            hashtags_combined = ", ".join(filter(None, [tag_status_if, tag_status_pf, discovery_bq]))
-            cf_if_col_val = "Yes" if str(cf_if_status).strip().upper() == "DONE" else "No"
-            if_pf_col_val = "Yes" if str(if_pf_status).strip().upper() == "DONE" else "No"
+            hashtags_combined = _format_added_hashtags_col(
+                tag_status_if, tag_status_pf, tag_status_discovery, discovery_bq
+            )
+            cf_if_col_val = "Yes" if str(cf_if_status).strip().upper() in ("DONE", "YES") else "No"
+            if_pf_col_val = "Yes" if str(if_pf_status).strip().upper() in ("DONE", "YES") else "No"
+            hashtags_added_ok = hashtags_combined not in ("", "No", "NO")
             eligible_cpt_val = (
                 "Yes"
                 if (
@@ -5237,7 +5310,7 @@ async def Integrated_Process_domain(
                     and output_data_feed
                     and cf_if_col_val == "Yes"
                     and if_pf_col_val == "Yes"
-                    and hashtags_combined
+                    and hashtags_added_ok
                 )
                 else "No"
             )
@@ -5276,7 +5349,11 @@ async def Integrated_Process_domain(
             cpt_publish_ok = False
             cpt_status_note = ""
             if not cdp_manual_needed and domain_profile_id:
-                cpt_tags = [t.strip() for t in hashtags_combined.split(",") if t.strip()]
+                cpt_tags = [
+                    t.strip()
+                    for t in hashtags_combined.split(",")
+                    if t.strip() and t.strip().lower() not in ("no", "none", "yes", "failed")
+                ]
                 cpt_res = await execute_cpt_write_api(
                     session=session,
                     domain=domain,
@@ -5286,7 +5363,7 @@ async def Integrated_Process_domain(
                     hashtags=cpt_tags or None,
                 )
                 cpt_status_note = str(cpt_res.get("status") or "")
-                cpt_publish_ok = cpt_status_note == "PUBLISHED" or (
+                cpt_publish_ok = cpt_status_note in ("PUBLISHED", "ALREADY_PUBLISHED") or (
                     cpt_status_note in ("DISABLED", "MISSING_TOKEN")
                     and both_movements_done
                     and eligible_cpt_val == "Yes"
@@ -5307,6 +5384,10 @@ async def Integrated_Process_domain(
 
             if manual_needed or cdp_manual_needed:
                 published_status = existing_pub_status if existing_pub_status.lower() != "published" else ""
+                manual_work_val = "Yes"
+            elif eligible_cpt_val == "Yes" and not cpt_publish_ok:
+                published_status = existing_pub_status if existing_pub_status.lower() != "published" else ""
+                curation_type_val = "Company Data Points"
                 manual_work_val = "Yes"
             else:
                 published_status = (
@@ -6395,8 +6476,13 @@ async def Integrated_Extract_domains(
                         if expected_cols == 34:
                             now_ts = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
                             out_slice[0] = out_slice[0] or now_ts
-                            out_slice[1] = out_slice[1] or now_ts
+                            # Col F (out_slice[1]: Engine Clear Time) must stay blank until Published
                             out_slice[4] = out_slice[4] or st_val or "Failed"
+                            out_slice[19] = "Yes" if str(out_slice[19]).strip().upper() in ("YES", "DONE") else "No"
+                            out_slice[20] = "Yes" if str(out_slice[20]).strip().upper() in ("YES", "DONE") else "No"
+                            _cur_z = str(out_slice[21]).strip()
+                            out_slice[21] = _cur_z if (_cur_z and _cur_z.lower() not in ("no", "none", "failed")) else "No"
+                            out_slice[22] = "Yes" if str(out_slice[22]).strip().upper() == "YES" else "No"
                             if err_reason and not out_slice[7]:
                                 out_slice[7] = err_reason
                             try:
@@ -6504,6 +6590,7 @@ async def Integrated_Extract_domains(
                             write_to_sheet=False,
                             precomputed_summary=precomputed_sum,
                             precomputed_raw_html=stage1_res.get("raw_html", ""),
+                            precomputed_clean_text=stage1_res.get("clean_text", ""),
                             token_rotator_if=if_rotator,
                             token_rotator_feed=feed_rotator,
                         )
@@ -7028,11 +7115,12 @@ async def Process_Review_domain(session, row, row_number, client, semaphore, SHE
 
             terminal_action = classify_terminal_if_action(output_data_if)
             tag_status_review = tagStatusForReview
-            cf_terminal_set = {"DONE"}
+            cf_terminal_set = {"DONE", "YES"}
             cf_up_init = str(cf_if_status).strip().upper()
+            pf_up_init = str(if_pf_status).strip().upper()
             if is_row_fully_completed(row):
                 pass
-            elif cf_up_init in cf_terminal_set:
+            elif cf_up_init in cf_terminal_set and pf_up_init in cf_terminal_set:
                 pass
             elif is_truly_unscrapable or needs_manual_curation(
                 tc_status=tc_status_val,
@@ -7055,25 +7143,43 @@ async def Process_Review_domain(session, row, row_number, client, semaphore, SHE
             is_moved_row = (cf_val in valid_movement_terminals or pf_val in valid_movement_terminals)
 
             existing_disc = row[25] if len(row) > 25 else ""
-            tagStatusForIF, tagStatusForPF, tag_status_discovery, discovery_bq = await sync_post_movement_hashtags_async(
-                domain,
-                cf_if_status,
-                if_pf_status,
-                tagStatusForIF,
-                tagStatusForPF,
-                existing_disc,
-                industry_funnel_id=industry_funnel_id,
-                output_data_if=output_data_if,
-                token=TOKEN,
-                session=session,
-                is_moved=is_moved_row,
+            existing_disc_norm = str(existing_disc or "").strip()
+            tags_complete = (
+                "bu_llm_industry_prediction" in existing_disc_norm
+                and "bu_llm_feed_prediction" in existing_disc_norm
+                and Discovery_Processing_TAG_NAME in existing_disc_norm
             )
+            if is_moved_row and (not existing_disc_norm or existing_disc_norm.upper() == "NO" or not tags_complete):
+                tagStatusForIF, tagStatusForPF, tag_status_discovery, discovery_bq = await sync_post_movement_hashtags_async(
+                    domain,
+                    cf_if_status,
+                    if_pf_status,
+                    tagStatusForIF,
+                    tagStatusForPF,
+                    existing_disc_norm,
+                    industry_funnel_id=industry_funnel_id,
+                    output_data_if=output_data_if,
+                    token=TOKEN,
+                    session=session,
+                    is_moved=is_moved_row,
+                )
+            else:
+                tag_status_discovery = existing_disc_norm
+                discovery_bq = "yes" if existing_disc_norm and existing_disc_norm.upper() != "NO" else ""
 
             padded = (list(row) + [""] * max(0, 38 - len(row)))[:38]
-            padded[23] = cf_if_status
-            padded[24] = if_pf_status
-            hashtags_comb = ", ".join(filter(None, [tagStatusForIF, tagStatusForPF, discovery_bq]))
-            if hashtags_comb:
+            if cf_val in valid_movement_terminals:
+                padded[23] = "Yes"
+            elif cf_val:
+                padded[23] = "No"
+            if pf_val in valid_movement_terminals:
+                padded[24] = "Yes"
+            elif pf_val:
+                padded[24] = "No"
+            hashtags_comb = _format_added_hashtags_col(
+                tagStatusForIF, tagStatusForPF, tag_status_discovery, discovery_bq
+            )
+            if not existing_disc or (hashtags_comb != "No"):
                 padded[25] = hashtags_comb
             output_row = padded[4:38]
             write_start = 5
@@ -7369,10 +7475,12 @@ async def Execute_Phase4_Ingestion_Write_APIs(client, mainheaders, SHEET_ID, EXT
                     )
                     cf_done = cf_val in ("DONE", "YES", "MOVED", "MOVED_OUT", "TRUE")
                     pf_done = pf_val in ("DONE", "YES", "MOVED_OUT", "TRUE")
-                    tags_comb = ", ".join(t for t in [tag_status_if, tag_status_pf, tag_status_discovery] if t and t.upper() != "FAILED")
-                    elig_cell = "Yes" if (cf_done and pf_done and bool(publish_funnel_id) and bool(tags_comb)) else "No"
-                    cf_cell = "Yes" if cf_done else cf_if_status
-                    pf_cell = "Yes" if pf_done else if_pf_status
+                    tags_comb = _format_added_hashtags_col(
+                        tag_status_if, tag_status_pf, tag_status_discovery, discovery_bq
+                    )
+                    elig_cell = "Yes" if (cf_done and pf_done and bool(publish_funnel_id) and tags_comb not in ("", "No", "NO")) else "No"
+                    cf_cell = "Yes" if cf_done else ("No" if str(cf_if_status or "").strip() else "")
+                    pf_cell = "Yes" if pf_done else ("No" if str(if_pf_status or "").strip() else "")
                     LOCAL_CACHE.save_record(domain, {
                         "cf_if_status": cf_cell,
                         "cf_if_time": cf_if_time,
@@ -7696,10 +7804,22 @@ async def _run_pipeline_core(start_row: int = None, mode: str = None, sheet_id: 
                     logging.info(f"📋 Dispatching {len(curation_candidates)} manual curation domains to IEs...")
                     dispatch_res = await dispatch_manual_curation_batches(client, curation_candidates)
                     assigned_list = dispatch_res.get("assigned_domains", []) if isinstance(dispatch_res, dict) else []
+                    assigned_details = dispatch_res.get("assigned_details", {}) if isinstance(dispatch_res, dict) else {}
                     for _adom in assigned_list:
-                        _rnum = row_num_by_domain.get(str(_adom).strip().lower())
+                        _dkey = str(_adom).strip().lower()
+                        _rnum = row_num_by_domain.get(_dkey)
                         if _rnum:
-                            await write_sheet_data(client, active_sheet_id, CF_EXTRACTING_SHEET_NAME, [["Assigned"]], _rnum, 38)
+                            _det = assigned_details.get(_dkey, {}) if isinstance(assigned_details, dict) else {}
+                            _cur_target = safe_str(_det.get("curation") or "")
+                            _comp_target = safe_str(_det.get("company") or "")
+                            await write_sheet_data(
+                                client,
+                                active_sheet_id,
+                                CF_EXTRACTING_SHEET_NAME,
+                                [["Assigned", _cur_target, _comp_target]],
+                                _rnum,
+                                38,
+                            )
                     await flush_stream_write_buffer(active_sheet_id, CF_EXTRACTING_SHEET_NAME)
                 try:
                     from common.ss_handoff import (

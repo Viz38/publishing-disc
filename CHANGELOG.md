@@ -1,6 +1,50 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-12] Fix Centralised Config Prompt Caching, Playwright Tier 4, Immediate Col E Pick Time, S3 Logo CPT Write & SS Handoff TLS
+Files changed:
+- common/pipeline_engine.py
+- common/waterfall_scraper.py
+- common/cpt_extractor.py
+- common/tracxn_domain_ingestor.py
+- common/tracxn_client.py
+- common/ss_handoff.py
+- Temp_Test/verify_or_engine_audit.py
+Reason:
+1. Fixed `load_or_refresh_run_config` storing empty dicts in `_RUN_CACHE["funnel_prompts"]` and `_RUN_CACHE["feed_mappings"]` when using the Centralised Prompts spreadsheet (`Discovery - Prompts`, `SR - Prompts`, `Feed Check - Prompts`), which previously caused `Return_Base_Prompt_FunnelWise` and `Return_Funnel_FeedWise` to return empty maps and skip Feed Prediction. Preserved canonical Title Case Industry Names in `Col P` and eliminated duplicate module-startup sheet reads.
+2. Eliminated double website scraping per domain in `mode="full"` by saving `scrappingBeautySoup` in `LOCAL_CACHE` and forwarding `precomputed_clean_text` from Producer to Consumer.
+3. Added headless Playwright Chromium Tier 4 fallback (`_try_playwright`) in `WaterfallScraper` for JS SPAs and anti-bot challenges when Camoufox binary is unavailable, plus Hostinger parking detection in `is_parked_domain`.
+4. Added `_format_sheet_cell` in `write_sheet_data` to prefix leading `'` on E.164 phone numbers (`+91...`) so Google Sheets `USER_ENTERED` preserves `+` visibly, and stamped `Col E` (`Engine Pick Time`) immediately during domain ingestion (`parse_company_to_57col` and `extra_open_rows`).
+5. Fixed `_format_added_hashtags_col` and `Process_Review_domain` so all applied hashtags (`bu_llm_industry_prediction, bu_llm_feed_prediction, bu_llm_discovery_processing`) stay preserved cleanly (defaulting to `"No"` when unmoved), and treated `"YES"` identically to `"DONE"` on smart-resume/review.
+6. Added internal `/about` & `/contact` subpage enrichment (`PW_MAX_PAGES=3`), Tracxn S3 logo multipart upload (`_upload_logo_to_tracxn_s3`) with `Crawled url` fallback retry, valid-hashtag filtering, and existing-hashtag merge in `execute_cpt_write_api`.
+7. Silenced expected HTTP 400 non-snoozed `unsnooze` warnings in `TracxnAPIClient._send_put`, passed `ssl=False` in `common/ss_handoff.py` `fetch_tracxn_curation_types`, and added cached `SR - Prompts` fallback so all 845 feeds resolve `Type A`/`Type B`/`Type C` cleanly in `Other ODs`.
+8. Aligned `common/cpt_extractor.py` and `common/pipeline_engine.py` with `console_write_api.py`: hierarchical `_try_match_location` (`state`, `country`, `continent` + country fallback) so multi-city names (e.g. `Portland - Oregon - United States`) match accurately, `domainPhoneList` structured `{countryCode, number}` objects (`_format_tracxn_phone_list`), `COMPANY_EP` IST `manualCurationDate` PUT (`_write_curation_date`) on publish, and `ROLEX` / `notpublishable` / `ALREADY_PUBLISHED` / non-clobbering `_fetch_existing_record_meta` + `_ensure_not_public` guards.
+9. Added `_is_browser_or_proxy_error` filtering and HTTP `>= 500` checks across `WaterfallScraper` (`common/waterfall_scraper.py`) so browser error pages (`chrome-error://`, `ERR_NAME_NOT_RESOLVED`) and proxy DNS error pages (`Backend error: dial tcp: ... no such host` wrapped in Firefox `plaintext.css`) are rejected instead of being fed to LLM/CDP extraction.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
+## [2026-12-12] Record IE Assignment Sheet Links in Main Console Col AM (`Curation`) and Col AN (`CDP`)
+Files changed:
+- common/ie_router.py
+- common/pipeline_engine.py
+Reason:
+1. Updated `dispatch_manual_curation_batches` to return `assigned_details` mapping each assigned domain to clickable `=HYPERLINK(...)` targets for its assigned Curation IE sheet (`Col AM`) and Company Data Points IE sheet (`Col AN`).
+2. Updated IE dispatch writeback in `common/pipeline_engine.py` to write `["Assigned", curation_target, company_target]` across `AL..AN` (cols 38..40) and prevented `tracxn_domain_ingestor.py` resize calls from shrinking trailing columns below existing sheet width.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
+## [2026-12-12] Fix Failed-Row Col F Premature Timestamp, IE Router 3x Read Elimination & Preflight SSL
+Files changed:
+- common/pipeline_engine.py
+- common/ie_router.py
+- common/key_manager.py
+Reason:
+1. Stopped `_populate_cdp_and_write_failed_slice` from stamping `Col F` (`Engine Clear Time`) on Stage-1 failed/unpublished rows and enforced strict `"Yes"`/`"No"` on `Cols X, Y, AA`.
+2. Eliminated 2 extra redundant `get_values` calls per IE in `dispatch_manual_curation_batches` by counting pending rows in-memory, alternated primary/backup service accounts across IE sheets, and cached `fetch_ticket_ids_map` for 5 minutes to prevent Google Sheets 429 rate-limit loops.
+3. Passed `ssl=False` in preflight token/key probes to prevent local issuer CA warnings.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-12] Enforce Thickness-2 Left Borders on Console Section Columns (E, I, M, X, AB, AJ, AK)
 Files changed:
 - common/schema_constants.py

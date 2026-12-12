@@ -51,9 +51,37 @@ TC_CACHE_JSON_PATH = BASE_DIR / "tc_content_cache.json"
 
 SMCP_API_URL = "https://platform.tracxn.com/api/4.0/socialmediainternal"
 WRITE_EP = "https://platform.tracxn.com/data/entities/2.0/domain-profile"
+COMPANY_EP = "https://platform.tracxn.com/data/entities/2.0/company"
 DOMAINS_EP = "https://platform.tracxn.com/api/2.2/domains"
 LOCATIONS_EP = "https://platform.tracxn.com/api/3.0/locations"
 _XREQ_SRC = "https://platform.tracxn.com"
+_ROLEX_PATTERNS = (
+    re.compile(r"rolex", re.I),
+    re.compile(r"\brolex\s*(sa|ag|watch|watches|group|holding|official)?\b", re.I),
+    re.compile(r"tudor\s*(watch|watches|official)?", re.I),
+)
+# Longest-match calling codes sorted longest first for splitting +E.164 -> {countryCode, number}
+_CALLING_CODES_BY_LEN = sorted({
+    "1", "7", "20", "27", "30", "31", "32", "33", "34", "36", "39", "40", "41",
+    "43", "44", "45", "46", "47", "48", "49", "51", "52", "53", "54", "55", "56",
+    "57", "58", "60", "61", "62", "63", "64", "65", "66", "81", "82", "84", "86",
+    "90", "91", "92", "93", "94", "95", "98",
+    "211", "212", "213", "216", "218", "220", "221", "222", "223", "224", "225",
+    "226", "227", "228", "229", "230", "231", "232", "233", "234", "235", "236",
+    "237", "238", "239", "240", "241", "242", "243", "244", "245", "246", "248",
+    "249", "250", "251", "252", "253", "254", "255", "256", "257", "258", "260",
+    "261", "262", "263", "264", "265", "266", "267", "268", "269", "290", "291",
+    "297", "298", "299", "350", "351", "352", "353", "354", "355", "356", "357",
+    "358", "359", "370", "371", "372", "373", "374", "375", "376", "377", "378",
+    "380", "381", "382", "383", "385", "386", "387", "389", "420", "421", "423",
+    "500", "501", "502", "503", "504", "505", "506", "507", "508", "509", "590",
+    "591", "592", "593", "594", "595", "596", "597", "598", "599", "670", "672",
+    "673", "674", "675", "676", "677", "678", "679", "680", "681", "682", "683",
+    "685", "686", "687", "688", "689", "690", "691", "692", "850", "852", "853",
+    "855", "856", "880", "886", "960", "961", "962", "963", "964", "965", "966",
+    "967", "968", "970", "971", "972", "973", "974", "975", "976", "977", "992",
+    "993", "994", "995", "996", "998",
+}, key=len, reverse=True)
 
 _JSON_CACHE: Dict[str, Any] = {}
 _LOGO_PICKS_BY_DOMAIN: Optional[Dict[str, str]] = None
@@ -426,7 +454,7 @@ def normalize_phone_e164(raw_phone: str, domain: str = "", address: str = "") ->
     Normalize phone number(s) into compact E.164 format starting with `+` + country code +
     subscriber digits with NO spaces/dashes/parentheses (e.g. `+919811618476`).
     """
-    raw = str(raw_phone or "").strip()
+    raw = str(raw_phone or "").strip().lstrip("'")
     if not raw or raw.lower() in ("null", "none", "n/a", "na", "-"):
         return ""
 
@@ -1109,6 +1137,91 @@ async def _call_dedicated_nvidia_nim(
     return ""
 
 
+def _extract_about_contact_urls(raw_html: str, domain: str, limit: int = 3) -> List[str]:
+    """Select up to `limit` internal About/Contact/Company URLs from homepage HTML."""
+    if not raw_html or not domain:
+        return []
+    dom = _norm_domain(domain)
+    if not dom:
+        return []
+    base_url = f"https://{dom}"
+    sub_keywords = ("about", "contact", "company", "who-we-are", "our-story", "team", "location")
+    skip_exts = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".pdf", ".css", ".js", ".zip")
+    scored: List[Tuple[int, str]] = []
+    seen = set()
+    try:
+        soup = BeautifulSoup(raw_html, "html.parser")
+        for a_tag in soup.find_all("a", href=True):
+            href = str(a_tag.get("href") or "").strip()
+            if not href or href.startswith(("mailto:", "tel:", "javascript:", "#")):
+                continue
+            full_u = urljoin(base_url, href).split("#")[0].strip()
+            parsed = urlparse(full_u)
+            host = (parsed.netloc or "").lower().lstrip("www.")
+            if host != dom and not host.endswith("." + dom):
+                continue
+            path_low = (parsed.path or "").lower().rstrip("/")
+            if not path_low or path_low.endswith(skip_exts) or "/blog/" in path_low:
+                continue
+            anchor_txt = re.sub(r"\s+", " ", (a_tag.get_text(" ", strip=True) or "")).lower()
+            sig = f"{path_low} {anchor_txt}"
+            if any(k in sig for k in sub_keywords) and full_u not in seen:
+                seen.add(full_u)
+                pri = 0 if any(k in path_low for k in ("about", "contact", "company")) else 1
+                scored.append((pri, full_u))
+    except Exception:
+        return []
+    scored.sort(key=lambda x: x[0])
+    return [u for _, u in scored[:limit]]
+
+
+async def _fetch_about_contact_subpages(
+    session: aiohttp.ClientSession,
+    domain: str,
+    home_html: str,
+) -> Tuple[List[Dict[str, str]], str]:
+    """Fetch up to 3 internal About/Contact subpages concurrently for missing CDP fields."""
+    urls = _extract_about_contact_urls(home_html, domain, limit=3)
+    if not urls:
+        return [], ""
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        )
+    }
+
+    async def _get_one(u: str) -> Tuple[Optional[Dict[str, str]], str]:
+        try:
+            async with session.get(u, headers=headers, timeout=aiohttp.ClientTimeout(total=5.0), ssl=False) as resp:
+                if not (200 <= resp.status < 300):
+                    return None, ""
+                sub_html = await resp.text(errors="replace")
+                if not sub_html or len(sub_html) < 100:
+                    return None, ""
+                meta = extract_html_contacts_and_meta(raw_html=sub_html, domain=domain)
+                sp = BeautifulSoup(sub_html, "html.parser")
+                for tag in sp(["script", "style", "noscript"]):
+                    tag.decompose()
+                txt = re.sub(r"\s+", " ", sp.get_text(" ", strip=True)).strip()
+                return meta, txt[:1500]
+        except Exception:
+            return None, ""
+
+    results = await asyncio.gather(*(_get_one(u) for u in urls), return_exceptions=True)
+    metas: List[Dict[str, str]] = []
+    texts: List[str] = []
+    for res in results:
+        if isinstance(res, tuple):
+            m, t = res
+            if isinstance(m, dict):
+                metas.append(m)
+            if t:
+                texts.append(t)
+    return metas, "\n\n".join(texts)[:3000]
+
+
 def _merge_cdp(target: Dict[str, str], source: Dict[str, Any]) -> None:
     for k in target:
         if not target[k] and source.get(k):
@@ -1201,6 +1314,14 @@ async def extract_company_data_points(
         domain=dom,
     )
     _merge_cdp(result, html_meta)
+
+    # 5b. Internal About/Contact/Company subpages when core fields remain empty
+    if session is not None and effective_html and any(not result[k] for k in ("fy", "address", "linkedin")):
+        sub_metas, sub_text = await _fetch_about_contact_subpages(session, dom, effective_html)
+        for sm in sub_metas:
+            _merge_cdp(result, sm)
+        if sub_text:
+            effective_text = f"{effective_text}\n\n{sub_text}".strip() if effective_text else sub_text
 
     # 6. Live `/api/4.0/socialmediainternal` if core fields remain incomplete
     if session is not None and any(not result[k] for k in ("company_name", "fy", "address", "linkedin", "logo")):
@@ -1357,37 +1478,73 @@ async def _verify_and_correct_cdp_with_nim(
         return cdp
 
 
+async def _try_match_location(
+    session: aiohttp.ClientSession,
+    parts: List[str],
+    token: str,
+) -> Optional[str]:
+    """Hierarchical match against Tracxn `/api/3.0/locations` (`console_write_api.py` rules)."""
+    if not parts:
+        return None
+    name = parts[0]
+    try:
+        async with session.post(
+            LOCATIONS_EP,
+            json={"filter": {"name": name}},
+            headers={
+                "accessToken": token,
+                "Content-Type": "application/json",
+                "cache-control": "no-cache",
+                "X-Request-Source": _XREQ_SRC,
+            },
+            timeout=aiohttp.ClientTimeout(total=15),
+            ssl=False,
+        ) as resp:
+            if resp.status != 200:
+                return None
+            data = await resp.json()
+            entries = data.get("result") or []
+    except Exception:
+        return None
+
+    lp = [p.lower() for p in parts]
+    for entry in entries:
+        if not isinstance(entry, dict) or not entry.get("id"):
+            continue
+        exp = entry.get("expanded") or {}
+        state = ((exp.get("state") or {}).get("name") or "").strip().lower()
+        country = ((exp.get("country") or {}).get("name") or "").strip().lower()
+        continent = ((exp.get("continent") or {}).get("name") or "").strip().lower()
+        if len(parts) == 4:
+            if state == lp[1] and country == lp[2] and continent == lp[3]:
+                return str(entry["id"])
+        elif len(parts) == 3:
+            if (state == lp[1] and country == lp[2]) or (country == lp[1] and continent == lp[2]):
+                return str(entry["id"])
+        elif len(parts) == 2:
+            if country == lp[1] or continent == lp[1]:
+                return str(entry["id"])
+        elif len(parts) == 1 and entry.get("type") in ("COUNTRY", "CONTINENT"):
+            return str(entry["id"])
+    return None
+
+
 async def _resolve_location_id(
     session: aiohttp.ClientSession,
     address: str,
     token: str,
 ) -> Optional[str]:
-    """Query Tracxn `/api/3.0/locations` for a companyLocation ID."""
+    """Query Tracxn `/api/3.0/locations` for companyLocation ID matching state/country hierarchy."""
     if not address or not token:
         return None
     parts = [p.strip() for p in re.split(r"\s*[-,]\s*", address) if p.strip()]
     if not parts:
         return None
-    for cand_name in (parts[0], parts[-1]):
-        try:
-            async with session.post(
-                LOCATIONS_EP,
-                json={"filter": {"name": cand_name}},
-                headers={
-                    "accessToken": token,
-                    "cache-control": "no-cache",
-                    "X-Request-Source": _XREQ_SRC,
-                },
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as resp:
-                if resp.status != 200:
-                    continue
-                data = await resp.json()
-                entries = data.get("result") or []
-                if entries and isinstance(entries[0], dict) and entries[0].get("id"):
-                    return str(entries[0]["id"])
-        except Exception:
-            continue
+    loc_id = await _try_match_location(session, parts, token)
+    if loc_id:
+        return loc_id
+    if len(parts) >= 2:
+        return await _try_match_location(session, [parts[-1]], token)
     return None
 
 
@@ -1401,15 +1558,22 @@ async def _ensure_not_public(
     PUBLIC_REMOVAL_TOKEN is configured, flip isPublic=False before updating profile.
     """
     pub_tok = os.getenv("PUBLIC_REMOVAL_TOKEN", "").strip()
-    read_tok = os.getenv("TRACXN_API_TOKEN", "").strip() or pub_tok
-    if not read_tok:
+    read_tokens = _get_tracxn_write_tokens(pub_tok)
+    if not read_tokens:
         return True
+    read_tok = read_tokens[0]
     try:
         async with session.post(
             DOMAINS_EP,
             json={"dataset": "internal", "filter": {"domain": [_norm_domain(domain)]}, "size": 5},
-            headers={"accessToken": read_tok, "cache-control": "no-cache", "X-Request-Source": _XREQ_SRC},
+            headers={
+                "accessToken": read_tok,
+                "Content-Type": "application/json",
+                "cache-control": "no-cache",
+                "X-Request-Source": _XREQ_SRC,
+            },
             timeout=aiohttp.ClientTimeout(total=15),
+            ssl=False,
         ) as resp:
             if resp.status != 200:
                 return True
@@ -1423,13 +1587,84 @@ async def _ensure_not_public(
                         async with session.put(
                             WRITE_EP,
                             json={"id": domain_profile_id, "isPublic": {"value": False}},
-                            headers={"accessToken": pub_tok, "cache-control": "no-cache", "X-Request-Source": _XREQ_SRC},
+                            headers={
+                                "accessToken": pub_tok,
+                                "Content-Type": "application/json",
+                                "cache-control": "no-cache",
+                                "X-Request-Source": _XREQ_SRC,
+                            },
                             timeout=aiohttp.ClientTimeout(total=20),
+                            ssl=False,
                         ) as put_r:
                             return put_r.status == 200 or "Successfully updated" in (await put_r.text())
     except Exception as e:
         logger.debug(f"Public stage check skipped for {domain}: {e}")
     return True
+
+
+def _format_tracxn_phone_list(raw_phone: str) -> List[Dict[str, str]]:
+    """
+    Convert comma-separated phone string(s) (e.g. '+918052975297' or '+91 9811618476')
+    into Tracxn domainPhoneList objects: [{'countryCode': '+91', 'number': '8052975297'}].
+    """
+    if not raw_phone:
+        return []
+    out: List[Dict[str, str]] = []
+    for part in str(raw_phone).split(","):
+        t = part.strip().lstrip("'")
+        if not t or t == "-":
+            continue
+        if "-" in t or " " in t:
+            pieces = re.split(r"[\-\s]+", t, maxsplit=1)
+            if len(pieces) == 2 and pieces[0].strip():
+                cc = "+" + pieces[0].strip().lstrip("+")
+                num = re.sub(r"\D", "", pieces[1])
+                if num:
+                    out.append({"countryCode": cc, "number": num})
+                    continue
+        digits = re.sub(r"\D", "", t)
+        if len(digits) < 7:
+            continue
+        matched_cc = ""
+        for code in _CALLING_CODES_BY_LEN:
+            if digits.startswith(code) and len(digits) - len(code) >= 6:
+                matched_cc = code
+                break
+        if matched_cc:
+            out.append({"countryCode": f"+{matched_cc}", "number": digits[len(matched_cc):]})
+        else:
+            out.append({"countryCode": "+", "number": digits})
+    return out
+
+
+async def _write_curation_date(
+    session: aiohttp.ClientSession,
+    domain_profile_id: str,
+    token: str,
+) -> None:
+    """Stamp IST manualCurationDate on `COMPANY_EP` after successful publish (from console_write_api.py)."""
+    from datetime import timedelta, timezone as _tz
+    now_ist = datetime.now(_tz(timedelta(hours=5, minutes=30)))
+    payload = {
+        "id": str(domain_profile_id).strip(),
+        "manualCurationDate": {"year": now_ist.year, "month": now_ist.month, "day": now_ist.day},
+    }
+    try:
+        async with session.put(
+            COMPANY_EP,
+            json=payload,
+            headers={
+                "Content-Type": "application/json",
+                "X-Request-Source": _XREQ_SRC,
+                "accessToken": token,
+                "cache-control": "no-cache",
+            },
+            timeout=aiohttp.ClientTimeout(total=20),
+            ssl=False,
+        ) as r:
+            await r.text()
+    except Exception as e:
+        logger.debug(f"manualCurationDate call skipped for {domain_profile_id}: {e}")
 
 
 def _split_social_handles(social_media: str) -> Tuple[str, str]:
@@ -1443,6 +1678,177 @@ def _split_social_handles(social_media: str) -> Tuple[str, str]:
         elif not fb and "facebook.com/" in low:
             fb = u
     return tw, fb
+
+
+_S3_UPLOAD_URL = "https://platform.tracxn.com/fm/upload/multi-part"
+_S3_COMPLETE_URL = "https://platform.tracxn.com/fm/upload/multi-part/complete"
+
+
+def _get_tracxn_write_tokens(preferred: str = "") -> List[str]:
+    """Collect configured Tracxn tokens for S3/CPT write retries without hardcoding secrets."""
+    raw_pool = []
+    if preferred:
+        raw_pool.append(preferred)
+    for env_name in ("CPT_WRITE_TOKEN", "TRACXN_WRITE_TOKEN", "TRACXN_API_TOKEN"):
+        v = os.getenv(env_name, "").strip()
+        if v:
+            raw_pool.append(v)
+    for env_list in ("TRACXN_API_TOKENS", "TRACXN_TOKENS"):
+        for v in os.getenv(env_list, "").split(","):
+            sv = v.strip()
+            if sv:
+                raw_pool.append(sv)
+    return list(dict.fromkeys(raw_pool))
+
+
+async def _upload_logo_to_tracxn_s3(
+    session: Optional[aiohttp.ClientSession],
+    logo_url: str,
+    domain: str,
+    token: str = "",
+) -> str:
+    """
+    Download an image URL and upload it to Tracxn S3 (`/fm/upload/multi-part` + `/complete`)
+    so `companyLogo.value` passes Tracxn's crawled-URL validation. Returns s3Url or "".
+    """
+    if session is None or not logo_url:
+        return ""
+    low = logo_url.lower()
+    if "amazonaws.com" in low or "tracxn.com" in low or "cloudfront.net" in low:
+        return logo_url
+
+    tokens = _get_tracxn_write_tokens(token)
+    if not tokens:
+        return ""
+
+    try:
+        async with session.get(logo_url, timeout=aiohttp.ClientTimeout(total=12), ssl=False) as img_resp:
+            if img_resp.status != 200:
+                return ""
+            img_bytes = await img_resp.read()
+            ctype = (img_resp.headers.get("Content-Type") or "image/png").split(";")[0].strip().lower()
+    except Exception:
+        return ""
+
+    if not img_bytes or not _looks_like_image_bytes(img_bytes):
+        return ""
+
+    if "svg" in ctype or logo_url.lower().endswith(".svg"):
+        mime, ext = "image/svg+xml", "svg"
+    elif "webp" in ctype or logo_url.lower().endswith(".webp"):
+        mime, ext = "image/webp", "webp"
+    elif "jpeg" in ctype or "jpg" in ctype or logo_url.lower().endswith((".jpg", ".jpeg")):
+        mime, ext = "image/jpeg", "jpg"
+    else:
+        mime, ext = "image/png", "png"
+
+    fname = f"{re.sub(r'[^a-z0-9_]+', '_', _norm_domain(domain))}_logo.{ext}"
+    init_payload = {
+        "feature": "COMPANY_LOGO_UPLOAD_FEATURE",
+        "metadata": {"fileName": fname, "contentLength": len(img_bytes), "contentType": mime},
+        "maxChunkSize": 49 * 1024 * 1024,
+        "data": {},
+    }
+
+    for tok in tokens[:3]:
+        hdrs = {
+            "Content-Type": "application/json",
+            "X-Request-Source": _XREQ_SRC,
+            "accessToken": tok,
+            "cache-control": "no-cache",
+        }
+        try:
+            async with session.post(_S3_UPLOAD_URL, json=init_payload, headers=hdrs, timeout=aiohttp.ClientTimeout(total=15), ssl=False) as up_resp:
+                if up_resp.status == 401:
+                    continue
+                if up_resp.status != 200:
+                    return ""
+                s3_details = await up_resp.json()
+            upload_id = s3_details.get("uploadId")
+            signed_urls = s3_details.get("uploadPartSignedUrls") or []
+            if not upload_id or not signed_urls:
+                return ""
+
+            uploaded_parts = []
+            for part in signed_urls:
+                pn = part["partNumber"]
+                pu = part["url"]
+                br = part["byteRange"]
+                chunk = img_bytes[br["start"] : br["end"] + 1]
+                async with session.put(pu, data=chunk, headers={"Content-Type": ""}, timeout=aiohttp.ClientTimeout(total=25), ssl=False) as p_resp:
+                    if p_resp.status not in (200, 201, 204):
+                        raise RuntimeError(f"S3 part {pn} HTTP {p_resp.status}")
+                    etag = p_resp.headers.get("ETag", "")
+                    if not etag:
+                        raise RuntimeError(f"S3 part {pn} missing ETag")
+                    uploaded_parts.append({"PartNumber": pn, "ETag": etag})
+
+            comp_payload = {
+                "uploadedParts": uploaded_parts,
+                "uploadId": upload_id,
+                "key": s3_details["key"],
+                "bucket": s3_details["bucket"],
+            }
+            async with session.post(_S3_COMPLETE_URL, json=comp_payload, headers=hdrs, timeout=aiohttp.ClientTimeout(total=15), ssl=False) as cmp_resp:
+                if cmp_resp.status == 200:
+                    cmp_data = await cmp_resp.json()
+                    s3_url = str((cmp_data or {}).get("s3Url") or "").strip()
+                    if s3_url:
+                        return s3_url
+        except Exception as e:
+            logger.debug(f"Tracxn S3 logo upload failed for {domain}: {e}")
+    return ""
+
+
+async def _fetch_existing_record_meta(
+    session: aiohttp.ClientSession,
+    domain: str,
+    token: str = "",
+) -> Tuple[Optional[List[str]], str]:
+    """
+    Rotate configured Tracxn tokens to read `(existing_hashtags, current_status)` for `domain`.
+    Returns `(None, '')` if all tokens fail so callers never clobber existing hashtags.
+    """
+    tokens = _get_tracxn_write_tokens(token)
+    if not tokens:
+        return None, ""
+    dom_norm = _norm_domain(domain)
+    for tok in tokens:
+        try:
+            async with session.post(
+                DOMAINS_EP,
+                json={"filter": {"domain": [dom_norm]}, "dataset": "internal"},
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Request-Source": _XREQ_SRC,
+                    "accessToken": tok,
+                    "cache-control": "no-cache",
+                },
+                timeout=aiohttp.ClientTimeout(total=12),
+                ssl=False,
+            ) as resp:
+                if resp.status != 200:
+                    continue
+                data = await resp.json()
+                recs = data.get("result") or []
+                if not recs:
+                    continue
+                rec = recs[0] or {}
+                tags = (rec.get("keywords") or {}).get("hashTags") or []
+                clean = [str(t).strip() for t in tags if str(t).strip()] if isinstance(tags, list) else []
+                return clean, str(rec.get("status") or "").strip().upper()
+        except Exception:
+            continue
+    return None, ""
+
+
+async def _fetch_existing_hashtags(
+    session: aiohttp.ClientSession,
+    domain: str,
+    token: str,
+) -> Optional[List[str]]:
+    tags, _ = await _fetch_existing_record_meta(session, domain, token=token)
+    return tags
 
 
 async def execute_cpt_write_api(
@@ -1474,35 +1880,61 @@ async def execute_cpt_write_api(
 
     tw, fb = _split_social_handles(str(cdp_data.get("social_media") or ""))
     emails = [e.strip() for e in str(cdp_data.get("email") or "").split(",") if e.strip()]
-    phones = [p.strip() for p in str(cdp_data.get("phone") or "").split(",") if p.strip()]
+    phone_objs = _format_tracxn_phone_list(str(cdp_data.get("phone") or ""))
     fy_val = _clean_fy(cdp_data.get("fy") or "")
+    dom_norm = _norm_domain(domain)
+    cname_val = str(cdp_data.get("company_name") or "").strip()
+
+    if any(rx.search(dom_norm) or rx.search(cname_val) for rx in _ROLEX_PATTERNS):
+        return {"ok": False, "status": "ROLEX"}
 
     hm: Dict[str, Any] = {
         "id": str(domain_profile_id).strip(),
-        "domain": {"value": _norm_domain(domain)},
-        "companyName": {"value": str(cdp_data.get("company_name") or "").strip() or None},
+        "domain": {"value": dom_norm},
+        "companyName": {"value": cname_val or None},
         "foundedYear": {"value": fy_val or None},
         "twitterHandle": {"value": tw or None},
         "linkedInHandle": {"value": str(cdp_data.get("linkedin") or "").strip() or None},
         "facebookHandle": {"value": fb or None},
         "domainEmailList": {"value": {"others": emails or None}},
-        "domainPhoneList": {"value": phones or None},
+        "domainPhoneList": {"value": phone_objs or None},
     }
     logo_val = str(cdp_data.get("logo") or "").strip()
     if logo_val:
-        hm["companyLogo"] = {"value": logo_val}
+        if not dry_run and session is not None and token:
+            s3_logo = await _upload_logo_to_tracxn_s3(session, logo_val, domain, token=token)
+            if s3_logo:
+                hm["companyLogo"] = {"value": s3_logo}
+        else:
+            hm["companyLogo"] = {"value": logo_val}
 
     if session is not None and not dry_run and cdp_data.get("address") and token:
         loc_id = await _resolve_location_id(session, str(cdp_data["address"]), token)
         if loc_id:
             hm["companyLocation"] = {"value": [{"id": loc_id}]}
 
-    if hashtags:
-        clean_tags = [str(t).strip() for t in hashtags if str(t).strip()]
-        if clean_tags:
-            hm["keywords"] = {"value": {"HASHTAGS": clean_tags}}
+    clean_req_tags = [
+        str(t).strip()
+        for t in (hashtags or [])
+        if str(t).strip() and str(t).strip().lower() not in ("no", "none", "yes", "failed")
+    ]
+    current_status = ""
+    if not dry_run and session is not None and token:
+        existing_tags, current_status = await _fetch_existing_record_meta(session, domain, token=token)
+        if existing_tags is not None:
+            if "notpublishable" in existing_tags:
+                return {"ok": False, "status": "NOT_PUBLISHABLE"}
+            if clean_req_tags:
+                merged_tags = existing_tags + [t for t in clean_req_tags if t not in existing_tags]
+                hm["keywords"] = {"value": {"HASHTAGS": merged_tags}}
+        # Note: if existing_tags is None (read failed), skip setting keywords to avoid clobbering
+    elif clean_req_tags:
+        hm["keywords"] = {"value": {"HASHTAGS": clean_req_tags}}
 
-    if publish_eligible:
+    if current_status == "PUBLISHED" and publish_eligible:
+        return {"ok": True, "status": "ALREADY_PUBLISHED", "payload": hm}
+
+    if publish_eligible and current_status != "PUBLISHED":
         hm["status"] = {"value": "PUBLISHED"}
 
     if dry_run:
@@ -1516,15 +1948,23 @@ async def execute_cpt_write_api(
         return {"ok": False, "status": "BLOCKED_PUBLIC"}
 
     try:
-        async with session.put(
-            WRITE_EP,
-            json=hm,
-            headers={"X-Request-Source": _XREQ_SRC, "accessToken": token, "cache-control": "no-cache"},
-            timeout=aiohttp.ClientTimeout(total=30),
-        ) as resp:
+        hdrs = {"X-Request-Source": _XREQ_SRC, "accessToken": token, "cache-control": "no-cache"}
+        async with session.put(WRITE_EP, json=hm, headers=hdrs, timeout=aiohttp.ClientTimeout(total=30), ssl=False) as resp:
             txt = await resp.text()
-            if resp.status == 200 or "Successfully updated" in txt:
+            if resp.status == 200 or "Successfully updated" in txt or "Successfully created" in txt:
+                if publish_eligible:
+                    await _write_curation_date(session, domain_profile_id, token)
                 return {"ok": True, "status": "PUBLISHED" if publish_eligible else "UPDATED", "payload": hm}
+            # Fallback: if Tracxn rejects companyLogo ("Crawled url does not exists"), retry without companyLogo
+            if resp.status == 400 and "companyLogo" in hm and "Crawled url" in txt:
+                hm_retry = {k: v for k, v in hm.items() if k != "companyLogo"}
+                async with session.put(WRITE_EP, json=hm_retry, headers=hdrs, timeout=aiohttp.ClientTimeout(total=30), ssl=False) as resp2:
+                    txt2 = await resp2.text()
+                    if resp2.status == 200 or "Successfully updated" in txt2 or "Successfully created" in txt2:
+                        if publish_eligible:
+                            await _write_curation_date(session, domain_profile_id, token)
+                        return {"ok": True, "status": "PUBLISHED" if publish_eligible else "UPDATED", "payload": hm_retry}
+                    return {"ok": False, "status": f"HTTP_{resp2.status}", "error": txt2[:200], "payload": hm_retry}
             return {"ok": False, "status": f"HTTP_{resp.status}", "error": txt[:200], "payload": hm}
     except Exception as e:
         return {"ok": False, "status": "ERROR", "error": str(e)[:200], "payload": hm}

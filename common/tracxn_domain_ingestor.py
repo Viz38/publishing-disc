@@ -261,6 +261,7 @@ class TracxnDomainIngestor:
         row[1] = domain         # Col B: Domain
         row[2] = profile_id     # Col C: Domain Profile ID
         row[3] = platform_link  # Col D: Platform link
+        row[4] = added_time_str or datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")  # Col E: Engine Pick Time
         return row
 
     def repopulate_clean_domains(
@@ -708,7 +709,7 @@ class TracxnDomainIngestor:
 
         new_rows_57 = []
         domain_seen = existing_console_seen | set(daily_seen) | set(historical_seen) | cross_sheet_seen | fleet_seen
-        added_time_str = datetime.datetime.now().strftime("%d/%b/%Y  %H:%M:%S")
+        added_time_str = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
 
         # Row 0 & 1 are headers, payload data starts at row index 2 (Row 3/4)
         for idx in range(2, len(payload_rows)):
@@ -887,6 +888,7 @@ class TracxnDomainIngestor:
                 row_38[1] = dom
                 row_38[2] = profile_id
                 row_38[3] = platform_link
+                row_38[4] = added_time_str
                 new_rows_57.append(row_38)
                 extra_added += 1
             logger.info(f"[{s_name}] Added {extra_added} extra domains from {extra_sheet_id}.")
@@ -938,11 +940,11 @@ class TracxnDomainIngestor:
 
             if not use_csv_only:
                 try:
-                    # Ensure row capacity (strictly 38 columns A:AL)
+                    # Ensure row capacity (preserve user-added trailing columns >= 38)
                     target_needed_rows = base_write_row + total_new + 10
                     if db_ws.row_count < target_needed_rows:
                         retry_call(
-                            lambda: db_ws.resize(rows=target_needed_rows, cols=38),
+                            lambda: db_ws.resize(rows=target_needed_rows, cols=max(38, int(getattr(db_ws, "col_count", 38) or 38))),
                             max_retries=5,
                             delay=15,
                             on_rate_limit=_refresh_gspread_handles,

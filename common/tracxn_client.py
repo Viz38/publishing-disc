@@ -102,15 +102,15 @@ class TracxnClient:
                             f"Retrying with next active token (attempt {attempt+1}/{max_attempts})..."
                         )
                         continue
-                    elif resp.status == 422:
+                    elif resp.status in (400, 422):
                         text = await resp.text()
                         if "unsnooze" in url:
-                            logger.debug(f"Unsnooze 422 for domainProfileId (state not SNOOZED): {text[:80]}")
+                            logger.debug(f"Unsnooze {resp.status} for domainProfileId (state not SNOOZED): {text[:80]}")
                             return "NOT_SNOOZED"
                         if "move" in url and "current state is 'MOVED_OUT'" in text:
                             logger.debug(f"Domain already moved out in funnel: {text[:80]}")
                             return "ALREADY_MOVED"
-                        logger.debug(f"Tracxn PUT {url} failed with 422 (unassignable/assigned to other user): {text[:80]}. Fast-skipping.")
+                        logger.debug(f"Tracxn PUT {url} failed with {resp.status}: {text[:80]}. Fast-skipping.")
                         return "UNASSIGNABLE"
                     else:
                         text = await resp.text()

@@ -17,6 +17,7 @@ import datetime
 import logging
 import os
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
@@ -98,12 +99,19 @@ def _clean_ticket_dom(raw_dom: Any) -> str:
     return d
 
 
+_TICKET_MAP_CACHE: Dict[str, Any] = {"ts": 0.0, "map": {}}
+_TICKET_MAP_CACHE_TTL_SECONDS = 300.0
+
+
 async def fetch_ticket_ids_map(
     agc: Any,
     extra_domains_sheet_id: str = EXTRA_DOMAINS_SHEET_ID,
     secondary_ticket_sheet_id: str = SECONDARY_TICKET_SHEET_ID,
 ) -> Dict[str, str]:
-    """Fetch {domain_lower: ticket_id} across TS1 and TS2 DB (preferring blank Col Q)."""
+    """Fetch {domain_lower: ticket_id} across TS1 and TS2 DB (preferring blank Col Q) with 5-min TTL cache."""
+    now_mono = time.monotonic()
+    if _TICKET_MAP_CACHE["map"] and (now_mono - _TICKET_MAP_CACHE["ts"]) < _TICKET_MAP_CACHE_TTL_SECONDS:
+        return dict(_TICKET_MAP_CACHE["map"])
     agc = await _ensure_agc(agc)
     ticket_map: Dict[str, str] = {}
     ticket_is_open: Dict[str, bool] = {}
@@ -141,6 +149,9 @@ async def fetch_ticket_ids_map(
                         ticket_is_open[domain] = is_open
         except Exception as err:
             logging.debug(f"IE Router: ticket map fetch skipped for {sid}: {err}")
+    if ticket_map:
+        _TICKET_MAP_CACHE["ts"] = time.monotonic()
+        _TICKET_MAP_CACHE["map"] = dict(ticket_map)
     return ticket_map
 
 
@@ -226,9 +237,8 @@ async def increment_ie_roster_counts(
         await ws.batch_update(updates, value_input_option="USER_ENTERED")
 
 
-async def get_pending_count(ws: Any, status_col_idx: int) -> int:
-    """Count rows in Console tab where the given status column (0-based) is not 'Done'."""
-    rows = await _ws_get_all_values(ws)
+def _count_pending_from_rows(rows: List[List[Any]], status_col_idx: int) -> int:
+    """Count rows in an already-fetched Console table where `status_col_idx` is not 'Done'."""
     pending = 0
     for row in rows[2:]:  # Rows 1-2 are headers
         domain = _clean(row[1]) if len(row) > 1 else ""
@@ -238,6 +248,11 @@ async def get_pending_count(ws: Any, status_col_idx: int) -> int:
         if status and status not in ("done", "not required"):
             pending += 1
     return pending
+
+
+async def get_pending_count(ws: Any, status_col_idx: int) -> int:
+    """Count rows in Console tab where the given status column (0-based) is not 'Done'."""
+    return _count_pending_from_rows(await _ws_get_all_values(ws), status_col_idx)
 
 
 def build_ie_console_row(
@@ -375,28 +390,47 @@ async def dispatch_manual_curation_batches(
     agc = await _ensure_agc(agc)
     ies = await load_available_ies(agc)
     if not ies or not pending_domains:
-        return {"assigned_curation": 0, "assigned_company": 0, "assigned_domains": []}
+        return {"assigned_curation": 0, "assigned_company": 0, "assigned_domains": [], "assigned_details": {}}
 
     eligible_curation: List[Dict[str, Any]] = []
     eligible_company: List[Dict[str, Any]] = []
     ws_cache: Dict[str, Any] = {}
     existing_domains_by_sid: Dict[str, set] = {}
 
-    for ie in ies:
+    alt_agc = None
+    is_real_agc = type(agc).__name__ == "AsyncioGspreadClient"
+    if is_real_agc:
+        try:
+            from common.pipeline_engine import get_gspread_client_backup
+            b_mgr = await get_gspread_client_backup()
+            if b_mgr is not None:
+                alt_agc = await b_mgr.authorize()
+        except Exception:
+            alt_agc = None
+
+    for idx_ie, ie in enumerate(ies):
         sid = ie["sheet_id"]
+        client_for_ie = alt_agc if (alt_agc is not None and idx_ie % 2 == 1) else agc
         try:
             if sid not in ws_cache:
-                sh = await _open_by_key_with_failover(agc, sid)
+                try:
+                    sh = await _open_by_key_with_failover(client_for_ie, sid)
+                except Exception:
+                    if client_for_ie is not agc:
+                        sh = await _open_by_key_with_failover(agc, sid)
+                    else:
+                        raise
                 ws = await sh.worksheet(IE_CONSOLE_TAB_NAME)
                 ws_cache[sid] = ws
                 ws_rows = await _ws_get_all_values(ws)
                 existing_domains_by_sid[sid] = {
                     _clean(r[1]).lower() for r in ws_rows[2:] if len(r) > 1 and _clean(r[1])
                 }
-            ws = ws_cache[sid]
-            if ie["can_curation"] and await get_pending_count(ws, 20) == 0:
+            else:
+                ws_rows = await _ws_get_all_values(ws_cache[sid])
+            if ie["can_curation"] and _count_pending_from_rows(ws_rows, 20) == 0:
                 eligible_curation.append(ie)
-            if ie["can_company"] and await get_pending_count(ws, 21) == 0:
+            if ie["can_company"] and _count_pending_from_rows(ws_rows, 21) == 0:
                 eligible_company.append(ie)
         except Exception as err:
             logging.warning(f"IE Router: Could not inspect Console for {ie['name']} ({sid}): {err}")
@@ -432,8 +466,11 @@ async def dispatch_manual_curation_batches(
             dk = _clean(d.get("domain")).lower()
             if not dk or dk in seen_in_ie:
                 continue
-            entry = appended_by_sid.setdefault(sid, {}).setdefault(dk, {"ie_row": ie["row_number"], "record": d, "cur": False, "comp": False})
+            entry = appended_by_sid.setdefault(sid, {}).setdefault(
+                dk, {"ie_row": ie["row_number"], "ie_name": ie["name"], "record": d, "cur": False, "comp": False}
+            )
             entry["cur"] = True
+            entry["cur_ie"] = ie
 
     for ie in eligible_company:
         sid = ie["sheet_id"]
@@ -442,9 +479,13 @@ async def dispatch_manual_curation_batches(
             dk = _clean(d.get("domain")).lower()
             if not dk or dk in seen_in_ie:
                 continue
-            entry = appended_by_sid.setdefault(sid, {}).setdefault(dk, {"ie_row": ie["row_number"], "record": d, "cur": False, "comp": False})
+            entry = appended_by_sid.setdefault(sid, {}).setdefault(
+                dk, {"ie_row": ie["row_number"], "ie_name": ie["name"], "record": d, "cur": False, "comp": False}
+            )
             entry["comp"] = True
+            entry["comp_ie"] = ie
 
+    assigned_details: Dict[str, Dict[str, str]] = {}
     for sid, dom_map in appended_by_sid.items():
         if not dom_map:
             continue
@@ -459,10 +500,19 @@ async def dispatch_manual_curation_batches(
                     assigned_time=assigned_time,
                 )
             )
+            det = assigned_details.setdefault(dk, {"curation": "", "company": ""})
             if info["cur"]:
                 total_curation += 1
+                c_ie = info.get("cur_ie") or {}
+                c_sid = c_ie.get("sheet_id", sid)
+                c_name = str(c_ie.get("name") or info.get("ie_name") or c_sid).replace('"', "'")
+                det["curation"] = f'=HYPERLINK("https://docs.google.com/spreadsheets/d/{c_sid}/edit", "{c_name}")'
             if info["comp"]:
                 total_company += 1
+                p_ie = info.get("comp_ie") or {}
+                p_sid = p_ie.get("sheet_id", sid)
+                p_name = str(p_ie.get("name") or info.get("ie_name") or p_sid).replace('"', "'")
+                det["company"] = f'=HYPERLINK("https://docs.google.com/spreadsheets/d/{p_sid}/edit", "{p_name}")'
             assigned_domains_set.add(dk)
             ie_row_num = info["ie_row"]
             assigned_delta_by_row[ie_row_num] = assigned_delta_by_row.get(ie_row_num, 0) + 1
@@ -476,6 +526,7 @@ async def dispatch_manual_curation_batches(
         "assigned_curation": total_curation,
         "assigned_company": total_company,
         "assigned_domains": sorted(assigned_domains_set),
+        "assigned_details": assigned_details,
     }
 
 

@@ -312,6 +312,7 @@ async def fetch_tracxn_curation_types(
                     json={"filter": {"domain": batch}, "dataset": "internal"},
                     headers=headers,
                     timeout=aiohttp.ClientTimeout(total=20),
+                    ssl=False,
                 ) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -323,6 +324,38 @@ async def fetch_tracxn_curation_types(
                                 out[dom] = ct
             except Exception as exc:
                 logger.warning(f"SS Handoff: Tracxn API curationType lookup failed: {exc}")
+
+    # Deterministic fallback via cached 'SR - Prompts' feed mappings (covers all 845 live feeds)
+    try:
+        import sys as _sys
+        _pe_mod = _sys.modules.get("common.pipeline_engine")
+        _fm = (_pe_mod._RUN_CACHE.get("feed_mappings") or {}) if _pe_mod and isinstance(getattr(_pe_mod, "_RUN_CACHE", None), dict) else {}
+        _fmap = _fm.get("FeedNameFunnelMap") or {}
+        if _fmap:
+            _sr_by_id = {}
+            _sr_by_name = {}
+            for _row in _fmap.values():
+                if not isinstance(_row, (list, tuple)) or len(_row) < 5:
+                    continue
+                _raw_ct = _clean(_row[4]) or (_clean(_row[8]) if len(_row) > 8 else "")
+                _ct = _normalize_curation_type(_raw_ct)
+                if not _ct:
+                    continue
+                _rfid = _clean(_row[3])
+                _rfname = _clean(_row[2]).lower()
+                if _rfid and _rfid not in _sr_by_id:
+                    _sr_by_id[_rfid] = _ct
+                if _rfname and _rfname not in _sr_by_name:
+                    _sr_by_name[_rfname] = _ct
+            for d, fid, fname in domains_with_feeds:
+                dom = _norm_domain(d)
+                if not dom or dom in out:
+                    continue
+                _ct = _sr_by_id.get(_clean(fid), "") or _sr_by_name.get(_clean(fname).lower(), "")
+                if _ct:
+                    out[dom] = _ct
+    except Exception:
+        pass
 
     # Deterministic fallback via industry_funnel_map.ALL_FUNNEL_ROWS
     for d, fid, fname in domains_with_feeds:
@@ -453,7 +486,7 @@ async def push_published_domains_to_ss(
         by_ticket, by_domain = await load_ticket_metadata_maps(agc=agc)
         close_session = False
         if session is None:
-            session = aiohttp.ClientSession()
+            session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False))
             close_session = True
         try:
             dom_feeds = [(_clean(r.get("domain")), _clean(r.get("feed_id")), _clean(r.get("feed"))) for r in pending]
