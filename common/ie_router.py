@@ -713,7 +713,7 @@ async def sync_completed_ie_rows_to_main_sheet(
     synced_count = 0
     write_apis_enabled = os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() == "true"
 
-    from common.cpt_extractor import compute_cdp_needs_manual, execute_cpt_write_api
+    from common.cpt_extractor import compute_cdp_needs_manual, execute_cpt_write_api, format_ie_address_and_phone
     import aiohttp
 
     http_sess: Optional[aiohttp.ClientSession] = aiohttp.ClientSession() if write_apis_enabled else None
@@ -851,6 +851,17 @@ async def sync_completed_ie_rows_to_main_sheet(
                     for idx_off, val_c in enumerate(cdp_vals):
                         if val_c:
                             m_row[27 + idx_off] = val_c
+                    if _clean(m_row[30]) or _clean(m_row[34]):
+                        fmt_addr, fmt_phone = await format_ie_address_and_phone(
+                            http_sess,
+                            domain=dom,
+                            address=_clean(m_row[30]),
+                            phone=_clean(m_row[34]),
+                        )
+                        if fmt_addr:
+                            m_row[30] = fmt_addr
+                        if _clean(m_row[34]):
+                            m_row[34] = fmt_phone
                     updates.append({"range": f"AB{m_rnum}:AI{m_rnum}", "values": [m_row[27:35]]})
 
             x_done = _clean(m_row[23]).lower() in ("yes", "done")

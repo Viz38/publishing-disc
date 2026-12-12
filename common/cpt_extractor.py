@@ -1482,6 +1482,102 @@ async def _verify_and_correct_cdp_with_nim(
         return cdp
 
 
+_UNFORMATTED_ADDR_RE = re.compile(
+    r"(?:\d{3,}|\b(?:road|rd|street|st|ave|avenue|blvd|suite|ste|floor|fl|sector|block|plot|lane|ln|highway|hwy|bldg|building|tower|park|nagar|marg)\b)",
+    re.IGNORECASE,
+)
+
+
+def _needs_address_prompt_formatting(address: str) -> bool:
+    """Return True if `address` is likely unformatted (street info, ZIP/PIN, abbreviations, or >3 parts)."""
+    s = str(address or "").strip()
+    if not s:
+        return False
+    if _UNFORMATTED_ADDR_RE.search(s):
+        return True
+    parts = [p.strip() for p in re.split(r"\s*[-,]\s*", s) if p.strip()]
+    if len(parts) > 3:
+        return True
+    if " - " not in s and (len(parts) >= 2 or len(s.split()) > 2):
+        return True
+    return False
+
+
+async def format_ie_address_and_phone(
+    session: Optional[aiohttp.ClientSession],
+    domain: str = "",
+    address: str = "",
+    phone: str = "",
+) -> Tuple[str, str]:
+    """
+    Format manually entered IE (or raw) Company Address and Phone using the NIM
+    formatting prompt (`_LOCATION_FORMAT_RULES` + E.164 Phone rule) plus deterministic
+    `normalize_phone_e164` normalization before sheet writeback and Tracxn API calls.
+    """
+    def _clean_inp(v: Any) -> str:
+        s = str(v or "").strip()
+        low = s.lower()
+        if not s or low in ("null", "none", "n/a", "na", "-", "manual - pending", "do not update"):
+            return ""
+        return s
+
+    addr_raw = _clean_inp(address)
+    phone_raw = _clean_inp(phone)
+    if not addr_raw and not phone_raw:
+        return addr_raw, phone_raw
+
+    out_addr = addr_raw
+    out_phone = phone_raw
+
+    if session is not None:
+        prompt_parts = [
+            f"You are formatting Company Data Points for domain `{domain or 'unknown'}` before saving to Tracxn.",
+            "Return ONLY a strict JSON object with keys {\"address\", \"phone\"}.",
+        ]
+        if addr_raw:
+            prompt_parts.append(
+                f"ADDRESS INPUT: {json.dumps(addr_raw, ensure_ascii=False)}\n"
+                f"ADDRESS RULES: {_LOCATION_FORMAT_RULES} "
+                "Remove street lines, suite/floor/building numbers, neighborhoods, and ZIP/PIN/postal codes."
+            )
+        else:
+            prompt_parts.append('ADDRESS INPUT: "" (return "")')
+
+        if phone_raw:
+            prompt_parts.append(
+                f"PHONE INPUT: {json.dumps(phone_raw, ensure_ascii=False)}\n"
+                "PHONE RULES: MUST start with '+' followed immediately by the country calling code and "
+                "subscriber digits with NO spaces, dashes, or parentheses (e.g., +919811618476, +14158889999). "
+                "Remove extension suffixes (e.g. 'ext 12'). Infer the country calling code from the address/location or domain TLD if missing."
+            )
+        else:
+            prompt_parts.append('PHONE INPUT: "" (return "")')
+
+        raw_llm = await _call_dedicated_nvidia_nim(session, "\n\n".join(prompt_parts), max_tokens=256)
+        if raw_llm:
+            try:
+                m_json = re.search(r"\{.*\}", raw_llm, re.DOTALL)
+                if m_json:
+                    parsed = json.loads(m_json.group(0))
+                    if isinstance(parsed, dict):
+                        cand_addr = _clean_inp(parsed.get("address"))
+                        if addr_raw and cand_addr and len(cand_addr) >= 2:
+                            out_addr = cand_addr
+                        cand_phone = _clean_inp(parsed.get("phone"))
+                        if phone_raw and cand_phone:
+                            out_phone = cand_phone
+            except Exception:
+                pass
+
+    if phone_raw:
+        norm_cand = normalize_phone_e164(out_phone, domain=domain, address=out_addr or addr_raw)
+        if not norm_cand and out_phone != phone_raw:
+            norm_cand = normalize_phone_e164(phone_raw, domain=domain, address=out_addr or addr_raw)
+        out_phone = norm_cand or ""
+
+    return out_addr, out_phone
+
+
 async def _try_match_location(
     session: aiohttp.ClientSession,
     parts: List[str],
@@ -1548,7 +1644,7 @@ async def _resolve_location_id(
     address: str,
     token: str = "",
 ) -> Optional[str]:
-    """Query Tracxn `/api/3.0/locations` for companyLocation ID matching state/country hierarchy."""
+    """Query Tracxn `/api/3.0/locations` for companyLocation ID matching city/state/country hierarchy."""
     if not address:
         return None
     parts = [p.strip() for p in re.split(r"\s*[-,]\s*", address) if p.strip()]
@@ -1557,6 +1653,10 @@ async def _resolve_location_id(
     loc_id = await _try_match_location(session, parts, token)
     if loc_id:
         return loc_id
+    if len(parts) >= 3:
+        state_loc = await _try_match_location(session, [parts[1], parts[2]], token)
+        if state_loc:
+            return state_loc
     if len(parts) >= 2:
         return await _try_match_location(session, [parts[-1]], token)
     return None
@@ -1954,11 +2054,32 @@ async def execute_cpt_write_api(
         return {"ok": False, "status": "MISSING_TOKEN"}
     token = tokens[0] if tokens else ""
 
+    dom_norm = _norm_domain(domain)
+    addr_val = str(cdp_data.get("address") or "").strip()
+    raw_phone = str(cdp_data.get("phone") or "").strip()
+
+    # Ensure unformatted IE/manual address and phone are run through NIM prompt + E.164 normalizer before Tracxn lookup/write
+    need_addr_fmt = bool(addr_val and _needs_address_prompt_formatting(addr_val))
+    need_phone_fmt = bool(raw_phone and (re.search(r"[a-zA-Z]", raw_phone) or not normalize_phone_e164(raw_phone, domain=dom_norm, address=addr_val)))
+    if not dry_run and session is not None and (need_addr_fmt or need_phone_fmt):
+        fmt_addr, fmt_phone = await format_ie_address_and_phone(
+            session,
+            domain=dom_norm,
+            address=addr_val if need_addr_fmt else "",
+            phone=raw_phone if need_phone_fmt else "",
+        )
+        if need_addr_fmt and fmt_addr:
+            addr_val = fmt_addr
+        if need_phone_fmt and fmt_phone:
+            raw_phone = fmt_phone
+
+    if raw_phone:
+        raw_phone = normalize_phone_e164(raw_phone, domain=dom_norm, address=addr_val) or raw_phone
+
     tw, fb = _split_social_handles(str(cdp_data.get("social_media") or ""))
     emails = [e.strip() for e in str(cdp_data.get("email") or "").split(",") if e.strip()]
-    phone_objs = _format_tracxn_phone_list(str(cdp_data.get("phone") or ""))
+    phone_objs = _format_tracxn_phone_list(raw_phone)
     fy_val = _clean_fy(cdp_data.get("fy") or "")
-    dom_norm = _norm_domain(domain)
     cname_val = str(cdp_data.get("company_name") or "").strip()
 
     if any(rx.search(dom_norm) or rx.search(cname_val) for rx in _ROLEX_PATTERNS):
@@ -2022,8 +2143,13 @@ async def execute_cpt_write_api(
         else:
             hm["companyLogo"] = {"value": logo_val}
 
-    if session is not None and not dry_run and cdp_data.get("address") and token:
-        loc_id = await _resolve_location_id(session, str(cdp_data["address"]), token)
+    if session is not None and not dry_run and addr_val and token:
+        loc_id = await _resolve_location_id(session, addr_val, token)
+        if not loc_id:
+            fmt_addr, _ = await format_ie_address_and_phone(session, domain=dom_norm, address=addr_val)
+            if fmt_addr and fmt_addr != addr_val:
+                addr_val = fmt_addr
+                loc_id = await _resolve_location_id(session, addr_val, token)
         if loc_id:
             hm["companyLocation"] = {"value": [{"id": loc_id}]}
 

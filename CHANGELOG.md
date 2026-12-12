@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-13] Format IE Address & Phone via NIM Prompt Before Sheet Writeback and Tracxn Lookup
+Files changed:
+- common/cpt_extractor.py
+- common/ie_router.py
+- Temp_Test/test_or_publish_and_ie_sync.py
+Reason:
+1. Added `format_ie_address_and_phone` and `_needs_address_prompt_formatting` (`common/cpt_extractor.py`) to run manually entered Address and Phone values through the NIM prompt (`_LOCATION_FORMAT_RULES` `"City - State - Country"` + E.164 Phone rule) and deterministic `normalize_phone_e164` normalization.
+2. Added state-country `[parts[1], parts[2]]` fallback in `_resolve_location_id` before falling back to Country, and updated `execute_cpt_write_api` to prompt-format unformatted addresses/phones before `/api/3.0/locations` lookup and `_format_tracxn_phone_list`.
+3. Updated `sync_completed_ie_rows_to_main_sheet` (`common/ie_router.py`) to format IE-provided Address (`Col AE`) and Phone (`Col AI`) via `format_ie_address_and_phone` before writing `AB..AI` to Main `Console` and before calling `execute_cpt_write_api`.
+Related tests:
+Temp_Test/test_or_publish_and_ie_sync.py
+
 ## [2026-12-13] Fix OR-Engine CPT Token Rotation, Conditional SD/LD Writes, Publish Gate, Curation IE Sync & SS Handoff
 Files changed:
 - common/cpt_extractor.py
