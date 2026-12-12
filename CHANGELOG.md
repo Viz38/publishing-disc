@@ -1,6 +1,16 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-12] Normalize & Reachability-Verify Logo URLs and Enforce Compact E.164 Phone Format
+Files changed:
+- common/cpt_extractor.py
+Reason:
+1. Added `_normalize_logo_url()` to unwrap Next.js `/_next/image?url=...` proxies and resolve relative `/logo.png` URLs against the domain, plus `_verify_logo_reachable()` to validate HTTP 200 image reachability before keeping `Col AD`.
+2. Added `normalize_phone_e164()` so `Col AI` Phone numbers always start with `+` and country code with no spaces/dashes/parentheses (e.g. `+919811618476`).
+3. Updated `_verify_and_correct_cdp_with_nim()` prompt rules for Logo reachability and Phone E.164 format.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-12] Fix NVIDIA_FEED_GENERATION_MODEL Env Binding, Multi-Line IF/Feed Parsing & Gemini TLS
 Files changed:
 - common/pipeline_engine.py

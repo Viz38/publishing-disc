@@ -31,7 +31,7 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import aiohttp
 from bs4 import BeautifulSoup
@@ -340,6 +340,242 @@ def _format_jsonld_address(addr_obj: Any) -> str:
 def _clean_social_url(url: str) -> str:
     u = str(url or "").strip().split("?")[0].split("#")[0].rstrip("/")
     return u
+
+
+_COUNTRY_CALLING_CODES = (
+    ("india", "91"),
+    ("united states", "1"), ("usa", "1"), ("u.s.a", "1"), ("canada", "1"),
+    ("california", "1"), ("new york", "1"), ("texas", "1"), ("florida", "1"),
+    ("united kingdom", "44"), ("england", "44"), ("scotland", "44"), ("uk", "44"),
+    ("australia", "61"), ("new south wales", "61"), ("victoria", "61"),
+    ("singapore", "65"),
+    ("united arab emirates", "971"), ("dubai", "971"), ("abu dhabi", "971"),
+    ("germany", "49"),
+    ("france", "33"),
+    ("netherlands", "31"),
+    ("switzerland", "41"),
+    ("sweden", "46"),
+    ("spain", "34"),
+    ("italy", "39"),
+    ("japan", "81"),
+    ("china", "86"),
+    ("south korea", "82"),
+    ("brazil", "55"),
+    ("mexico", "52"),
+    ("israel", "972"),
+    ("indonesia", "62"),
+    ("malaysia", "60"),
+    ("philippines", "63"),
+    ("thailand", "66"),
+    ("vietnam", "84"),
+    ("nigeria", "234"),
+    ("south africa", "27"),
+    ("kenya", "254"),
+    ("new zealand", "64"),
+    ("ireland", "353"),
+    ("poland", "48"),
+)
+
+_TLD_CALLING_CODES = {
+    ".in": "91",
+    ".co.uk": "44", ".uk": "44",
+    ".au": "61", ".com.au": "61",
+    ".sg": "65", ".com.sg": "65",
+    ".ae": "971",
+    ".de": "49",
+    ".fr": "33",
+    ".nl": "31",
+    ".ch": "41",
+    ".se": "46",
+    ".es": "34",
+    ".it": "39",
+    ".jp": "81",
+    ".cn": "86",
+    ".kr": "82",
+    ".br": "55",
+    ".mx": "52",
+    ".ca": "1",
+    ".us": "1",
+    ".il": "972",
+    ".id": "62",
+    ".my": "60",
+    ".ph": "63",
+    ".th": "66",
+    ".vn": "84",
+    ".nz": "64",
+    ".ie": "353",
+    ".pl": "48",
+    ".za": "27",
+}
+
+
+def _infer_calling_code(domain: str = "", address: str = "") -> str:
+    addr_low = str(address or "").lower()
+    for kw, cc in _COUNTRY_CALLING_CODES:
+        if re.search(rf"\b{re.escape(kw)}\b", addr_low):
+            return cc
+    dom_low = str(domain or "").strip().lower()
+    for tld in sorted(_TLD_CALLING_CODES, key=len, reverse=True):
+        if dom_low.endswith(tld):
+            return _TLD_CALLING_CODES[tld]
+    return ""
+
+
+def normalize_phone_e164(raw_phone: str, domain: str = "", address: str = "") -> str:
+    """
+    Normalize phone number(s) into compact E.164 format starting with `+` + country code +
+    subscriber digits with NO spaces/dashes/parentheses (e.g. `+919811618476`).
+    """
+    raw = str(raw_phone or "").strip()
+    if not raw or raw.lower() in ("null", "none", "n/a", "na", "-"):
+        return ""
+
+    inferred_cc = _infer_calling_code(domain, address)
+    cleaned_list: List[str] = []
+    seen = set()
+
+    for part in re.split(r"[,;/|\n]+", raw):
+        token = part.strip()
+        if not token:
+            continue
+        had_plus = token.startswith("+") or token.startswith("00")
+        if token.startswith("00"):
+            token = "+" + token[2:]
+        digits = re.sub(r"\D", "", token)
+        if not (7 <= len(digits) <= 15):
+            continue
+
+        if had_plus:
+            # Handle duplicate national trunk 0 after country code (e.g. +9109811618476 -> +919811618476)
+            if digits.startswith("910") and len(digits) == 13:
+                digits = "91" + digits[3:]
+            formatted = f"+{digits}"
+        else:
+            # No explicit '+': check 10-digit national or country-prefixed forms
+            if len(digits) == 11 and digits.startswith("0"):
+                sub = digits[1:]
+                cc = inferred_cc or ("91" if sub[0] in "6789" else "1")
+                formatted = f"+{cc}{sub}"
+            elif len(digits) == 10:
+                if inferred_cc:
+                    formatted = f"+{inferred_cc}{digits}"
+                elif digits[0] in "6789":
+                    formatted = f"+91{digits}"
+                else:
+                    formatted = f"+1{digits}"
+            elif len(digits) == 12 and digits.startswith("91"):
+                formatted = f"+{digits}"
+            elif len(digits) == 11 and digits.startswith("1"):
+                formatted = f"+{digits}"
+            elif inferred_cc and digits.startswith(inferred_cc) and 9 <= len(digits) <= 15:
+                formatted = f"+{digits}"
+            elif inferred_cc and 8 <= len(digits) <= 10:
+                formatted = f"+{inferred_cc}{digits}"
+            else:
+                formatted = f"+{digits}"
+
+        if 9 <= len(formatted) <= 16 and formatted not in seen:
+            seen.add(formatted)
+            cleaned_list.append(formatted)
+
+    return ", ".join(cleaned_list[:2])
+
+
+def _normalize_logo_url(raw_url: str, domain: str = "") -> str:
+    """
+    Resolve relative logo URLs and unwrap Next.js `/_next/image?url=...` proxies
+    to a direct absolute HTTP/HTTPS image URL; reject invalid placeholders.
+    """
+    u = str(raw_url or "").strip().strip("'\"")
+    if not u:
+        return ""
+    low = u.lower()
+    if low.startswith(("data:", "blob:", "javascript:")) or "static.licdn.com" in low:
+        return ""
+
+    # Unwrap Next.js image proxy (`/_next/image?url=%2Flogo.png&w=640&q=75`)
+    if "/_next/image" in low:
+        try:
+            parsed_proxy = urlparse(u)
+            qs = parse_qs(parsed_proxy.query)
+            inner = unquote((qs.get("url") or [""])[0]).strip()
+            if inner:
+                u = inner
+                low = u.lower()
+            else:
+                return ""
+        except Exception:
+            return ""
+
+    if low.startswith(("data:", "blob:", "javascript:")) or "static.licdn.com" in low:
+        return ""
+
+    if u.startswith("//"):
+        u = f"https:{u}"
+    elif not u.lower().startswith(("http://", "https://")):
+        dom = re.sub(r"^https?://", "", str(domain or "").strip()).split("/")[0].strip()
+        if not dom:
+            return ""
+        u = urljoin(f"https://{dom}/", u)
+
+    parsed = urlparse(u)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or "." not in parsed.netloc:
+        return ""
+    if "/_next/image" in parsed.path.lower() or "static.licdn.com" in parsed.netloc.lower():
+        return ""
+    return u
+
+
+def _looks_like_image_bytes(buf: bytes) -> bool:
+    if not buf:
+        return False
+    b = buf.lstrip()[:64]
+    low = b.lower()
+    return (
+        buf.startswith(b"\x89PNG\r\n\x1a\n")
+        or buf.startswith(b"\xff\xd8\xff")
+        or buf.startswith((b"GIF87a", b"GIF89a"))
+        or (buf.startswith(b"RIFF") and b"WEBP" in buf[:16])
+        or buf.startswith(b"\x00\x00\x01\x00")
+        or low.startswith(b"<svg")
+        or b"<svg" in low
+    )
+
+
+async def _verify_logo_reachable(session: Optional[aiohttp.ClientSession], url: str) -> bool:
+    """Verify via live HTTP request that `url` returns status 200 and image content."""
+    if not url or not url.lower().startswith(("http://", "https://")):
+        return False
+    if session is None or not hasattr(session, "get"):
+        return True
+    headers = {"User-Agent": "Mozilla/5.0", "Accept": "image/*,*/*;q=0.8"}
+    try:
+        if hasattr(session, "head"):
+            async with session.head(url, headers=headers, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=8), ssl=False) as resp:
+                if resp.status in (200, 206):
+                    ctype = str(resp.headers.get("Content-Type") or "").lower()
+                    if ctype.startswith("image/"):
+                        return True
+                    if "text/html" in ctype or "application/json" in ctype:
+                        return False
+        async with session.get(url, headers=headers, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=10), ssl=False) as resp:
+            if resp.status not in (200, 206):
+                return False
+            ctype = str(getattr(resp, "headers", {}).get("Content-Type") or "").lower()
+            if ctype.startswith("image/"):
+                return True
+            if "text/html" in ctype or "application/json" in ctype:
+                return False
+            content_obj = getattr(resp, "content", None)
+            if content_obj is not None and hasattr(content_obj, "read"):
+                chunk = await content_obj.read(256)
+                return _looks_like_image_bytes(chunk)
+            if hasattr(resp, "read"):
+                chunk = await resp.read()
+                return _looks_like_image_bytes(chunk[:256]) if chunk else False
+            return True
+    except Exception:
+        return False
 
 
 def _extract_social_from_text(blob: str) -> Tuple[str, str]:
@@ -656,8 +892,15 @@ def extract_html_contacts_and_meta(raw_html: str = "", cleaned_text: str = "", d
 
     if emails:
         out["email"] = ", ".join(emails[:3])
+    if out["logo"]:
+        out["logo"] = _normalize_logo_url(out["logo"], domain)
     if phones:
-        out["phone"] = ", ".join(phones[:2])
+        normed = [normalize_phone_e164(p, domain=domain, address=out["address"]) for p in phones]
+        normed_clean = []
+        for n in normed:
+            if n and n not in normed_clean:
+                normed_clean.append(n)
+        out["phone"] = ", ".join(normed_clean[:2])
     return out
 
 
@@ -1009,15 +1252,17 @@ async def extract_company_data_points(
             except Exception:
                 pass
 
-    # Final normalization & quality gates (ported from cpt_pipeline_new)
+    # Final normalization & quality gates (ported from cpt_pipeline_new + Logo/Phone rules)
     if result["company_name"]:
         cleaned_cn = rule_clean_company_name(result["company_name"], dom)
         if cleaned_cn and not _is_garbage_title(cleaned_cn):
             result["company_name"] = cleaned_cn
     if result["fy"]:
         result["fy"] = extract_year(result["fy"])
-    if result["logo"] and "static.licdn.com" in result["logo"].lower():
-        result["logo"] = ""
+    if result["logo"]:
+        result["logo"] = _normalize_logo_url(result["logo"], dom)
+    if result["phone"]:
+        result["phone"] = normalize_phone_e164(result["phone"], domain=dom, address=result["address"])
 
     # 11. Strict LLM Verification & Format Enforcement Gate (NVIDIA_KEY_1..27)
     has_scraped_context = bool((llm_input and len(llm_input.strip()) >= 50) or (effective_html and len(effective_html.strip()) >= 50))
@@ -1029,6 +1274,14 @@ async def extract_company_data_points(
             llm_input,
             raw_html=effective_html,
         )
+
+    # 12. Deterministic post-QA enforcement: absolute reachable Logo URL & E.164 Phone
+    if result["logo"]:
+        result["logo"] = _normalize_logo_url(result["logo"], dom)
+        if result["logo"] and not await _verify_logo_reachable(session, result["logo"]):
+            result["logo"] = ""
+    if result["phone"]:
+        result["phone"] = normalize_phone_e164(result["phone"], domain=dom, address=result["address"])
 
     return result
 
@@ -1059,8 +1312,8 @@ async def _verify_and_correct_cdp_with_nim(
         "4. linkedin: Must be a valid `https://www.linkedin.com/company/...` URL for this company, else \"\".\n"
         "5. social_media: Comma-separated valid social profile URLs for this company (Facebook, X/Twitter, Instagram, YouTube, TikTok). NO share/intent links.\n"
         "6. email: Valid company contact email (NO example.com, sentry.io, wixpress.com, or image filenames).\n"
-        "7. phone: Clean phone number (7-15 digits, NO dates/years).\n"
-        "8. logo: Keep the provided logo URL unless it is a generic placeholder (e.g. static.licdn.com); never invent a URL.\n\n"
+        "7. phone: MUST start with the appropriate country calling code ('+') followed immediately by digits with NO spaces, dashes, or parentheses (e.g., +919811618476, +14158889999). Infer country code from address/domain if missing; return \"\" if invalid.\n"
+        "8. logo: Verify that the image URL is complete, directly reachable as an image over HTTP/HTTPS (e.g. https://domain.com/logo-512.png). NEVER keep relative paths (/logo.png), Next.js proxy URLs (/_next/image?...), or generic LinkedIn icons (static.licdn.com); resolve to the direct image URL on the domain or return \"\".\n\n"
         f"EXTRACTED DATA:\n{json.dumps(cdp, ensure_ascii=False)}\n\n"
         f"SCRAPED RAW HTML EXCERPT:\n{html_excerpt}\n\n"
         f"SCRAPED CLEANED CONTENT:\n{text_excerpt}\n\n"
@@ -1089,8 +1342,10 @@ async def _verify_and_correct_cdp_with_nim(
             out["company_name"] = cleaned_cn if (cleaned_cn and not _is_garbage_title(cleaned_cn)) else ""
         if out["fy"]:
             out["fy"] = extract_year(out["fy"])
-        if out["logo"] and "static.licdn.com" in out["logo"].lower():
-            out["logo"] = ""
+        if out["logo"]:
+            out["logo"] = _normalize_logo_url(out["logo"], domain)
+        if out["phone"]:
+            out["phone"] = normalize_phone_e164(out["phone"], domain=domain, address=out["address"])
         return out
     except Exception:
         return cdp
