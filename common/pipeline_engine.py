@@ -59,7 +59,11 @@ from common import (
     clean_tc_markdown,
     TOTAL_SCHEMA_COLUMNS,
 )
-from common.schema_constants import is_sdld_insufficient, split_sd_ld
+from common.schema_constants import (
+    build_console_left_border_requests,
+    is_sdld_insufficient,
+    split_sd_ld,
+)
 
 import asyncio
 import aiohttp
@@ -749,6 +753,26 @@ def persist_local_sheet_csv(sheet_dir: str, rows: List[List[Any]]) -> bool:
 
 _STREAM_WRITE_BUFFER: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
 _STREAM_LAST_FLUSH: Dict[Tuple[str, str], float] = {}
+_BORDERS_ENFORCED_ROWS: Dict[Tuple[str, str], int] = {}
+
+
+async def _ensure_console_borders_async(worksheet: Any, cache_key: Tuple[str, str]) -> None:
+    """Ensure Cols E, I, M, X, AB, AJ, AK keep left border width 2 whenever Main Console rows expand."""
+    if cache_key[1].strip().lower() != "console":
+        return
+    ws_id = getattr(worksheet, "id", None)
+    row_cnt = getattr(worksheet, "row_count", None)
+    ss_obj = getattr(worksheet, "ss", None) or getattr(worksheet, "spreadsheet", None)
+    if not isinstance(ws_id, int) or not isinstance(row_cnt, int) or ss_obj is None:
+        return
+    if _BORDERS_ENFORCED_ROWS.get(cache_key, 0) >= row_cnt:
+        return
+    try:
+        reqs = build_console_left_border_requests(ws_id, row_cnt)
+        await ss_obj.batch_update({"requests": reqs})
+        _BORDERS_ENFORCED_ROWS[cache_key] = row_cnt
+    except Exception as b_err:
+        logging.debug(f"Main Console left-border enforcement skipped: {b_err}")
 
 
 async def _open_worksheet_with_failover(SHEET_ID: str, sheet_name: str, force_refresh: bool = False):
@@ -811,6 +835,7 @@ async def _execute_batch_update_chunked(
             worksheet, _ = await _open_worksheet_with_failover(SHEET_ID, sheet_name, force_refresh=True)
             await worksheet.batch_update(chunk, value_input_option="USER_ENTERED")
             GSHEET_CIRCUIT_BREAKER.record_write_success()
+    await _ensure_console_borders_async(worksheet, cache_key)
 
 
 async def flush_stream_write_buffer(SHEET_ID: str = "", sheet_name: str = "") -> None:

@@ -964,6 +964,19 @@ class TracxnDomainIngestor:
                         )
                         time.sleep(1.5)
 
+                    try:
+                        from common.schema_constants import build_console_left_border_requests
+                        effective_rows = max(int(getattr(db_ws, "row_count", 0) or 0), write_end_row)
+                        reqs = build_console_left_border_requests(db_ws.id, effective_rows)
+                        retry_call(
+                            lambda r_list=reqs: db_ws.spreadsheet.batch_update({"requests": r_list}),
+                            max_retries=3,
+                            delay=5,
+                            on_rate_limit=_refresh_gspread_handles,
+                        )
+                    except Exception as b_err:
+                        logger.warning(f"[{s_name}] Left-border enforcement skipped: {b_err}")
+
                     logger.info(f"[{s_name}] ✅ Ingestion complete! Added {total_new} domains to {db_ws.title}.")
                 except Exception as we:
                     if is_doc_too_large_error(we):

@@ -246,3 +246,32 @@ def pad_row(row: Iterable[Any], width: int = TOTAL_SCHEMA_COLUMNS) -> List[str]:
         cells = cells[:width]
     return cells
 
+
+# Main Console section divider columns requiring a persistent thickness-2 left border:
+# Col E (4), Col I (8), Col M (12), Col X (23), Col AB (27), Col AJ (35), Col AK (36)
+CONSOLE_LEFT_BORDER_COL_INDICES: Tuple[int, ...] = (4, 8, 12, 23, 27, 35, 36)
+
+
+def build_console_left_border_requests(sheet_id: int, row_count: int) -> List[Dict[str, Any]]:
+    """Build Google Sheets `updateBorders` requests enforcing thickness-2 left borders on section columns."""
+    end_row = max(int(row_count or 0), 3)
+    border_spec = {
+        "style": "SOLID_MEDIUM",
+        "colorStyle": {"rgbColor": {"red": 0.0, "green": 0.0, "blue": 0.0}},
+    }
+    return [
+        {
+            "updateBorders": {
+                "range": {
+                    "sheetId": int(sheet_id),
+                    "startRowIndex": 0,
+                    "endRowIndex": end_row,
+                    "startColumnIndex": col_idx,
+                    "endColumnIndex": col_idx + 1,
+                },
+                "left": dict(border_spec),
+            }
+        }
+        for col_idx in CONSOLE_LEFT_BORDER_COL_INDICES
+    ]
+

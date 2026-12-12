@@ -1,6 +1,16 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-12] Enforce Thickness-2 Left Borders on Console Section Columns (E, I, M, X, AB, AJ, AK)
+Files changed:
+- common/schema_constants.py
+- common/tracxn_domain_ingestor.py
+- common/pipeline_engine.py
+Reason:
+Added `CONSOLE_LEFT_BORDER_COL_INDICES` (`4, 8, 12, 23, 27, 35, 36`) and `build_console_left_border_requests()` (`SOLID_MEDIUM` left border across all rows) invoked automatically after domain ingestion and batch Console writes so Cols E, I, M, X, AB, AJ, AK always retain thickness-2 left borders.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-12] Filter Hosting/Server Default Titles (`Plesk`, `cPanel`, Parking Pages) from Company Name
 Files changed:
 - common/cpt_extractor.py
