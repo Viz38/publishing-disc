@@ -1,6 +1,21 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-13] Fix OR-Engine CPT Token Rotation, Conditional SD/LD Writes, Publish Gate, Curation IE Sync & SS Handoff
+Files changed:
+- common/cpt_extractor.py
+- common/ie_router.py
+- common/pipeline_engine.py
+- common/ss_handoff.py
+- Temp_Test/test_or_publish_and_ie_sync.py
+Reason:
+1. Updated `execute_cpt_write_api`, `_try_match_location`, `_ensure_not_public`, `_upload_logo_to_tracxn_s3`, and `_write_curation_date` (`common/cpt_extractor.py`) to rotate across `_get_tracxn_write_tokens()` on `401`/`403` (preventing silent publish failures when `CPT_WRITE_TOKEN` is expired), write `shortDescription` and `description` only when absent on Tracxn (`detailedDescription` / `shortDescription`), and fall back to UTC `manualCurationDate` when Tracxn rejects IST dates between 00:00-05:30 IST with `Future date is not allowed`.
+2. Updated `sync_completed_ie_rows_to_main_sheet` (`common/ie_router.py`) and `pipeline_engine.py` to gate `Col AJ = "Published"`, `Col F` (`Engine Clear Time`), `Col AK:AL` clearing, and SS Handoff strictly on verified Tracxn `PUBLISHED` / `ALREADY_PUBLISHED` results, pass `sd`/`ld` to `execute_cpt_write_api`, and resolve Industry/Feed/PF IDs from names via `resolve_industry_funnel` / `Return_Funnel_FeedWise` + `_lookup_feed_mapping_row` (removing broken `resolve_publish_funnel_from_feed` import).
+3. Added `_ws_get_all_values` in `common/ss_handoff.py` (`get_values()` for `gspread_asyncio.AsyncioGspreadWorksheet`, fixing `'Worksheet' object has no attribute 'get_all_values'` in `Other ODs` handoff) and backfilled `cactuses.in` (Row 5) on Tracxn, Main `Console`, and `Other ODs`.
+Related tests:
+Temp_Test/test_or_publish_and_ie_sync.py
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-13] Reset IE Col W to 'Pending' on Incomplete Submission & Fix Publish Gate
 Files changed:
 - common/ie_router.py

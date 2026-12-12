@@ -1490,25 +1490,35 @@ async def _try_match_location(
     """Hierarchical match against Tracxn `/api/3.0/locations` (`console_write_api.py` rules)."""
     if not parts:
         return None
+    tokens = _get_tracxn_write_tokens(token)
+    if not tokens:
+        return None
     name = parts[0]
-    try:
-        async with session.post(
-            LOCATIONS_EP,
-            json={"filter": {"name": name}},
-            headers={
-                "accessToken": token,
-                "Content-Type": "application/json",
-                "cache-control": "no-cache",
-                "X-Request-Source": _XREQ_SRC,
-            },
-            timeout=aiohttp.ClientTimeout(total=15),
-            ssl=False,
-        ) as resp:
-            if resp.status != 200:
-                return None
-            data = await resp.json()
-            entries = data.get("result") or []
-    except Exception:
+    entries = None
+    for tok in tokens:
+        try:
+            async with session.post(
+                LOCATIONS_EP,
+                json={"filter": {"name": name}},
+                headers={
+                    "accessToken": tok,
+                    "Content-Type": "application/json",
+                    "cache-control": "no-cache",
+                    "X-Request-Source": _XREQ_SRC,
+                },
+                timeout=aiohttp.ClientTimeout(total=15),
+                ssl=False,
+            ) as resp:
+                if resp.status in (401, 403):
+                    continue
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+                entries = data.get("result") or []
+                break
+        except Exception:
+            continue
+    if not entries:
         return None
 
     lp = [p.lower() for p in parts]
@@ -1536,10 +1546,10 @@ async def _try_match_location(
 async def _resolve_location_id(
     session: aiohttp.ClientSession,
     address: str,
-    token: str,
+    token: str = "",
 ) -> Optional[str]:
     """Query Tracxn `/api/3.0/locations` for companyLocation ID matching state/country hierarchy."""
-    if not address or not token:
+    if not address:
         return None
     parts = [p.strip() for p in re.split(r"\s*[-,]\s*", address) if p.strip()]
     if not parts:
@@ -1565,23 +1575,28 @@ async def _ensure_not_public(
     read_tokens = _get_tracxn_write_tokens(pub_tok)
     if not read_tokens:
         return True
-    read_tok = read_tokens[0]
     try:
-        async with session.post(
-            DOMAINS_EP,
-            json={"dataset": "internal", "filter": {"domain": [_norm_domain(domain)]}, "size": 5},
-            headers={
-                "accessToken": read_tok,
-                "Content-Type": "application/json",
-                "cache-control": "no-cache",
-                "X-Request-Source": _XREQ_SRC,
-            },
-            timeout=aiohttp.ClientTimeout(total=15),
-            ssl=False,
-        ) as resp:
-            if resp.status != 200:
-                return True
-            body = await resp.json()
+        body = None
+        for read_tok in read_tokens:
+            async with session.post(
+                DOMAINS_EP,
+                json={"dataset": "internal", "filter": {"domain": [_norm_domain(domain)]}, "size": 5},
+                headers={
+                    "accessToken": read_tok,
+                    "Content-Type": "application/json",
+                    "cache-control": "no-cache",
+                    "X-Request-Source": _XREQ_SRC,
+                },
+                timeout=aiohttp.ClientTimeout(total=15),
+                ssl=False,
+            ) as resp:
+                if resp.status in (401, 403):
+                    continue
+                if resp.status != 200:
+                    return True
+                body = await resp.json()
+                break
+        if body is not None:
             for item in body.get("result") or []:
                 if _norm_domain(item.get("domain") or "") == _norm_domain(domain):
                     if (item.get("stage") or "") == "Public":
@@ -1646,29 +1661,46 @@ async def _write_curation_date(
     domain_profile_id: str,
     token: str,
 ) -> None:
-    """Stamp IST manualCurationDate on `COMPANY_EP` after successful publish (from console_write_api.py)."""
+    """Stamp manualCurationDate on `COMPANY_EP`, falling back from IST to UTC if Tracxn rejects future-dated IST."""
     from datetime import timedelta, timezone as _tz
     now_ist = datetime.now(_tz(timedelta(hours=5, minutes=30)))
-    payload = {
-        "id": str(domain_profile_id).strip(),
-        "manualCurationDate": {"year": now_ist.year, "month": now_ist.month, "day": now_ist.day},
-    }
-    try:
-        async with session.put(
-            COMPANY_EP,
-            json=payload,
-            headers={
-                "Content-Type": "application/json",
-                "X-Request-Source": _XREQ_SRC,
-                "accessToken": token,
-                "cache-control": "no-cache",
-            },
-            timeout=aiohttp.ClientTimeout(total=20),
-            ssl=False,
-        ) as r:
-            await r.text()
-    except Exception as e:
-        logger.debug(f"manualCurationDate call skipped for {domain_profile_id}: {e}")
+    now_utc = datetime.now(_tz.utc)
+    candidate_dates = [now_ist]
+    if (now_utc.year, now_utc.month, now_utc.day) != (now_ist.year, now_ist.month, now_ist.day):
+        candidate_dates.append(now_utc)
+
+    for tok in _get_tracxn_write_tokens(token):
+        for dt_candidate in candidate_dates:
+            payload = {
+                "id": str(domain_profile_id).strip(),
+                "manualCurationDate": {
+                    "year": dt_candidate.year,
+                    "month": dt_candidate.month,
+                    "day": dt_candidate.day,
+                },
+            }
+            try:
+                async with session.put(
+                    COMPANY_EP,
+                    json=payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Request-Source": _XREQ_SRC,
+                        "accessToken": tok,
+                        "cache-control": "no-cache",
+                    },
+                    timeout=aiohttp.ClientTimeout(total=20),
+                    ssl=False,
+                ) as r:
+                    txt = await r.text()
+                    if r.status in (401, 403):
+                        break
+                    if r.status == 400 and "future date" in txt.lower() and dt_candidate is candidate_dates[0] and len(candidate_dates) > 1:
+                        continue
+                    return
+            except Exception as e:
+                logger.debug(f"manualCurationDate call skipped for {domain_profile_id}: {e}")
+                return
 
 
 def _split_social_handles(social_media: str) -> Tuple[str, str]:
@@ -1754,7 +1786,7 @@ async def _upload_logo_to_tracxn_s3(
         "data": {},
     }
 
-    for tok in tokens[:3]:
+    for tok in tokens:
         hdrs = {
             "Content-Type": "application/json",
             "X-Request-Source": _XREQ_SRC,
@@ -1763,7 +1795,7 @@ async def _upload_logo_to_tracxn_s3(
         }
         try:
             async with session.post(_S3_UPLOAD_URL, json=init_payload, headers=hdrs, timeout=aiohttp.ClientTimeout(total=15), ssl=False) as up_resp:
-                if up_resp.status == 401:
+                if up_resp.status in (401, 403):
                     continue
                 if up_resp.status != 200:
                     return ""
@@ -1804,18 +1836,29 @@ async def _upload_logo_to_tracxn_s3(
     return ""
 
 
-async def _fetch_existing_record_meta(
+def _extract_tracxn_text_field(val: Any) -> str:
+    """Normalize string or dict (`value`/`long`/`short`) description values from Tracxn `/api/2.2/domains`."""
+    if isinstance(val, dict):
+        for k in ("value", "long", "short"):
+            sub = str(val.get(k) or "").strip()
+            if sub:
+                return sub
+        return ""
+    return str(val or "").strip()
+
+
+async def _fetch_existing_record_detail(
     session: aiohttp.ClientSession,
     domain: str,
     token: str = "",
-) -> Tuple[Optional[List[str]], str]:
+) -> Dict[str, Any]:
     """
-    Rotate configured Tracxn tokens to read `(existing_hashtags, current_status)` for `domain`.
-    Returns `(None, '')` if all tokens fail so callers never clobber existing hashtags.
+    Rotate configured Tracxn tokens to read hashtags, status, and whether `shortDescription`
+    / `description` are already set on Tracxn, plus the working token used.
     """
     tokens = _get_tracxn_write_tokens(token)
     if not tokens:
-        return None, ""
+        return {"tags": None, "status": "", "has_sd": False, "has_ld": False, "working_token": ""}
     dom_norm = _norm_domain(domain)
     for tok in tokens:
         try:
@@ -1836,14 +1879,45 @@ async def _fetch_existing_record_meta(
                 data = await resp.json()
                 recs = data.get("result") or []
                 if not recs:
-                    continue
+                    return {"tags": None, "status": "", "has_sd": False, "has_ld": False, "working_token": tok}
                 rec = recs[0] or {}
                 tags = (rec.get("keywords") or {}).get("hashTags") or []
                 clean = [str(t).strip() for t in tags if str(t).strip()] if isinstance(tags, list) else []
-                return clean, str(rec.get("status") or "").strip().upper()
+                has_sd = bool(_extract_tracxn_text_field(rec.get("shortDescription")))
+                has_ld = bool(
+                    _extract_tracxn_text_field(rec.get("detailedDescription"))
+                    or _extract_tracxn_text_field(rec.get("description"))
+                )
+                return {
+                    "tags": clean,
+                    "status": str(rec.get("status") or "").strip().upper(),
+                    "has_sd": has_sd,
+                    "has_ld": has_ld,
+                    "working_token": tok,
+                }
         except Exception:
             continue
-    return None, ""
+    return {"tags": None, "status": "", "has_sd": False, "has_ld": False, "working_token": ""}
+
+
+_LAST_RECORD_DETAIL: Dict[Tuple[int, str], Dict[str, Any]] = {}
+
+
+async def _fetch_existing_record_meta(
+    session: aiohttp.ClientSession,
+    domain: str,
+    token: str = "",
+) -> Tuple[Optional[List[str]], str]:
+    """
+    Rotate configured Tracxn tokens to read `(existing_hashtags, current_status)` for `domain`.
+    Returns `(None, '')` if all tokens fail so callers never clobber existing hashtags.
+    """
+    detail = await _fetch_existing_record_detail(session, domain, token=token)
+    if session is not None:
+        if len(_LAST_RECORD_DETAIL) > 512:
+            _LAST_RECORD_DETAIL.clear()
+        _LAST_RECORD_DETAIL[(id(session), _norm_domain(domain))] = detail
+    return detail.get("tags"), str(detail.get("status") or "")
 
 
 async def _fetch_existing_hashtags(
@@ -1866,21 +1940,19 @@ async def execute_cpt_write_api(
 ) -> Dict[str, Any]:
     """
     Write Company Data Points (AB..AI) to Tracxn `PUT /data/entities/2.0/domain-profile`
-    regardless of Curation completion. Sets `status="PUBLISHED"` ONLY when
-    `publish_eligible=True` (`Col X, Y, Z, AA` all completed).
+    regardless of Curation completion. Writes `shortDescription`/`description` only when
+    absent on Tracxn, rotates Tracxn tokens on `401`/`403`, and sets `status="PUBLISHED"`
+    ONLY when `publish_eligible=True`.
     """
     if not domain or not domain_profile_id:
         return {"ok": False, "status": "MISSING_ID"}
     if not dry_run and os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() != "true":
         return {"ok": False, "status": "DISABLED"}
 
-    token = (
-        os.getenv("CPT_WRITE_TOKEN", "").strip()
-        or os.getenv("TRACXN_WRITE_TOKEN", "").strip()
-        or os.getenv("TRACXN_API_TOKEN", "").strip()
-    )
-    if not token and not dry_run:
+    tokens = _get_tracxn_write_tokens()
+    if not tokens and not dry_run:
         return {"ok": False, "status": "MISSING_TOKEN"}
+    token = tokens[0] if tokens else ""
 
     tw, fb = _split_social_handles(str(cdp_data.get("social_media") or ""))
     emails = [e.strip() for e in str(cdp_data.get("email") or "").split(",") if e.strip()]
@@ -1891,6 +1963,27 @@ async def execute_cpt_write_api(
 
     if any(rx.search(dom_norm) or rx.search(cname_val) for rx in _ROLEX_PATTERNS):
         return {"ok": False, "status": "ROLEX"}
+
+    clean_req_tags = [
+        str(t).strip()
+        for t in (hashtags or [])
+        if str(t).strip() and str(t).strip().lower() not in ("no", "none", "yes", "failed")
+    ]
+    current_status = ""
+    existing_tags: Optional[List[str]] = None
+    has_sd = False
+    has_ld = False
+    if not dry_run and session is not None and token:
+        existing_tags, current_status = await _fetch_existing_record_meta(session, domain, token=token)
+        detail = _LAST_RECORD_DETAIL.pop((id(session), dom_norm), {})
+        has_sd = bool(detail.get("has_sd"))
+        has_ld = bool(detail.get("has_ld"))
+        working_tok = str(detail.get("working_token") or "").strip()
+        if working_tok:
+            token = working_tok
+            tokens = [working_tok] + [t for t in tokens if t != working_tok]
+        if existing_tags is not None and "notpublishable" in existing_tags:
+            return {"ok": False, "status": "NOT_PUBLISHABLE"}
 
     hm: Dict[str, Any] = {
         "id": str(domain_profile_id).strip(),
@@ -1903,6 +1996,23 @@ async def execute_cpt_write_api(
         "domainEmailList": {"value": {"others": emails or None}},
         "domainPhoneList": {"value": phone_objs or None},
     }
+    sd_val = str(cdp_data.get("sd") or "").strip()
+    ld_val = str(cdp_data.get("ld") or "").strip()
+    if sd_val and not has_sd:
+        hm["shortDescription"] = {"value": sd_val}
+    if ld_val and not has_ld:
+        hm["description"] = {"value": ld_val}
+
+    if existing_tags is not None:
+        if clean_req_tags:
+            merged_tags = existing_tags + [t for t in clean_req_tags if t not in existing_tags]
+            hm["keywords"] = {"value": {"HASHTAGS": merged_tags}}
+    elif clean_req_tags and (dry_run or session is None):
+        hm["keywords"] = {"value": {"HASHTAGS": clean_req_tags}}
+
+    if current_status == "PUBLISHED" and publish_eligible:
+        return {"ok": True, "status": "ALREADY_PUBLISHED", "payload": hm}
+
     logo_val = str(cdp_data.get("logo") or "").strip()
     if logo_val:
         if not dry_run and session is not None and token:
@@ -1917,27 +2027,6 @@ async def execute_cpt_write_api(
         if loc_id:
             hm["companyLocation"] = {"value": [{"id": loc_id}]}
 
-    clean_req_tags = [
-        str(t).strip()
-        for t in (hashtags or [])
-        if str(t).strip() and str(t).strip().lower() not in ("no", "none", "yes", "failed")
-    ]
-    current_status = ""
-    if not dry_run and session is not None and token:
-        existing_tags, current_status = await _fetch_existing_record_meta(session, domain, token=token)
-        if existing_tags is not None:
-            if "notpublishable" in existing_tags:
-                return {"ok": False, "status": "NOT_PUBLISHABLE"}
-            if clean_req_tags:
-                merged_tags = existing_tags + [t for t in clean_req_tags if t not in existing_tags]
-                hm["keywords"] = {"value": {"HASHTAGS": merged_tags}}
-        # Note: if existing_tags is None (read failed), skip setting keywords to avoid clobbering
-    elif clean_req_tags:
-        hm["keywords"] = {"value": {"HASHTAGS": clean_req_tags}}
-
-    if current_status == "PUBLISHED" and publish_eligible:
-        return {"ok": True, "status": "ALREADY_PUBLISHED", "payload": hm}
-
     if publish_eligible and current_status != "PUBLISHED":
         hm["status"] = {"value": "PUBLISHED"}
 
@@ -1951,24 +2040,39 @@ async def execute_cpt_write_api(
     if not can_write:
         return {"ok": False, "status": "BLOCKED_PUBLIC"}
 
+    async def _put_profile(payload_obj: Dict[str, Any], tok: str) -> Tuple[int, str]:
+        hdrs = {"X-Request-Source": _XREQ_SRC, "accessToken": tok, "cache-control": "no-cache"}
+        async with session.put(WRITE_EP, json=payload_obj, headers=hdrs, timeout=aiohttp.ClientTimeout(total=30), ssl=False) as r:
+            return r.status, await r.text()
+
+    last_status = 0
+    last_txt = ""
     try:
-        hdrs = {"X-Request-Source": _XREQ_SRC, "accessToken": token, "cache-control": "no-cache"}
-        async with session.put(WRITE_EP, json=hm, headers=hdrs, timeout=aiohttp.ClientTimeout(total=30), ssl=False) as resp:
-            txt = await resp.text()
-            if resp.status == 200 or "Successfully updated" in txt or "Successfully created" in txt:
+        for tok in _get_tracxn_write_tokens(token):
+            status_code, txt = await _put_profile(hm, tok)
+            last_status, last_txt = status_code, txt
+            if status_code in (401, 403):
+                logger.warning(f"Tracxn CPT PUT HTTP {status_code} for {domain}; rotating to fallback token...")
+                continue
+            if status_code == 200 or "Successfully updated" in txt or "Successfully created" in txt:
                 if publish_eligible:
-                    await _write_curation_date(session, domain_profile_id, token)
+                    await _write_curation_date(session, domain_profile_id, tok)
                 return {"ok": True, "status": "PUBLISHED" if publish_eligible else "UPDATED", "payload": hm}
             # Fallback: if Tracxn rejects companyLogo ("Crawled url does not exists"), retry without companyLogo
-            if resp.status == 400 and "companyLogo" in hm and "Crawled url" in txt:
+            if status_code == 400 and "companyLogo" in hm and "Crawled url" in txt:
                 hm_retry = {k: v for k, v in hm.items() if k != "companyLogo"}
-                async with session.put(WRITE_EP, json=hm_retry, headers=hdrs, timeout=aiohttp.ClientTimeout(total=30), ssl=False) as resp2:
-                    txt2 = await resp2.text()
-                    if resp2.status == 200 or "Successfully updated" in txt2 or "Successfully created" in txt2:
-                        if publish_eligible:
-                            await _write_curation_date(session, domain_profile_id, token)
-                        return {"ok": True, "status": "PUBLISHED" if publish_eligible else "UPDATED", "payload": hm_retry}
-                    return {"ok": False, "status": f"HTTP_{resp2.status}", "error": txt2[:200], "payload": hm_retry}
-            return {"ok": False, "status": f"HTTP_{resp.status}", "error": txt[:200], "payload": hm}
+                status2, txt2 = await _put_profile(hm_retry, tok)
+                if status2 == 200 or "Successfully updated" in txt2 or "Successfully created" in txt2:
+                    if publish_eligible:
+                        await _write_curation_date(session, domain_profile_id, tok)
+                    return {"ok": True, "status": "PUBLISHED" if publish_eligible else "UPDATED", "payload": hm_retry}
+                return {"ok": False, "status": f"HTTP_{status2}", "error": txt2[:200], "payload": hm_retry}
+            return {"ok": False, "status": f"HTTP_{status_code}", "error": txt[:200], "payload": hm}
+        return {
+            "ok": False,
+            "status": f"HTTP_{last_status}" if last_status else "MISSING_TOKEN",
+            "error": last_txt[:200],
+            "payload": hm,
+        }
     except Exception as e:
         return {"ok": False, "status": "ERROR", "error": str(e)[:200], "payload": hm}

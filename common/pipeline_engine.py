@@ -5341,6 +5341,8 @@ async def Integrated_Process_domain(
                 "social_media": safe_str(cdp_data.get("social_media") or rowData[32]),
                 "email": safe_str(cdp_data.get("email") or rowData[33]),
                 "phone": safe_str(cdp_data.get("phone") or rowData[34]),
+                "sd": sd_text,
+                "ld": ld_text,
             }
             cdp_manual_needed = compute_cdp_needs_manual(merged_cdp)
 
@@ -5363,11 +5365,7 @@ async def Integrated_Process_domain(
                     hashtags=cpt_tags or None,
                 )
                 cpt_status_note = str(cpt_res.get("status") or "")
-                cpt_publish_ok = cpt_status_note in ("PUBLISHED", "ALREADY_PUBLISHED") or (
-                    cpt_status_note in ("DISABLED", "MISSING_TOKEN")
-                    and both_movements_done
-                    and eligible_cpt_val == "Yes"
-                )
+                cpt_publish_ok = bool(cpt_res.get("ok")) and cpt_status_note in ("PUBLISHED", "ALREADY_PUBLISHED")
                 if not cpt_res.get("ok") and cpt_status_note not in ("DISABLED", "MISSING_TOKEN"):
                     logging.warning(f"CPT Write API non-OK for {domain}: {cpt_res}")
 

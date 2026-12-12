@@ -754,28 +754,62 @@ async def sync_completed_ie_rows_to_main_sheet(
                     m_row[19] = feed_id or m_row[19]
                     updates.append({"range": f"S{m_rnum}:T{m_rnum}", "values": [[m_row[18], m_row[19]]]})
 
+                if if_name and not if_id:
+                    try:
+                        from common.industry_funnel_map import resolve_industry_funnel
+                        res_n, res_id = resolve_industry_funnel(if_name)
+                        if res_id:
+                            if_id = res_id
+                            m_row[15] = if_name or res_n
+                            m_row[16] = if_id
+                            updates.append({"range": f"P{m_rnum}:Q{m_rnum}", "values": [[m_row[15], m_row[16]]]})
+                    except Exception:
+                        pass
+
                 # Trigger CF->IF, IF->PF, and Hashtags Write APIs on newly curated row when enabled
                 if write_apis_enabled and http_sess is not None and _clean(m_row[2]) and _clean(m_row[16]):
                     try:
                         from common.pipeline_engine import (
+                            Return_Funnel_FeedWise,
                             TRACXN_CLIENT,
                             TRACXN_KEY_MANAGER,
                             WriteAPI_Domain_Funnel_async,
+                            _lookup_feed_mapping_row,
                             sync_post_movement_hashtags_async,
                         )
-                        from common.industry_funnel_map import resolve_publish_funnel_from_feed
+                        from common.industry_funnel_map import resolve_industry_funnel
 
                         tok = await TRACXN_CLIENT._acquire_token() if TRACXN_CLIENT else (await TRACXN_KEY_MANAGER.acquire() if hasattr(TRACXN_KEY_MANAGER, "acquire") else "")
                         cf_fid = getattr(TRACXN_CLIENT, "CENTRAL_FUNNEL_ID", "5dc559138787070a80be21ba") if TRACXN_CLIENT else "5dc559138787070a80be21ba"
                         prof_id = _clean(m_row[2])
                         ind_fid = _clean(m_row[16])
                         pf_id = _clean(m_row[22])
-                        if not pf_id and (_clean(m_row[18]) or _clean(m_row[19])):
-                            pf_name, resolved_pf_id = resolve_publish_funnel_from_feed(_clean(m_row[18]) or _clean(m_row[19]))
-                            if resolved_pf_id:
-                                m_row[21] = m_row[21] or pf_name
-                                m_row[22] = resolved_pf_id
-                                pf_id = resolved_pf_id
+                        if (not _clean(m_row[19]) or not pf_id) and (_clean(m_row[17]) or _clean(m_row[18])):
+                            try:
+                                fm = Return_Funnel_FeedWise(None)
+                                matched_fm = _lookup_feed_mapping_row(
+                                    _clean(m_row[15]),
+                                    _clean(m_row[18]) or _clean(m_row[17]),
+                                    fm.get("FeedNumFunnelMap", {}),
+                                    fm.get("FeedNameFunnelMap", {}),
+                                )
+                                if matched_fm:
+                                    if not _clean(m_row[19]) and len(matched_fm) > 3 and matched_fm[3]:
+                                        m_row[19] = str(matched_fm[3]).strip()
+                                        updates.append({"range": f"T{m_rnum}", "values": [[m_row[19]]]})
+                                    if not pf_id and len(matched_fm) > 6 and matched_fm[6]:
+                                        m_row[21] = m_row[21] or str(matched_fm[5] or "").strip()
+                                        m_row[22] = str(matched_fm[6]).strip()
+                                        pf_id = m_row[22]
+                                        updates.append({"range": f"V{m_rnum}:W{m_rnum}", "values": [[m_row[21], m_row[22]]]})
+                            except Exception:
+                                pass
+                        if not pf_id and _clean(m_row[21]):
+                            pf_name_r, pf_id_r = resolve_industry_funnel(_clean(m_row[21]))
+                            if pf_id_r:
+                                m_row[21] = m_row[21] or pf_name_r
+                                m_row[22] = pf_id_r
+                                pf_id = pf_id_r
                                 updates.append({"range": f"V{m_rnum}:W{m_rnum}", "values": [[m_row[21], m_row[22]]]})
 
                         if _clean(m_row[23]).lower() != "yes" and ind_fid:
@@ -834,6 +868,8 @@ async def sync_completed_ie_rows_to_main_sheet(
                 "social_media": m_row[32],
                 "email": m_row[33],
                 "phone": m_row[34],
+                "sd": _clean(m_row[12]),
+                "ld": _clean(m_row[13]),
             }
             cdp_complete = not compute_cdp_needs_manual(merged_cdp)
             # Curation-assigned IE only adds SD/LD/Industry/Feed data; Tracxn movements execute on Main Console
@@ -843,9 +879,9 @@ async def sync_completed_ie_rows_to_main_sheet(
                 and (_clean(m_row[15]) or _clean(m_row[16]))
                 and (_clean(m_row[18]) or _clean(m_row[19]))
             )
-            if validation_out is not None:
-                validation_out[dom] = (curation_data_complete, cdp_complete)
 
+            cpt_publish_verified = False
+            cpt_status_note = ""
             if write_apis_enabled and http_sess is not None and _clean(m_row[2]) and (comp_done or (movements_complete and cdp_complete)):
                 try:
                     tags_list = [t.strip() for t in m_row[25].split(",") if t.strip()]
@@ -857,15 +893,24 @@ async def sync_completed_ie_rows_to_main_sheet(
                         publish_eligible=(movements_complete and cdp_complete),
                         hashtags=tags_list or None,
                     )
-                    if cpt_out.get("status") == "PUBLISHED":
+                    cpt_status_note = str(cpt_out.get("status") or "")
+                    cpt_publish_verified = bool(cpt_out.get("ok")) and cpt_status_note in ("PUBLISHED", "ALREADY_PUBLISHED")
+                    if cpt_publish_verified:
                         m_row[35] = "Published"
+                    else:
+                        logging.warning(f"IE Sync: CPT publish non-OK for {dom}: {cpt_out}")
                 except Exception as cpt_err:
+                    cpt_status_note = f"ERROR: {cpt_err}"
                     logging.warning(f"IE Sync: CPT write error for {dom}: {cpt_err}")
 
+            if validation_out is not None:
+                cdp_gate_ok = cdp_complete and (cpt_publish_verified if movements_complete else True)
+                validation_out[dom] = (curation_data_complete, cdp_gate_ok)
+
             # Publish gate & Manual-work status cleanup
-            if movements_complete and cdp_complete:
+            if movements_complete and cdp_complete and cpt_publish_verified:
                 updates.append({"range": f"AJ{m_rnum}", "values": [["Published"]]})
-                updates.append({"range": f"AL{m_rnum}", "values": [[""]]})
+                updates.append({"range": f"AK{m_rnum}:AL{m_rnum}", "values": [["", ""]]})
                 if not _clean(m_row[5]):
                     updates.append({"range": f"F{m_rnum}", "values": [[get_ist_now_str()]]})
                 newly_published_records.append({
@@ -876,6 +921,9 @@ async def sync_completed_ie_rows_to_main_sheet(
                     "feed": _clean(m_row[18]),
                     "feed_id": _clean(m_row[19]),
                 })
+            elif movements_complete and cdp_complete and not cpt_publish_verified:
+                if cpt_status_note:
+                    updates.append({"range": f"AJ{m_rnum}", "values": [[cpt_status_note[:80]]]})
             elif cur_done and not cdp_complete:
                 updates.append({"range": f"AK{m_rnum}", "values": [["Company Data Points"]]})
                 if not _clean(m_row[39]):

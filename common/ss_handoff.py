@@ -146,6 +146,21 @@ async def _get_ws_by_gid_or_name(sh: Any, gid: Optional[int], name: str) -> Any:
     return await sh.worksheet(name)
 
 
+async def _ws_get_all_values(ws: Any) -> List[List[Any]]:
+    """Works with gspread_asyncio (`get_values`) and mock/sync worksheets (`get_all_values`)."""
+    import inspect
+    if hasattr(ws, "get_values"):
+        res = ws.get_values()
+        val = await res if inspect.isawaitable(res) else res
+        if isinstance(val, list):
+            return val
+    if hasattr(ws, "get_all_values"):
+        res = ws.get_all_values()
+        val = await res if inspect.isawaitable(res) else res
+        return val
+    return []
+
+
 async def load_ticket_metadata_maps(agc: Any = None, force_refresh: bool = False) -> Tuple[Dict[str, Dict[str, str]], Dict[str, Dict[str, str]]]:
     """
     Load Ticket metadata keyed by `ticket_id` and normalized `domain` from TS2 (`DB`)
@@ -183,7 +198,7 @@ async def load_ticket_metadata_maps(agc: Any = None, force_refresh: bool = False
         try:
             sh2 = await _open_sheet_with_failover(agc, TS2_SHEET_ID)
             ws2 = await _get_ws_by_gid_or_name(sh2, TS2_GID, "DB")
-            rows2 = await ws2.get_all_values()
+            rows2 = await _ws_get_all_values(ws2)
             for r in rows2[2:]:
                 tid = _clean(r[0]) if len(r) > 0 else ""
                 dom = _norm_domain(r[2] if len(r) > 2 else "")
@@ -205,7 +220,7 @@ async def load_ticket_metadata_maps(agc: Any = None, force_refresh: bool = False
         try:
             sh1 = await _open_sheet_with_failover(agc, TS1_SHEET_ID)
             ws1 = await _get_ws_by_gid_or_name(sh1, 0, "Tracking Sheet")
-            rows1 = await ws1.get_all_values()
+            rows1 = await _ws_get_all_values(ws1)
             for r in rows1[1:]:
                 tid = _clean(r[0]) if len(r) > 0 else ""
                 dom = _norm_domain(r[2] if len(r) > 2 else "")
@@ -466,7 +481,7 @@ async def push_published_domains_to_ss(
         agc = await _ensure_agc(agc)
         sh = await _open_sheet_with_failover(agc, SS_HANDOFF_SHEET_ID)
         ws = await _get_ws_by_gid_or_name(sh, SS_HANDOFF_GID, SS_HANDOFF_TAB_NAME)
-        existing_rows = await ws.get_all_values()
+        existing_rows = await _ws_get_all_values(ws)
 
         existing_domains = {_norm_domain(r[4]) for r in existing_rows[1:] if len(r) > 4 and _clean(r[4])}
         existing_pairs = {
