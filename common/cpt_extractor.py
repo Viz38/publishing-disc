@@ -673,6 +673,10 @@ _CMS_TITLES = {
     "wordpress", "wix", "squarespace", "webflow", "shopify",
     "ghost", "joomla", "drupal", "weebly", "strikingly",
     "blogger", "tumblr", "medium", "notion", "framer",
+    "plesk", "cpanel", "webmail", "apache", "nginx", "iis",
+    "cloudflare", "vercel", "netlify", "heroku", "render",
+    "godaddy", "namecheap", "hugedomains", "sedo", "dan.com",
+    "default", "test", "example", "index", "home", "welcome",
 }
 
 
@@ -694,6 +698,9 @@ def _is_garbage_title(t: str) -> bool:
         "solution", "solutions", "all-in-one", "welcome",
         "home page", "homepage", "official site", "we are",
         "the best", "your ", "our ",
+        "plesk", "cpanel", "coming soon", "under construction",
+        "just a moment", "access denied", "403 forbidden", "404 not found",
+        "page not found", "domain for sale", "parked domain",
     }
     if any(w in tl for w in tagline_words):
         return True
@@ -1255,8 +1262,7 @@ async def extract_company_data_points(
     # Final normalization & quality gates (ported from cpt_pipeline_new + Logo/Phone rules)
     if result["company_name"]:
         cleaned_cn = rule_clean_company_name(result["company_name"], dom)
-        if cleaned_cn and not _is_garbage_title(cleaned_cn):
-            result["company_name"] = cleaned_cn
+        result["company_name"] = cleaned_cn if (cleaned_cn and not _is_garbage_title(cleaned_cn)) else ""
     if result["fy"]:
         result["fy"] = extract_year(result["fy"])
     if result["logo"]:

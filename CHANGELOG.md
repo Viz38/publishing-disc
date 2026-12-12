@@ -1,6 +1,14 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-12] Filter Hosting/Server Default Titles (`Plesk`, `cPanel`, Parking Pages) from Company Name
+Files changed:
+- common/cpt_extractor.py
+Reason:
+Expanded `_CMS_TITLES` and `_is_garbage_title` to filter hosting/control-panel and parking page titles (such as `Plesk`, `cPanel`, `Nginx`, `Apache`, `Coming Soon`, `403 Forbidden`) and ensured `extract_company_data_points` clears rejected names instead of writing them to `Col AB`.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-12] Normalize & Reachability-Verify Logo URLs and Enforce Compact E.164 Phone Format
 Files changed:
 - common/cpt_extractor.py
