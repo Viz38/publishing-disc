@@ -596,7 +596,9 @@ async def sync_ie_clear_times(
     now_ist = get_ist_now_str()
     cleared_total = 0
     completed_delta_by_row: Dict[int, int] = {}
-    completed_ie_rows: List[List[str]] = []
+    # Collect (roster_idx, sid, ws, r_num, row, cur_done, comp_done) before writing Clear Time / Roster count
+    pending_done_items: List[Tuple[int, str, Any, int, List[Any], bool, bool]] = []
+    ws_by_sid: Dict[str, Any] = {}
 
     for idx, rd in enumerate(row_data, 2):
         r_meta = roster_rows[idx - 1] if (idx - 1) < len(roster_rows) else []
@@ -618,8 +620,8 @@ async def sync_ie_clear_times(
         try:
             target = await _open_by_key_with_failover(agc, sid)
             ws = await target.worksheet(IE_CONSOLE_TAB_NAME)
+            ws_by_sid[sid] = ws
             rows = await _ws_get_all_values(ws)
-            updates = []
             for r_num, row in enumerate(rows[2:], 3):
                 domain = _clean(row[1]) if len(row) > 1 else ""
                 clear_time = _clean(row[5]) if len(row) > 5 else ""
@@ -635,21 +637,42 @@ async def sync_ie_clear_times(
                     and ("done" in (col_u, col_v))
                 )
                 if is_done:
-                    updates.append({"range": f"F{r_num}", "values": [[now_ist]]})
-                    completed_ie_rows.append(row)
-            if updates:
-                await ws.batch_update(updates, value_input_option="USER_ENTERED")
-                cleared_total += len(updates)
-                completed_delta_by_row[idx] = completed_delta_by_row.get(idx, 0) + len(updates)
+                    w_done = (col_w == "done")
+                    cur_done = (col_u == "done") or (w_done and col_u != "not required")
+                    comp_done = (col_v == "done") or (w_done and col_v != "not required")
+                    pending_done_items.append((idx, sid, ws, r_num, row, cur_done, comp_done))
         except Exception as err:
             log_fn = logging.debug if (avail and avail != "in") else logging.warning
             log_fn(f"IE Clear Time Sync: Error on row {idx} ({sid}): {type(err).__name__}: {err!r}")
 
+    if pending_done_items:
+        validation_out: Dict[str, Tuple[bool, bool]] = {}
+        await sync_completed_ie_rows_to_main_sheet(
+            agc,
+            [item[4] for item in pending_done_items],
+            validation_out=validation_out,
+        )
+        updates_by_sid: Dict[str, List[Dict[str, Any]]] = {}
+        for idx, sid, ws, r_num, row, cur_done, comp_done in pending_done_items:
+            dkey = _clean(row[1]).lower()
+            cur_ok, comp_ok = validation_out.get(dkey, (True, True))
+            row_passed = (not cur_done or cur_ok) and (not comp_done or comp_ok)
+            if row_passed:
+                updates_by_sid.setdefault(sid, []).append({"range": f"F{r_num}", "values": [[now_ist]]})
+                cleared_total += 1
+                completed_delta_by_row[idx] = completed_delta_by_row.get(idx, 0) + 1
+            else:
+                updates_by_sid.setdefault(sid, []).append({"range": f"W{r_num}", "values": [[STATUS_PENDING]]})
+                logging.info(
+                    f"IE Sync: Resetting Col W to '{STATUS_PENDING}' for {dkey} (row {r_num}, sheet {sid}) due to missing required data."
+                )
+
+        for sid, upd_list in updates_by_sid.items():
+            if upd_list and sid in ws_by_sid:
+                await ws_by_sid[sid].batch_update(upd_list, value_input_option="USER_ENTERED")
+
     if completed_delta_by_row:
         await increment_ie_roster_counts(agc, {}, completed_delta_by_row=completed_delta_by_row, roster_sheet_id=roster_sheet_id)
-
-    if completed_ie_rows:
-        await sync_completed_ie_rows_to_main_sheet(agc, completed_ie_rows)
 
     return cleared_total
 
@@ -658,6 +681,7 @@ async def sync_completed_ie_rows_to_main_sheet(
     agc: Any,
     completed_rows: List[List[str]],
     main_sheet_id: str = "",
+    validation_out: Optional[Dict[str, Tuple[bool, bool]]] = None,
 ) -> int:
     """
     Sync completed IE Console rows back to the main Console sheet and execute
@@ -812,6 +836,15 @@ async def sync_completed_ie_rows_to_main_sheet(
                 "phone": m_row[34],
             }
             cdp_complete = not compute_cdp_needs_manual(merged_cdp)
+            # Curation-assigned IE only adds SD/LD/Industry/Feed data; Tracxn movements execute on Main Console
+            curation_data_complete = bool(
+                _clean(m_row[12])
+                and _clean(m_row[13])
+                and (_clean(m_row[15]) or _clean(m_row[16]))
+                and (_clean(m_row[18]) or _clean(m_row[19]))
+            )
+            if validation_out is not None:
+                validation_out[dom] = (curation_data_complete, cdp_complete)
 
             if write_apis_enabled and http_sess is not None and _clean(m_row[2]) and (comp_done or (movements_complete and cdp_complete)):
                 try:
@@ -830,7 +863,7 @@ async def sync_completed_ie_rows_to_main_sheet(
                     logging.warning(f"IE Sync: CPT write error for {dom}: {cpt_err}")
 
             # Publish gate & Manual-work status cleanup
-            if movements_complete and (comp_done or cdp_complete):
+            if movements_complete and cdp_complete:
                 updates.append({"range": f"AJ{m_rnum}", "values": [["Published"]]})
                 updates.append({"range": f"AL{m_rnum}", "values": [[""]]})
                 if not _clean(m_row[5]):

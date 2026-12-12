@@ -1,6 +1,19 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-13] Reset IE Col W to 'Pending' on Incomplete Submission & Fix Publish Gate
+Files changed:
+- common/ie_router.py
+- Temp_Test/verify_or_engine_audit.py
+Reason:
+1. Updated `sync_ie_clear_times` and `sync_completed_ie_rows_to_main_sheet` (`common/ie_router.py`) to validate each IE's assigned data **before** stamping `Col F` (`Clear Time`) or incrementing Roster `Col M`:
+   - Curation IE rows require `SD`, `LD`, `Industry`, and `Feed` (movements run on Main Console).
+   - Company Data Points IE rows require `not compute_cdp_needs_manual(merged_cdp)`.
+2. When an IE marks `Col W = "Done"` without meeting her assigned minimum requirements, `Col W` is reset to `"Pending"` (keeping `Col F` blank and Roster `Col M` unincremented so she reworks it).
+3. Tightened the Main Console publish gate (`movements_complete and cdp_complete`) so incomplete CDP rows marked `"Done"` cannot falsely publish or push to `Other ODs`.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-13] Add IE Console Col W Manual Curation Status Dropdown (Pending / WIP / Done)
 Files changed:
 - common/schema_constants.py
