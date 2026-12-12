@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-12] Populate Col AO Source at Ingestion & Update Console Borders (Drop I Left, Add F Right & AO Left)
+Files changed:
+- common/tracxn_domain_ingestor.py
+- common/schema_constants.py
+- Temp_Test/verify_or_engine_audit.py
+Reason:
+1. Updated `TracxnDomainIngestor.parse_company_to_57col`, `_collect_ticket_maps`, `extra_open_rows`, and `ingest_domains_for_sheet` to build and write 41-column (`A..AO`) Console rows, populating `Col AO` (`Source`) immediately on ingestion: Tickets sheet URL (`TS1` `gid=0` primary, `TS2` `gid=1281303344` secondary fallback) whenever sourced from or matched in a Tickets sheet, and `Col A` Filter Group Name from `Source Mapping` otherwise. Fixed `_collect_ticket_maps` so `TS2` blank-`Col Q` rows never overwrite `TS1` primary matches.
+2. Updated `build_console_left_border_requests` in `common/schema_constants.py` to enforce thickness-2 (`SOLID_MEDIUM`) left borders on `E, M, X, AB, AJ, AK, AO`, a thickness-2 right border on `F`, and clear (`NONE`) the left border on `I`.
+3. Backfilled `Col AO` (`AO3:AO42`) and applied the updated borders on the live Main Console sheet without disturbing `Rows 3..42`.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-12] Fix Centralised Config Prompt Caching, Playwright Tier 4, Immediate Col E Pick Time, S3 Logo CPT Write & SS Handoff TLS
 Files changed:
 - common/pipeline_engine.py

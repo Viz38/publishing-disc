@@ -246,9 +246,10 @@ class TracxnDomainIngestor:
         filter_name: str,
         filter_id: str,
         payload_str: str,
-        added_time_str: str
+        added_time_str: str,
+        source: str = "",
     ) -> List[Any]:
-        row = [""] * 38
+        row = [""] * 41
 
         domain = company.get("domain", "")
         profile_id = company.get("domainProfileId", "") or company.get("id", "")
@@ -262,6 +263,7 @@ class TracxnDomainIngestor:
         row[2] = profile_id     # Col C: Domain Profile ID
         row[3] = platform_link  # Col D: Platform link
         row[4] = added_time_str or datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")  # Col E: Engine Pick Time
+        row[40] = str(source or filter_group_name or "").strip()  # Col AO: Source
         return row
 
     def repopulate_clean_domains(
@@ -451,6 +453,13 @@ class TracxnDomainIngestor:
                 pass
         return sh.get_worksheet(0)
 
+    @staticmethod
+    def _ticket_sheet_url(sheet_id: str, gid: int = 0) -> str:
+        sid = str(sheet_id or "").strip()
+        if not sid:
+            return ""
+        return f"https://docs.google.com/spreadsheets/d/{sid}/edit?gid={int(gid)}#gid={int(gid)}"
+
     def _collect_ticket_maps(
         self,
         extra_sheet_id: str,
@@ -462,7 +471,8 @@ class TracxnDomainIngestor:
         """
         Load Ticket IDs across ALL rows in TS1 and TS2 (`DB` gid=1281303344),
         preferring blank Col Q rows when duplicates exist. Collect extra_open_rows
-        strictly from TS1 open rows with valid Domain Profile IDs.
+        strictly from TS1 open rows with valid Domain Profile IDs, and track
+        per-domain source URLs on `self._last_ticket_source_urls`.
         """
         ticket_sheet_ids: List[str] = []
         for tsid in (extra_sheet_id, secondary_ticket_sheet_id):
@@ -471,12 +481,14 @@ class TracxnDomainIngestor:
 
         ticket_map: Dict[str, str] = {}
         ticket_is_open: Dict[str, bool] = {}
+        ticket_source_url_map: Dict[str, str] = {}
         extra_open_rows: List[Tuple[str, str, str, str]] = []
         extra_open_seen: Set[str] = set()
 
         for tsid in ticket_sheet_ids:
             is_ts1 = (tsid == extra_sheet_id)
             is_secondary = (tsid == secondary_ticket_sheet_id and not is_ts1)
+            sheet_url = self._ticket_sheet_url(tsid, secondary_gid if is_secondary else 0)
             try:
                 logger.info(f"[{s_name}] Pre-fetching tickets from {tsid}...")
                 extra_sh = retry_call(
@@ -503,10 +515,13 @@ class TracxnDomainIngestor:
                     ticket_id = str(er[0] or "").strip()
                     if ticket_id:
                         prev_open = ticket_is_open.get(dom_norm)
-                        # Always prefer open ticket; otherwise keep/update with latest matching ticket
-                        if dom_norm not in ticket_map or (is_open and not prev_open) or (is_open == prev_open):
+                        same_sheet = (ticket_source_url_map.get(dom_norm) == sheet_url)
+                        # Primary sheet (TS1) wins over secondary fallback (TS2); within the same sheet prefer open/latest
+                        if dom_norm not in ticket_map or (same_sheet and ((is_open and not prev_open) or is_open == prev_open)):
                             ticket_map[dom_norm] = ticket_id
                             ticket_is_open[dom_norm] = is_open
+                            if sheet_url:
+                                ticket_source_url_map[dom_norm] = sheet_url
 
                     # Only ingest open unassigned extra domains from TS1 (never TS2 historical DB)
                     if is_ts1 and is_open and dom_norm not in extra_open_seen:
@@ -519,6 +534,8 @@ class TracxnDomainIngestor:
                         ):
                             continue
                         extra_open_seen.add(dom_norm)
+                        if sheet_url:
+                            ticket_source_url_map.setdefault(dom_norm, sheet_url)
                         platform_link = (
                             f"https://platform.tracxn.com/e/company/companyprofile/{profile_id}/"
                             if profile_id else (str(er[5]).strip() if len(er) > 5 else "")
@@ -528,6 +545,7 @@ class TracxnDomainIngestor:
             except Exception as e:
                 logger.warning(f"[{s_name}] Failed to fetch tickets from {tsid}: {type(e).__name__}: {e!r}")
 
+        self._last_ticket_source_urls = ticket_source_url_map
         return ticket_map, extra_open_rows
 
     def ingest_domains_for_sheet(
@@ -609,14 +627,14 @@ class TracxnDomainIngestor:
         existing_console_seen: Set[str] = set()
         base_write_row = 3
 
-        # 2. Clear Database if requested (Rows 3+, Columns A:AL), OR inspect existing rows for incremental append
+        # 2. Clear Database if requested (Rows 3+, Columns A:AO), OR inspect existing rows for incremental append
         if clear_first and not use_csv_only:
             last_row = db_ws.row_count
             if last_row > 2:
                 try:
                     logger.info(f"[{s_name}] Clearing old data from Row 3 to Row {last_row}...")
                     retry_call(
-                        lambda: db_ws.batch_clear([f"A3:AL{last_row}"]),
+                        lambda: db_ws.batch_clear([f"A3:AO{last_row}"]),
                         max_retries=5,
                         delay=15,
                         on_rate_limit=_refresh_gspread_handles,
@@ -699,6 +717,7 @@ class TracxnDomainIngestor:
         extra_sheet_id = os.getenv("EXTRA_DOMAINS_SHEET_ID", "1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo").strip()
         secondary_ticket_sheet_id = os.getenv("SECONDARY_TICKET_SHEET_ID", "1N_eEkkNPaKSdNn_gQXVoILAza6uF9rm897eqT4svRMM").strip()
         secondary_gid = int(os.getenv("SECONDARY_TICKET_GID", "1281303344") or 1281303344)
+        self._last_ticket_source_urls = {}
         ticket_map, extra_open_rows = self._collect_ticket_maps(
             extra_sheet_id=extra_sheet_id,
             secondary_ticket_sheet_id=secondary_ticket_sheet_id,
@@ -706,6 +725,8 @@ class TracxnDomainIngestor:
             refresh_fn=_refresh_gspread_handles,
             secondary_gid=secondary_gid,
         )
+        ticket_source_map: Dict[str, str] = dict(getattr(self, "_last_ticket_source_urls", {}) or {})
+        default_ts1_url = self._ticket_sheet_url(extra_sheet_id, 0)
 
         new_rows_57 = []
         domain_seen = existing_console_seen | set(daily_seen) | set(historical_seen) | cross_sheet_seen | fleet_seen
@@ -831,6 +852,7 @@ class TracxnDomainIngestor:
 
                     domain_seen.add(dom)
                     item_with_ticket = item if item.get("ticket_id") or dom not in ticket_map else {**item, "ticket_id": ticket_map[dom]}
+                    row_source = ticket_source_map.get(dom) or (default_ts1_url if item_with_ticket.get("ticket_id") else filter_group_name)
                     row_57 = self.parse_company_to_57col(
                         company=item_with_ticket,
                         funnel_name=f_name,
@@ -840,7 +862,8 @@ class TracxnDomainIngestor:
                         filter_name=filter_name,
                         filter_id=filter_id,
                         payload_str=payload_str,
-                        added_time_str=added_time_str
+                        added_time_str=added_time_str,
+                        source=row_source,
                     )
                     new_rows_57.append(row_57)
                     domain_added_count += 1
@@ -883,13 +906,14 @@ class TracxnDomainIngestor:
                 if dom in domain_seen:
                     continue
                 domain_seen.add(dom)
-                row_38 = [""] * 38
-                row_38[0] = ticket_id
-                row_38[1] = dom
-                row_38[2] = profile_id
-                row_38[3] = platform_link
-                row_38[4] = added_time_str
-                new_rows_57.append(row_38)
+                row_41 = [""] * 41
+                row_41[0] = ticket_id
+                row_41[1] = dom
+                row_41[2] = profile_id
+                row_41[3] = platform_link
+                row_41[4] = added_time_str
+                row_41[40] = ticket_source_map.get(dom) or default_ts1_url
+                new_rows_57.append(row_41)
                 extra_added += 1
             logger.info(f"[{s_name}] Added {extra_added} extra domains from {extra_sheet_id}.")
 
@@ -940,23 +964,23 @@ class TracxnDomainIngestor:
 
             if not use_csv_only:
                 try:
-                    # Ensure row capacity (preserve user-added trailing columns >= 38)
+                    # Ensure row & 41-col capacity (preserve user-added trailing columns >= 41)
                     target_needed_rows = base_write_row + total_new + 10
-                    if db_ws.row_count < target_needed_rows:
+                    if db_ws.row_count < target_needed_rows or int(getattr(db_ws, "col_count", 41) or 41) < 41:
                         retry_call(
-                            lambda: db_ws.resize(rows=target_needed_rows, cols=max(38, int(getattr(db_ws, "col_count", 38) or 38))),
+                            lambda: db_ws.resize(rows=max(int(getattr(db_ws, "row_count", 0) or 0), target_needed_rows), cols=max(41, int(getattr(db_ws, "col_count", 41) or 41))),
                             max_retries=5,
                             delay=15,
                             on_rate_limit=_refresh_gspread_handles,
                         )
 
-                    # Push in chunks of 500
+                    # Push in chunks of 500 (Cols A..AO / 41 cols)
                     CHUNK_SIZE = 500
                     for start_idx in range(0, total_new, CHUNK_SIZE):
-                        chunk = [((list(r) + [""] * 38)[:38]) for r in new_rows_57[start_idx : start_idx + CHUNK_SIZE]]
+                        chunk = [((list(r) + [""] * 41)[:41]) for r in new_rows_57[start_idx : start_idx + CHUNK_SIZE]]
                         write_start_row = base_write_row + start_idx
                         write_end_row = write_start_row + len(chunk) - 1
-                        target_range = f"A{write_start_row}:AL{write_end_row}"
+                        target_range = f"A{write_start_row}:AO{write_end_row}"
                         logger.info(f"[{s_name}] Writing chunk {target_range} ({len(chunk)} rows)...")
                         retry_call(
                             lambda tr=target_range, ch=chunk: db_ws.update(range_name=tr, values=ch),

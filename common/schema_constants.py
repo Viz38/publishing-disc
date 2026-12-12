@@ -46,6 +46,7 @@ import re
 from typing import Any, Dict, Final, Iterable, List, Tuple
 
 TOTAL_SCHEMA_COLUMNS: Final[int] = 38
+CONSOLE_INGEST_COLUMNS: Final[int] = 41
 IE_TOTAL_SCHEMA_COLUMNS: Final[int] = 22
 
 MAIN_CONSOLE_HEADERS: Final[Tuple[str, ...]] = (
@@ -161,6 +162,9 @@ IDX_PHONE: Final[int] = 34
 IDX_PUBLISHED_STATUS: Final[int] = 35
 IDX_CURATION_TYPE: Final[int] = 36
 IDX_MANUAL_WORK: Final[int] = 37
+IDX_CURATION_SHEET: Final[int] = 38
+IDX_CDP_SHEET: Final[int] = 39
+IDX_SOURCE: Final[int] = 40
 
 # 0-based column indices for IE Console (22 columns: A..V)
 IE_IDX_TICKET_ID: Final[int] = 0
@@ -247,19 +251,23 @@ def pad_row(row: Iterable[Any], width: int = TOTAL_SCHEMA_COLUMNS) -> List[str]:
     return cells
 
 
-# Main Console section divider columns requiring a persistent thickness-2 left border:
-# Col E (4), Col I (8), Col M (12), Col X (23), Col AB (27), Col AJ (35), Col AK (36)
-CONSOLE_LEFT_BORDER_COL_INDICES: Tuple[int, ...] = (4, 8, 12, 23, 27, 35, 36)
+# Main Console section divider columns requiring persistent thickness-2 borders:
+# Left border width 2: Col E (4), Col M (12), Col X (23), Col AB (27), Col AJ (35), Col AK (36), Col AO (40)
+# Right border width 2: Col F (5)
+# Cleared left border: Col I (8)
+CONSOLE_LEFT_BORDER_COL_INDICES: Tuple[int, ...] = (4, 12, 23, 27, 35, 36, 40)
+CONSOLE_RIGHT_BORDER_COL_INDICES: Tuple[int, ...] = (5,)
+CONSOLE_CLEAR_LEFT_BORDER_COL_INDICES: Tuple[int, ...] = (8,)
 
 
 def build_console_left_border_requests(sheet_id: int, row_count: int) -> List[Dict[str, Any]]:
-    """Build Google Sheets `updateBorders` requests enforcing thickness-2 left borders on section columns."""
+    """Build Google Sheets `updateBorders` requests enforcing section divider borders on Main Console."""
     end_row = max(int(row_count or 0), 3)
     border_spec = {
         "style": "SOLID_MEDIUM",
         "colorStyle": {"rgbColor": {"red": 0.0, "green": 0.0, "blue": 0.0}},
     }
-    return [
+    reqs: List[Dict[str, Any]] = [
         {
             "updateBorders": {
                 "range": {
@@ -274,4 +282,35 @@ def build_console_left_border_requests(sheet_id: int, row_count: int) -> List[Di
         }
         for col_idx in CONSOLE_LEFT_BORDER_COL_INDICES
     ]
+    reqs.extend(
+        {
+            "updateBorders": {
+                "range": {
+                    "sheetId": int(sheet_id),
+                    "startRowIndex": 0,
+                    "endRowIndex": end_row,
+                    "startColumnIndex": col_idx,
+                    "endColumnIndex": col_idx + 1,
+                },
+                "right": dict(border_spec),
+            }
+        }
+        for col_idx in CONSOLE_RIGHT_BORDER_COL_INDICES
+    )
+    reqs.extend(
+        {
+            "updateBorders": {
+                "range": {
+                    "sheetId": int(sheet_id),
+                    "startRowIndex": 0,
+                    "endRowIndex": end_row,
+                    "startColumnIndex": col_idx,
+                    "endColumnIndex": col_idx + 1,
+                },
+                "left": {"style": "NONE"},
+            }
+        }
+        for col_idx in CONSOLE_CLEAR_LEFT_BORDER_COL_INDICES
+    )
+    return reqs
 
