@@ -1,6 +1,17 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-12] Fix NVIDIA_FEED_GENERATION_MODEL Env Binding, Multi-Line IF/Feed Parsing & Gemini TLS
+Files changed:
+- common/pipeline_engine.py
+- common/industry_funnel_map.py
+Reason:
+1. Bound `Nvidia_Feed_Model` to `NVIDIA_FEED_GENERATION_MODEL` (previously only checked `NVIDIA_Feed_MODEL`/`NVIDIA_FEED_MODEL`, leaving `Nvidia_Feed_Model=""` and `Stage 3 Feed Prediction Keys: 0`). Also added `_TEMP` aliases alongside `_TEMPERATURE`.
+2. Added `extract_classification_number_or_terminal()` so multi-line reasoning responses (e.g. `...\n\n3` for `blushnailbarstudio.in`) cleanly extract the final serial number for both IF (`resolve_industry_funnel_from_config`) and Feed (`_lookup_feed_mapping_row`) instead of failing or storing prose.
+3. Passed verified SSL context to `Gemini_API_ASYNC` / `Gemini_API_WITH_CACHE`.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-11] Enforce Waterfall-Only Website Scraping (Remove Live Tech Crawler Execution)
 Files changed:
 - common/pipeline_engine.py

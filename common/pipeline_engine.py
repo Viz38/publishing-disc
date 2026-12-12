@@ -425,9 +425,24 @@ Tracxn_API_Token = settings.Tracxn_API_Token
 TRACXN_KEY_MANAGER = TracxnKeyManager()
 TRACXN_CLIENT = TracxnClient(token_rotator=TRACXN_KEY_MANAGER)
 
-Nvidia_Base_Model  = os.getenv("NVIDIA_BASE_MODEL", "nvidia/nemotron-3.5-bolt-e4b")
-Nvidia_IF_Model = os.getenv("NVIDIA_IF_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")
-Nvidia_Feed_Model = os.getenv("NVIDIA_Feed_MODEL", os.getenv("NVIDIA_FEED_MODEL", "")).strip()
+Nvidia_Base_Model = (
+    os.getenv("NVIDIA_SD_LD_MODEL")
+    or os.getenv("NVIDIA_BASE_MODEL")
+    or getattr(settings, "Nvidia_Base_Model", "")
+    or "nvidia/nemotron-3.5-super-vl-120b-a12b"
+).strip()
+Nvidia_IF_Model = (
+    os.getenv("NVIDIA_IF_MODEL")
+    or getattr(settings, "Nvidia_IF_Model", "")
+    or "nvidia/nemotron-3.5-super-vl-120b-a12b"
+).strip()
+Nvidia_Feed_Model = (
+    os.getenv("NVIDIA_FEED_GENERATION_MODEL")
+    or os.getenv("NVIDIA_FEED_MODEL")
+    or os.getenv("NVIDIA_Feed_MODEL")
+    or getattr(settings, "Nvidia_Feed_Model", "")
+    or ""
+).strip()
 Nvidia_Endpoint = "https://integrate.api.nvidia.com/v1/chat/completions"
 
 # Dedicated sharded NIM API keys for Sheet 1 (uses FLEET_SHEETS; 100% of keys when FLEET_SHEETS=1)
@@ -1118,22 +1133,24 @@ async def Nvidia_API_ASYNC(
                             reasoning = str(msg.get("reasoning_content") or "").strip()
 
                             if is_classification:
-                                # Dual-Extraction: prefer final content, fallback to regex on reasoning_content
+                                # Dual-Extraction: extract clean serial/terminal from content, fallback to reasoning_content
                                 final_val = ""
                                 if raw_content:
-                                    final_val = raw_content
+                                    final_val = extract_classification_number_or_terminal(raw_content) or raw_content
                                 elif reasoning:
-                                    matches = re.findall(
-                                        r'(?:output|classify|industry|feed|number|is|select|belongs to|category)\s*(?:as|is|to|:)?\s*["\']?(\d{1,3}|MARKED_IRRELEVANT|ESCALATED)["\']?',
-                                        reasoning,
-                                        re.IGNORECASE
-                                    )
-                                    if matches:
-                                        final_val = matches[-1]
-                                    else:
-                                        trail_m = re.findall(r'\b(\d{1,3}|MARKED_IRRELEVANT|ESCALATED)\b', reasoning[-200:])
-                                        if trail_m:
-                                            final_val = trail_m[-1]
+                                    final_val = extract_classification_number_or_terminal(reasoning)
+                                    if not final_val:
+                                        matches = re.findall(
+                                            r'(?:output|classify|industry|feed|number|is|select|belongs to|category)\s*(?:as|is|to|:)?\s*["\']?(\d{1,3}|MARKED_IRRELEVANT|ESCALATED)["\']?',
+                                            reasoning,
+                                            re.IGNORECASE
+                                        )
+                                        if matches:
+                                            final_val = matches[-1]
+                                        else:
+                                            trail_m = re.findall(r'\b(\d{1,3}|MARKED_IRRELEVANT|ESCALATED)\b', reasoning[-200:])
+                                            if trail_m:
+                                                final_val = trail_m[-1]
                                 if final_val:
                                     return final_val
                                 cleaned = ""
@@ -1357,7 +1374,8 @@ async def Gemini_API_ASYNC(promptMsg, Gemini_Token=GEMINI_TOKEN, timeout_limit=6
     try:
         for attempt in range(1, max_retries + 1):
             try:
-                async with active_sess.post(url, headers=headers, json=formData, timeout=timeout) as response:
+                ssl_gemini = False if _nim_use_unverified_ssl else get_nim_ssl_context()
+                async with active_sess.post(url, headers=headers, json=formData, timeout=timeout, ssl=ssl_gemini) as response:
                     if response.status == 200:
                         json_res = await response.json()
 
@@ -1442,7 +1460,8 @@ async def Gemini_API_WITH_CACHE(user_input_msg, Gemini_Token, cache_name, timeou
     try:
         for attempt in range(1, max_retries + 1):
             try:
-                async with active_sess.post(url, headers=headers, json=formData, timeout=timeout) as response:
+                ssl_gemini = False if _nim_use_unverified_ssl else get_nim_ssl_context()
+                async with active_sess.post(url, headers=headers, json=formData, timeout=timeout, ssl=ssl_gemini) as response:
                     if response.status == 200:
                         json_res = await response.json()
                         candidates = json_res.get("candidates", [{}])
@@ -3747,6 +3766,7 @@ if_pred_base_prompt = ""
 if_pred_base_prompt_cache = ""
 from common.industry_funnel_map import (
     build_default_funnel_maps,
+    extract_classification_number_or_terminal,
     resolve_industry_funnel,
     resolve_industry_funnel_from_config,
 )
@@ -3874,10 +3894,17 @@ def _lookup_feed_mapping_row(
                     if str(k).strip().lower() == key_low:
                         return row
 
-        # Digit extraction fallback (e.g., "3." or "3) Mining Equipment" -> "3")
-        feed_num_match = re.search(r"\b(\d+)\b", feed_clean)
-        if feed_num_match:
-            digit = feed_num_match.group(1)
+        # Digit extraction fallback: prefer clean last-line / conclusion number over first digit in prose
+        extracted_num = extract_classification_number_or_terminal(feed_clean)
+        digit_candidates = []
+        if extracted_num and extracted_num.isdigit():
+            digit_candidates.append(extracted_num)
+        all_digits = re.findall(r"\b(\d{1,3})\b", feed_clean)
+        if all_digits:
+            for d in (all_digits[-1], all_digits[0]):
+                if d not in digit_candidates:
+                    digit_candidates.append(d)
+        for digit in digit_candidates:
             for sep in ("$$", "::"):
                 for num_key in (f"{if_clean}{sep}{digit}", f"{if_low}{sep}{digit}"):
                     if num_key in feed_num_map:
@@ -4113,7 +4140,7 @@ async def Extract_AI_Engine_Output(
                     max_tokens=int(os.getenv("NVIDIA_SD_LD_MAX_TOKENS", "8192") or 8192),
                     model=sd_ld_model,
                     enable_thinking=(os.getenv("NVIDIA_SD_LD_THINKING", "false").strip().lower() == "true"),
-                    temperature=float(os.getenv("NVIDIA_SD_LD_TEMPERATURE", "0.0") or 0.0),
+                    temperature=float(os.getenv("NVIDIA_SD_LD_TEMP") or os.getenv("NVIDIA_SD_LD_TEMPERATURE") or "0.0"),
                 )
                 if is_sdld_insufficient(output_data_summery):
                     logging.info(f"SD/LD abstained for {domain}: {str(output_data_summery).strip()[:120]}")
@@ -4243,7 +4270,7 @@ async def Extract_AI_Engine_Output(
                     max_tokens=int(os.getenv("NVIDIA_IF_MAX_TOKENS", "8192") or 8192),
                     model=Nvidia_IF_Model,
                     enable_thinking=(os.getenv("NVIDIA_IF_THINKING", "true").strip().lower() == "true"),
-                    temperature=float(os.getenv("NVIDIA_IF_TEMPERATURE", "0.0") or 0.0),
+                    temperature=float(os.getenv("NVIDIA_IF_TEMP") or os.getenv("NVIDIA_IF_TEMPERATURE") or "0.0"),
                 )
                 if isinstance(nim_if_raw, dict):
                     output_data_if = nim_if_raw.get("output", "")
@@ -4270,6 +4297,9 @@ async def Extract_AI_Engine_Output(
                 if res_name and res_id:
                     output_data_if_name = res_name
                     output_data_if_id = res_id
+                    clean_if_num = extract_classification_number_or_terminal(output_data_if)
+                    if clean_if_num:
+                        output_data_if = clean_if_num
 
         # logging.info(f"Second Gemini Result OUTPUT IF with Name - {output_data_if_name}")
         # logging.info(f"Second Gemini Result OUTPUT IF with ID - {output_data_if_id}")
@@ -4483,7 +4513,7 @@ async def Extract_AI_Engine_Output(
                         max_tokens=int(os.getenv("NVIDIA_FEED_GENERATION_MAX_TOKENS", "8192") or 8192),
                         model=Nvidia_Feed_Model,
                         enable_thinking=(os.getenv("NVIDIA_FEED_GENERATION_THINKING", "true").strip().lower() == "true"),
-                        temperature=float(os.getenv("NVIDIA_FEED_GENERATION_TEMPERATURE", "0.0") or 0.0),
+                        temperature=float(os.getenv("NVIDIA_FEED_GENERATION_TEMP") or os.getenv("NVIDIA_FEED_GENERATION_TEMPERATURE") or "0.0"),
                         system_instruction=(
                             "You are an expert market research analyst. "
                             "Classify the company into the predefined feed serial number from the prompt. "
@@ -4589,6 +4619,8 @@ async def Extract_AI_Engine_Output(
             )
         )
         if matched_feed_row:
+            if len(matched_feed_row) > 1 and str(matched_feed_row[1] or "").strip():
+                output_data_feed = str(matched_feed_row[1]).strip()
             final_feed_name = matched_feed_row[2] if len(matched_feed_row) > 2 else ""
             final_feed_id = matched_feed_row[3] if len(matched_feed_row) > 3 else ""
             final_pub_funnel_name = matched_feed_row[5] if len(matched_feed_row) > 5 else ""
