@@ -92,7 +92,7 @@ ensure_system_dependencies() {
         # 1. Debian / Ubuntu family (apt-get)
         if command -v apt-get &>/dev/null; then
             local missing_cmds=()
-            for cmd in git screen lsof curl aria2c; do
+            for cmd in git screen lsof curl; do
                 if ! command -v $cmd &>/dev/null; then
                     missing_cmds+=("$cmd")
                 fi
@@ -131,7 +131,7 @@ ensure_system_dependencies() {
             local PKG_MGR="dnf"
             command -v dnf &>/dev/null || PKG_MGR="yum"
             local missing_cmds=()
-            for cmd in git screen lsof curl aria2c; do
+            for cmd in git screen lsof curl; do
                 if ! command -v $cmd &>/dev/null; then
                     missing_cmds+=("$cmd")
                 fi
@@ -157,7 +157,7 @@ ensure_system_dependencies() {
         # 3. Arch Linux family (pacman)
         elif command -v pacman &>/dev/null; then
             local missing_cmds=()
-            for cmd in git screen lsof curl aria2c; do
+            for cmd in git screen lsof curl; do
                 if ! command -v $cmd &>/dev/null; then
                     missing_cmds+=("$cmd")
                 fi
@@ -860,16 +860,7 @@ while true; do
             uv sync --python "$BASE_DIR/.venv/bin/python" >> "$SETUP_LOG" 2>&1
 
             if [ -f "$BASE_DIR/.venv/bin/camoufox" ]; then
-                if ! command -v aria2c &>/dev/null; then
-                    if [[ "$OS" == "Darwin" ]] && command -v brew &>/dev/null; then
-                        echo -e "   ▶ Installing aria2 for fast Camoufox download..."
-                        brew install aria2 >> "$SETUP_LOG" 2>&1 || true
-                    fi
-                fi
                 echo -e "   ▶ Pre-fetching Camoufox stealth browser binaries..."
-                if command -v aria2c &>/dev/null; then
-                    log "INFO" "aria2c detected for fast Camoufox download"
-                fi
                 "$BASE_DIR/.venv/bin/camoufox" fetch >> "$SETUP_LOG" 2>&1 || true
             fi
 

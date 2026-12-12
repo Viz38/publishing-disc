@@ -1,6 +1,16 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-12] Remove unused aria2c installation/checks from control.sh
+Files changed:
+- control.sh
+- Temp_Test/verify_or_engine_audit.py
+Reason:
+1. Verified `camoufox fetch` downloads directly via Python `requests` (`camoufox/pkgman.py`) and never invokes `aria2c`, while `control.sh` checked for command `aria2c` and attempted `sudo apt-get install -y aria2c` (wrong package name `aria2c` vs `aria2`) on every launch.
+2. Removed `aria2c`/`aria2` checks and installs from `ensure_system_dependencies` and Option `1` (`Init Workspace`) in `control.sh`.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-12] Populate Col AO Source at Ingestion & Update Console Borders (Drop I Left, Add F Right & AO Left)
 Files changed:
 - common/tracxn_domain_ingestor.py
