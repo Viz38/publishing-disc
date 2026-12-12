@@ -93,7 +93,7 @@ def record_previous_day_mis(date_str: str | None = None) -> dict:
         if _col(r, 58).upper() not in _skip_vals: address_found += 1
         if _col(r, 59).upper() not in _skip_vals: social_found += 1
         if _col(r, 60).upper() not in _skip_vals: contact_found += 1
-        if _col(r, 61).upper() == "PUBLISHED" or _col(r, 51).upper() in ("TRUE", "YES", "DONE"):
+        if _col(r, 61).upper() in ("PUBLISHED", "ALREADY_PUBLISHED") or _col(r, 51).upper() in ("TRUE", "YES", "DONE"):
             published += 1
 
     row_payload = [
@@ -266,7 +266,7 @@ def sync_data_points_mis(date_str: str | None = None) -> dict:
     for r in ops_ws.get_all_values()[2:]:
         if not _col(r, 0):
             continue
-        pub = _col(r, 61).upper() == "PUBLISHED" or _col(r, 51).upper() in ("TRUE", "YES", "DONE")
+        pub = _col(r, 61).upper() in ("PUBLISHED", "ALREADY_PUBLISHED") or _col(r, 51).upper() in ("TRUE", "YES", "DONE")
         if not pub:
             continue
         auto_counts[0] += 1
@@ -469,7 +469,7 @@ def sync_processing_payload_mis(date_str: str | None = None) -> dict:
             s = _ensure(key)
             s[0] += 1  # Processed
 
-            pub = _col(r, 61).upper() == "PUBLISHED" or _col(r, 51).upper() in ("TRUE", "YES", "DONE")
+            pub = _col(r, 61).upper() in ("PUBLISHED", "ALREADY_PUBLISHED") or _col(r, 51).upper() in ("TRUE", "YES", "DONE")
             if pub:
                 s[8] += 1  # Published
                 s[14] += 1  # Others (default until Type A1/A2/B/C is resolved)

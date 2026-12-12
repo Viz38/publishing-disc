@@ -1,18 +1,65 @@
-"""Python-based manual failure routing & per-IE MIS rollup.
+"""Python-based manual failure routing, validation/rework sync, and per-IE MIS rollup.
 
 Replaces Apps Script heavy lifting to avoid Google Apps Script daily quotas:
 1. route_manual_failures_to_ies(): Routes failed rows from CF_IF_Engine_Database
    and Bulk Manual Cases - AutoAsign to eligible IEs' individual spreadsheets
-   (Col E != "Out"), sets Col BM = "To be picked" and Col BN = IE Email, and
-   updates Cols F & G (Assigned / Completed) in IE - Assignment Schedule.
-2. sync_manual_mis_and_history(): Records yesterday's per-IE counts into
-   IE - Assignment History (gid=94668863) and rolls up Daily, Weekly (Mon-Sun
-   clamped to month), and Monthly summaries into Manual Assignments - MIS (gid=317958520).
+   (Col E != "Out") enforcing a 20-domain active batch cap per IE tab, deduplicating
+   already-assigned domains across all IE sheets, setting Col BM = "To be picked" and
+   Col BN = IE Email, invoking immediate per-IE writeback, and updating Cols F & G.
+2. sync_completed_ie_rows_to_main_sheet_async(): Syncs completed ("Done" in Col BM)
+   Discovery & CPT IE rows back to CF_IF_Engine_Database, validates completeness before
+   crediting Engine Clear Time / Completed count (resetting incomplete rows back to
+   "To be picked" for rework), executes main-sheet Tracxn movements/hashtags on newly
+   curated Discovery rows, and executes CPT Publish Write API when ready.
+3. sync_manual_mis_and_history(): Records yesterday's per-IE counts into
+   IE - Assignment History (gid=94668863) and rolls up Daily, Weekly, and Monthly MIS.
+4. run_manual_ie_monitor_async(): Detached 5-minute background monitor syncing Done
+   rows and filling open <20 batch slots across "In" IEs.
 """
 
+import asyncio
+import logging
+import os
 import re
-from datetime import datetime, timedelta
-from common.pipeline_engine import get_gspread_client_General
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import aiohttp
+
+import common.cdp_integration as _cdp_mod
+from common.cdp_integration import (
+    VAL_MISMATCH,
+    VAL_NOT_FOUND,
+    classify_manual_team_with_reason,
+    clean_company_name,
+    is_cdp_ready_for_publish,
+    normalize_address,
+    normalize_logo_url,
+    publish_cdp_to_tracxn_async,
+)
+from common.pipeline_engine import _format_sheet_cell, get_gspread_client_General, is_row_tracxn_movement_completed
+from common.sr_integration import (
+    OP_IDX_CF_IF_STATUS,
+    OP_IDX_ELIGIBLE_CPT,
+    OP_IDX_FEED_ID,
+    OP_IDX_FEED_NAME,
+    OP_IDX_FEED_NUM,
+    OP_IDX_HASHTAGS_ADDED,
+    OP_IDX_IF_ID,
+    OP_IDX_IF_NAME,
+    OP_IDX_IF_NUM,
+    OP_IDX_IF_PF_STATUS,
+    OP_IDX_LD,
+    OP_IDX_PUB_FUNNEL_ID,
+    OP_IDX_PUB_FUNNEL_NAME,
+    OP_IDX_PUBLISHED_STATUS,
+    OP_IDX_SD,
+    is_operations_row_eligible_for_cpt,
+    is_valid_sd_ld,
+    merge_sr_and_discovery_hashtags,
+)
+
+logger = logging.getLogger("ManualRouter")
 
 SOURCE_SHEET_ID = "1UX93IIAloSeGB-pIedxQnHZgR-aCQRtGLqCmq-QsXiA"
 SOURCE_TAB_NAME = "CF_IF_Engine_Database"
@@ -22,6 +69,9 @@ BULK_TAB_GID = 241524115
 HISTORY_TAB_GID = 94668863
 MIS_SHEET_ID = "1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0"
 MANUAL_MIS_GID = 317958520
+
+DEFAULT_IE_BATCH_CAP = 20
+STATUS_TO_BE_PICKED = "To be picked"
 
 
 def _extract_sheet_id(link: str) -> str:
@@ -35,16 +85,47 @@ def _col(row: list, idx: int) -> str:
     return str(row[idx]).strip() if idx < len(row) and row[idx] is not None else ""
 
 
-def route_manual_failures_to_ies() -> dict:
-    """Route failed domains to eligible IEs' individual sheets and update Cols F & G."""
-    gc = get_gspread_client_General()
+def _ist_now_str() -> str:
+    now_ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+    return now_ist.strftime("%d/%b/%Y %H:%M:%S")
+
+
+def _clean_manual_cell(val: Any) -> str:
+    s = str(val or "").strip()
+    if s.lower() in ("manual - pending", "do not update"):
+        return ""
+    return s
+
+
+def _is_cdp_rule7_complete(row: List[str]) -> bool:
+    """Operations Rule 7 gate: Company Name valid AND >= 2 of (FY, Logo, Address, Social Media, Contact Details)."""
+    invalid = {"", "-", VAL_NOT_FOUND.upper(), VAL_MISMATCH.upper()}
+    cn = _col(row, 55).upper()
+    if cn in invalid:
+        return False
+    found_secondary = sum(1 for i in (56, 57, 58, 59, 60) if _col(row, i).upper() not in invalid)
+    return found_secondary >= 2
+
+
+def route_manual_failures_to_ies(
+    gc: Any = None,
+    batch_cap: int = DEFAULT_IE_BATCH_CAP,
+    on_ie_assigned: Optional[Callable[[Dict[str, Any], int, str], Any]] = None,
+) -> dict:
+    """
+    Route failed domains to eligible IEs' individual sheets ('Discovery' and 'CPT'),
+    enforcing an active non-'Done' batch cap of `batch_cap` (default 20) per IE tab,
+    preventing cross-IE duplicates, firing `on_ie_assigned` right after each IE write,
+    and updating Cols F & G (Assigned / Completed) in IE - Assignment Schedule.
+    """
+    gc = gc or get_gspread_client_General()
     config_ss = gc.open_by_key(CONFIG_SHEET_ID)
     ie_ws = config_ss.worksheet(CONFIG_TAB_NAME)
     ie_rows = ie_ws.get_all_values()[1:]
     if not ie_rows:
-        return {"status": "skipped", "reason": "no IEs"}
+        return {"status": "skipped", "reason": "no IEs", "routed": 0}
 
-    ie_list = []
+    ie_list: List[Dict[str, Any]] = []
     for idx, r in enumerate(ie_rows, 2):
         email = _col(r, 1)
         can_disc = _col(r, 2).lower() == "yes"
@@ -60,82 +141,148 @@ def route_manual_failures_to_ies() -> dict:
             "sheet_id": sid,
         })
 
-    disc_ies = [ie for ie in ie_list if ie["email"] and ie["is_in"] and ie["can_disc"] and ie["sheet_id"]]
-    cpt_ies = [ie for ie in ie_list if ie["email"] and ie["is_in"] and ie["can_cpt"] and ie["sheet_id"]]
+    # Pre-scan all IE tabs once to count active (<20 cap) slots and collect already-assigned domains
+    assigned_disc_domains = set()
+    assigned_cpt_domains = set()
+    ie_sheet_state: Dict[str, Dict[str, Any]] = {}
+    for ie in ie_list:
+        sid = ie["sheet_id"]
+        if not ie["email"] or not sid:
+            continue
+        try:
+            ie_ss = gc.open_by_key(sid)
+            tab_state: Dict[str, Any] = {}
+            for tab_name in ("Discovery", "CPT"):
+                ws_tab = ie_ss.worksheet(tab_name)
+                vals = ws_tab.get_all_values()
+                active_cnt = 0
+                done_cnt = 0
+                for r in vals[1:]:
+                    d_low = _col(r, 0).lower()
+                    if not d_low:
+                        continue
+                    if tab_name == "Discovery":
+                        assigned_disc_domains.add(d_low)
+                    else:
+                        assigned_cpt_domains.add(d_low)
+                    if _col(r, 64).lower() == "done":
+                        done_cnt += 1
+                    else:
+                        active_cnt += 1
+                tab_state[tab_name] = {
+                    "ws": ws_tab,
+                    "vals": vals,
+                    "active": active_cnt,
+                    "done": done_cnt,
+                    "slots": max(0, batch_cap - active_cnt),
+                }
+            ie_sheet_state[sid] = tab_state
+        except Exception as err:
+            logger.debug(f"Pre-scan skipped for IE {ie['email']} ({sid}): {err}")
 
-    per_ie_buckets = {}  # { sheet_id: {"Discovery": [], "CPT": []} }
+    def _eligible_pool(tab_name: str, cap_flag: str) -> List[Dict[str, Any]]:
+        out = []
+        for ie in ie_list:
+            if not (ie["email"] and ie["is_in"] and ie[cap_flag] and ie["sheet_id"] in ie_sheet_state):
+                continue
+            slots = ie_sheet_state[ie["sheet_id"]][tab_name]["slots"]
+            if slots > 0:
+                out.append(ie)
+        return out
+
+    # Collect de-duplicated candidate rows preserving Operations 64-col schema + Team routing
+    disc_candidates: List[List[str]] = []
+    cpt_candidates: List[List[str]] = []
+    seen_disc_cand = set(assigned_disc_domains)
+    seen_cpt_cand = set(assigned_cpt_domains)
 
     # 1. Source: CF_IF_Engine_Database
     src_ws = gc.open_by_key(SOURCE_SHEET_ID).worksheet(SOURCE_TAB_NAME)
     src_rows = src_ws.get_all_values()[2:]
-    d_idx = c_idx = 0
     for row in src_rows:
         domain = _col(row, 0)
+        d_low = domain.lower()
         if not domain:
             continue
-        padded = (row + [""] * 64)[:64]
+        padded = [_format_sheet_cell(c) if i == 60 else c for i, c in enumerate((list(row) + [""] * 64)[:64])]
+        if _col(padded, 61).upper() in ("PUBLISHED", "ALREADY_PUBLISHED"):
+            continue
         team = _col(padded, 62)
-        if team in ("Discovery - Manual", "SR - Manual") and disc_ies:
-            ie = disc_ies[d_idx % len(disc_ies)]
-            d_idx += 1
-            per_ie_buckets.setdefault(ie["sheet_id"], {"Discovery": [], "CPT": []})["Discovery"].append(
-                padded + ["To be picked", ie["email"]]
-            )
-        elif team == "CPT - Manual" and cpt_ies:
-            ie = cpt_ies[c_idx % len(cpt_ies)]
-            c_idx += 1
-            per_ie_buckets.setdefault(ie["sheet_id"], {"Discovery": [], "CPT": []})["CPT"].append(
-                padded + ["To be picked", ie["email"]]
-            )
+        if team in ("Discovery - Manual", "SR - Manual") and d_low not in seen_disc_cand:
+            seen_disc_cand.add(d_low)
+            disc_candidates.append(padded)
+        elif team == "CPT - Manual" and d_low not in seen_cpt_cand:
+            seen_cpt_cand.add(d_low)
+            cpt_candidates.append(padded)
 
     # 2. Source: Bulk Manual Cases - AutoAsign
     bulk_ws = config_ss.get_worksheet_by_id(BULK_TAB_GID)
     if bulk_ws:
         bulk_rows = bulk_ws.get_all_values()[2:]
-        bd_idx = bc_idx = 0
         for row in bulk_rows:
             domain = _col(row, 0)
+            d_low = domain.lower()
             if not domain:
                 continue
-            padded = (row + [""] * 64)[:64]
+            padded = [_format_sheet_cell(c) if i == 60 else c for i, c in enumerate((list(row) + [""] * 64)[:64])]
             team = _col(padded, 62)
             cpt_eligible = _col(padded, 54).upper() == "YES"
             is_cpt = team == "CPT - Manual" or (not team and cpt_eligible)
-            if is_cpt and cpt_ies:
-                ie = cpt_ies[bc_idx % len(cpt_ies)]
-                bc_idx += 1
-                per_ie_buckets.setdefault(ie["sheet_id"], {"Discovery": [], "CPT": []})["CPT"].append(
-                    padded + ["To be picked", ie["email"]]
-                )
-            elif not is_cpt and disc_ies:
-                ie = disc_ies[bd_idx % len(disc_ies)]
-                bd_idx += 1
-                per_ie_buckets.setdefault(ie["sheet_id"], {"Discovery": [], "CPT": []})["Discovery"].append(
-                    padded + ["To be picked", ie["email"]]
-                )
+            if is_cpt and d_low not in seen_cpt_cand:
+                seen_cpt_cand.add(d_low)
+                cpt_candidates.append(padded)
+            elif not is_cpt and d_low not in seen_disc_cand:
+                seen_disc_cand.add(d_low)
+                disc_candidates.append(padded)
 
-    # 3. Push to each IE's sheet & count Assigned / Completed
-    stats_values = []
+    per_ie_buckets: Dict[str, Dict[str, List[List[str]]]] = {}
+
+    def _distribute(candidates: List[List[str]], tab_name: str, cap_flag: str) -> None:
+        pool = _eligible_pool(tab_name, cap_flag)
+        if not pool or not candidates:
+            return
+        idx_rr = 0
+        for padded in candidates:
+            pool = [ie for ie in pool if ie_sheet_state[ie["sheet_id"]][tab_name]["slots"] > 0]
+            if not pool:
+                break
+            ie = pool[idx_rr % len(pool)]
+            idx_rr += 1
+            sid = ie["sheet_id"]
+            ie_sheet_state[sid][tab_name]["slots"] -= 1
+            per_ie_buckets.setdefault(sid, {"Discovery": [], "CPT": []})[tab_name].append(
+                padded + [STATUS_TO_BE_PICKED, ie["email"]]
+            )
+
+    _distribute(disc_candidates, "Discovery", "can_disc")
+    _distribute(cpt_candidates, "CPT", "can_cpt")
+
+    # 3. Push to each IE's sheet with immediate per-IE writeback & count Assigned / Completed
+    stats_values: List[List[Any]] = []
     routed_total = 0
     for ie in ie_list:
-        if not ie["email"] or not ie["sheet_id"]:
+        sid = ie["sheet_id"]
+        if not ie["email"] or not sid or sid not in ie_sheet_state:
             stats_values.append(["", ""])
             continue
         try:
-            ie_ss = gc.open_by_key(ie["sheet_id"])
             assigned = 0
             completed = 0
             for tab_name in ("Discovery", "CPT"):
-                ws = ie_ss.worksheet(tab_name)
-                vals = ws.get_all_values()
-                existing = {_col(r, 0).lower() for r in vals[1:] if _col(r, 0)}
-                to_add = per_ie_buckets.get(ie["sheet_id"], {}).get(tab_name, [])
-                fresh = [r for r in to_add if _col(r, 0).lower() not in existing]
+                t_info = ie_sheet_state[sid][tab_name]
+                ws = t_info["ws"]
+                vals = t_info["vals"]
+                fresh = per_ie_buckets.get(sid, {}).get(tab_name, [])
                 if fresh:
                     start_row = max(len(vals), 1) + 1
-                    ws.update(range_name=f"A{start_row}", values=fresh, value_input_option="RAW")
+                    ws.update(range_name=f"A{start_row}", values=fresh, value_input_option="USER_ENTERED")
                     routed_total += len(fresh)
                     vals.extend(fresh)
+                    if on_ie_assigned is not None:
+                        try:
+                            on_ie_assigned(ie, len(fresh), tab_name)
+                        except Exception as cb_err:
+                            logger.debug(f"on_ie_assigned callback error for {ie['email']}: {cb_err}")
                 for r in vals[1:]:
                     if _col(r, 0):
                         assigned += 1
@@ -145,8 +292,293 @@ def route_manual_failures_to_ies() -> dict:
         except Exception:
             stats_values.append(["", ""])
 
-    ie_ws.update(range_name=f"F2:G{len(stats_values) + 1}", values=stats_values, value_input_option="RAW")
+    if stats_values:
+        ie_ws.update(range_name=f"F2:G{len(stats_values) + 1}", values=stats_values, value_input_option="USER_ENTERED")
     return {"status": "ok", "routed": routed_total}
+
+
+async def sync_completed_ie_rows_to_main_sheet_async(
+    gc: Any = None,
+    tracxn_token: str = "",
+    session: Optional[aiohttp.ClientSession] = None,
+) -> Dict[str, Any]:
+    """
+    Scans all IE sheets ('Discovery' and 'CPT') for rows where Col BM (idx 64) == 'Done',
+    validates completeness BEFORE crediting Published / Engine Clear Time (Col T),
+    resets incomplete rows back to 'To be picked' for rework, triggers main-sheet Tracxn
+    movements/hashtags on completed Discovery rows, and executes CPT Publish Write API.
+    """
+    gc = gc or get_gspread_client_General()
+    config_ss = gc.open_by_key(CONFIG_SHEET_ID)
+    ie_ws = config_ss.worksheet(CONFIG_TAB_NAME)
+    ie_rows = ie_ws.get_all_values()[1:]
+
+    src_ws = gc.open_by_key(SOURCE_SHEET_ID).worksheet(SOURCE_TAB_NAME)
+    src_vals = src_ws.get_all_values()
+    domain_to_main: Dict[str, Tuple[int, List[str]]] = {}
+    for r_num, m_row in enumerate(src_vals[2:], 3):
+        dom = _col(m_row, 0).lower()
+        if dom:
+            domain_to_main[dom] = (r_num, (list(m_row) + [""] * 64)[:64])
+
+    write_apis_enabled = os.getenv("ENABLE_TRACXN_WRITE_APIS", "true").strip().lower() != "false"
+    close_sess = False
+    http_sess = session
+
+    now_ist = _ist_now_str()
+    main_updates: List[Dict[str, Any]] = []
+    published_cnt = 0
+    rework_cnt = 0
+    synced_cnt = 0
+    rerouted_cpt_cnt = 0
+
+    try:
+        if http_sess is None and write_apis_enabled:
+            http_sess = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+            close_sess = True
+
+        from common.pipeline_engine import (
+            Return_Funnel_FeedWise,
+            TRACXN_CLIENT,
+            TRACXN_KEY_MANAGER,
+            WriteAPI_Domain_Funnel_async,
+            _lookup_feed_mapping_row,
+            sync_post_movement_hashtags_async,
+        )
+        from common.industry_funnel_map import resolve_industry_funnel
+
+        for ir in ie_rows:
+            email = _col(ir, 1)
+            sid = _extract_sheet_id(_col(ir, 7))
+            if not email or not sid:
+                continue
+            try:
+                ie_ss = gc.open_by_key(sid)
+            except Exception:
+                continue
+
+            for tab_name in ("Discovery", "CPT"):
+                try:
+                    ws_tab = ie_ss.worksheet(tab_name)
+                    tab_rows = ws_tab.get_all_values()
+                except Exception:
+                    continue
+
+                ie_resets: List[Dict[str, Any]] = []
+                for ie_rnum, ie_row in enumerate(tab_rows[1:], 2):
+                    dom = _col(ie_row, 0).lower()
+                    bm_status = _col(ie_row, 64).lower()
+                    if not dom or bm_status != "done" or dom not in domain_to_main:
+                        continue
+
+                    m_rnum, m_row = domain_to_main[dom]
+                    dpid = _col(m_row, 10) or _col(ie_row, 10)
+                    if dpid and not m_row[10]:
+                        m_row[10] = dpid
+
+                    if tab_name == "Discovery":
+                        # Sync SD, LD, IF, Feed, Pub Funnel back from IE row
+                        for c_idx in (37, 38, 39, 40, 41, 44, 45, 46, 48, 49):
+                            val_c = _clean_manual_cell(_col(ie_row, c_idx))
+                            if val_c:
+                                m_row[c_idx] = val_c
+
+                        cur_complete = (
+                            is_valid_sd_ld(m_row[37], m_row[38])
+                            and bool(_col(m_row, 39) or _col(m_row, 40) or _col(m_row, 41))
+                            and bool(_col(m_row, 44) or _col(m_row, 45) or _col(m_row, 46))
+                        )
+                        if not cur_complete:
+                            ie_resets.append({"range": f"BM{ie_rnum}", "values": [[STATUS_TO_BE_PICKED]]})
+                            rework_cnt += 1
+                            continue
+
+                        if not _col(m_row, 49) and (_col(m_row, 44) or _col(m_row, 45)):
+                            try:
+                                fm = Return_Funnel_FeedWise(gc)
+                                matched_fm = _lookup_feed_mapping_row(
+                                    _col(m_row, 40),
+                                    _col(m_row, 45) or _col(m_row, 44),
+                                    fm.get("FeedNumFunnelMap", {}),
+                                    fm.get("FeedNameFunnelMap", {}),
+                                )
+                                if matched_fm and len(matched_fm) > 6 and matched_fm[6]:
+                                    m_row[48] = _col(m_row, 48) or str(matched_fm[5] or "")
+                                    m_row[49] = str(matched_fm[6])
+                            except Exception:
+                                pass
+                        if not _col(m_row, 49) and _col(m_row, 48):
+                            pf_name_r, pf_id_r = resolve_industry_funnel(_col(m_row, 48))
+                            if pf_id_r:
+                                m_row[48] = _col(m_row, 48) or pf_name_r
+                                m_row[49] = pf_id_r
+
+                        # Trigger Tracxn CF->IF, IF->PF, and Hashtags Write APIs ON MAIN CONSOLE
+                        if write_apis_enabled and http_sess is not None and dpid and _col(m_row, 41):
+                            try:
+                                tok = tracxn_token or (
+                                    await TRACXN_CLIENT._acquire_token()
+                                    if TRACXN_CLIENT is not None
+                                    else (await TRACXN_KEY_MANAGER.acquire() if hasattr(TRACXN_KEY_MANAGER, "acquire") else "")
+                                )
+                                cf_fid = getattr(TRACXN_CLIENT, "CENTRAL_FUNNEL_ID", "5dc559138787070a80be21ba") if TRACXN_CLIENT else "5dc559138787070a80be21ba"
+                                src_cf = _col(m_row, 2) or cf_fid
+                                ind_fid = _col(m_row, 41)
+                                pf_fid = _col(m_row, 49)
+
+                                if _col(m_row, 51).upper() not in ("DONE", "YES", "TRUE", "MOVED", "MOVED_OUT") and ind_fid:
+                                    cf_res = await WriteAPI_Domain_Funnel_async(
+                                        dpid, src_cf, "", "", ind_fid, "MOVED_OUT", "IE Curation Sync", tok, session=http_sess
+                                    )
+                                    m_row[51] = "DONE" if cf_res in ("TRUE", "DONE") else str(cf_res or "FAILED")
+
+                                if _col(m_row, 52).upper() not in ("DONE", "YES", "TRUE", "MOVED", "MOVED_OUT") and ind_fid and pf_fid:
+                                    pf_res = await WriteAPI_Domain_Funnel_async(
+                                        dpid, ind_fid, None, None, pf_fid, "MOVED_OUT", "IE Curation Sync", tok, session=http_sess, is_pf_move=True
+                                    )
+                                    m_row[52] = "DONE" if pf_res in ("TRUE", "DONE") else str(pf_res or "FAILED")
+
+                                t_if, t_pf, t_disc, _ = await sync_post_movement_hashtags_async(
+                                    dom,
+                                    m_row[51],
+                                    m_row[52],
+                                    "",
+                                    "",
+                                    _col(m_row, 53),
+                                    industry_funnel_id=ind_fid,
+                                    output_data_if=_col(m_row, 39),
+                                    token=tok,
+                                    session=http_sess,
+                                )
+                                existing_tags = [t.strip() for t in _col(m_row, 53).split(",") if t.strip()]
+                                merged_tags = merge_sr_and_discovery_hashtags(
+                                    existing_tags,
+                                    m_row[37],
+                                    m_row[38],
+                                    m_row[51],
+                                    m_row[52],
+                                    tag_status_if=t_if,
+                                    tag_status_pf=t_pf,
+                                    tag_status_discovery=t_disc,
+                                )
+                                if merged_tags:
+                                    m_row[53] = ", ".join(merged_tags)
+                            except Exception as move_err:
+                                logger.warning(f"Manual Sync movement error for {dom}: {move_err}")
+
+                        m_row[54] = "Yes" if is_operations_row_eligible_for_cpt(m_row) else "No"
+                        main_updates.append({"range": f"AL{m_rnum}:BC{m_rnum}", "values": [m_row[37:55]]})
+
+                    else:  # tab_name == "CPT"
+                        for c_idx in (55, 56, 57, 58, 59, 60):
+                            val_c = _clean_manual_cell(_col(ie_row, c_idx))
+                            if val_c:
+                                if c_idx == 55:
+                                    val_c = clean_company_name(val_c, domain=dom)
+                                elif c_idx == 57:
+                                    val_c = normalize_logo_url(val_c, domain=dom) or val_c
+                                elif c_idx == 58:
+                                    val_c = normalize_address(val_c)
+                                m_row[c_idx] = val_c
+
+                        if not _is_cdp_rule7_complete(m_row):
+                            ie_resets.append({"range": f"BM{ie_rnum}", "values": [[STATUS_TO_BE_PICKED]]})
+                            rework_cnt += 1
+                            continue
+
+                        main_updates.append({
+                            "range": f"BD{m_rnum}:BI{m_rnum}",
+                            "values": [[_format_sheet_cell(v) for v in m_row[55:61]]],
+                        })
+
+                    # Check full readiness on Main Sheet: valid Movements/Curation + Rule 7 CDP -> Publish
+                    curation_ready = (
+                        is_operations_row_eligible_for_cpt(m_row)
+                        or (is_row_tracxn_movement_completed(m_row) and is_valid_sd_ld(m_row[37], m_row[38]))
+                    )
+                    cdp_ready = _is_cdp_rule7_complete(m_row)
+
+                    if curation_ready and cdp_ready:
+                        if _col(m_row, 61).upper() not in ("PUBLISHED", "ALREADY_PUBLISHED") and write_apis_enabled and dpid:
+                            cdp_dict = {
+                                "company_name": _col(m_row, 55),
+                                "fy": _col(m_row, 56),
+                                "logo": _col(m_row, 57),
+                                "address": _col(m_row, 58),
+                                "social_media": _col(m_row, 59),
+                                "contact_details": _col(m_row, 60),
+                            }
+                            tok_pub = tracxn_token or (
+                                await TRACXN_CLIENT._acquire_token()
+                                if TRACXN_CLIENT is not None
+                                else (await TRACXN_KEY_MANAGER.acquire() if hasattr(TRACXN_KEY_MANAGER, "acquire") else "")
+                            )
+                            tags_pub = [t.strip() for t in _col(m_row, 53).split(",") if t.strip()]
+                            pub_status = await _cdp_mod.publish_cdp_to_tracxn_async(
+                                dom, dpid, cdp_dict, tok_pub, session=http_sess, hashtags=tags_pub or None
+                            )
+                            m_row[61] = pub_status
+                            if pub_status in ("PUBLISHED", "ALREADY_PUBLISHED"):
+                                m_row[19] = now_ist
+                                m_row[62] = ""
+                                m_row[63] = ""
+                                published_cnt += 1
+                            main_updates.append({"range": f"T{m_rnum}", "values": [[m_row[19]]]})
+                            main_updates.append({"range": f"BJ{m_rnum}:BL{m_rnum}", "values": [[m_row[61], m_row[62], m_row[63]]]})
+                    elif curation_ready and not cdp_ready:
+                        team_n, reason_n = classify_manual_team_with_reason(
+                            "DONE", "SUCCESS", m_row[39], m_row[44], m_row[37], m_row[38],
+                            {
+                                "company_name": _col(m_row, 55) or VAL_NOT_FOUND,
+                                "fy": _col(m_row, 56) or VAL_NOT_FOUND,
+                                "logo": _col(m_row, 57) or VAL_NOT_FOUND,
+                                "address": _col(m_row, 58) or VAL_NOT_FOUND,
+                                "social_media": _col(m_row, 59) or VAL_NOT_FOUND,
+                                "contact_details": _col(m_row, 60) or VAL_NOT_FOUND,
+                            },
+                        )
+                        if team_n:
+                            m_row[62] = team_n
+                            m_row[63] = reason_n
+                            rerouted_cpt_cnt += 1
+                            main_updates.append({"range": f"BK{m_rnum}:BL{m_rnum}", "values": [[m_row[62], m_row[63]]]})
+
+                    synced_cnt += 1
+
+                if ie_resets:
+                    ws_tab.batch_update(ie_resets, value_input_option="RAW")
+
+        if main_updates:
+            src_ws.batch_update(main_updates, value_input_option="USER_ENTERED")
+    finally:
+        if close_sess and http_sess is not None:
+            await http_sess.close()
+
+    return {
+        "status": "ok",
+        "synced": synced_cnt,
+        "published": published_cnt,
+        "reset_for_rework": rework_cnt,
+        "rerouted_to_cpt": rerouted_cpt_cnt,
+    }
+
+
+async def run_manual_ie_monitor_async(interval_seconds: int = 300) -> None:
+    """Detached 5-minute background monitor: sync completed IE rows (freeing slots) then dispatch batches."""
+    while True:
+        try:
+            sync_res = await sync_completed_ie_rows_to_main_sheet_async()
+            if sync_res.get("synced") or sync_res.get("reset_for_rework") or sync_res.get("published"):
+                logger.info(f"Manual IE Sync Monitor: {sync_res}")
+        except Exception as s_err:
+            logger.error(f"Manual IE Sync Monitor error: {s_err}")
+        try:
+            route_res = await asyncio.to_thread(route_manual_failures_to_ies, None, DEFAULT_IE_BATCH_CAP, None)
+            if route_res.get("routed"):
+                logger.info(f"Manual IE Dispatch Monitor (cap={DEFAULT_IE_BATCH_CAP}): {route_res}")
+        except Exception as r_err:
+            logger.error(f"Manual IE Dispatch Monitor error: {r_err}")
+        await asyncio.sleep(interval_seconds)
 
 
 def sync_manual_mis_and_history(date_str: str | None = None) -> dict:

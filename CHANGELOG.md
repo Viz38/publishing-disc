@@ -1,6 +1,25 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-13] Port OR-Engine Refinements (Tracxn Write, Manual Routing, CDP QA, SR/Feed/Scraper) onto Operations
+Files changed:
+- `common/cdp_integration.py`
+- `common/manual_router.py`
+- `common/pipeline_engine.py`
+- `common/waterfall_scraper.py`
+- `common/industry_funnel_map.py`
+- `common/sr_integration.py`
+- `common/mis_reporter.py`
+- `Sheet1/api.py`
+Reason:
+Port proven OR-Engine production refinements onto the Operations branch while preserving all Operations 64-col (`A..BL` + `BM`/`BN`), Discovery/CPT IE tab, Railway LinkedIn, Rule 7 publish gate, and MIS schemas:
+1. Tracxn Write/Publish: hierarchical `/api/3.0/locations` (`companyLocation`), IST `manualCurationDate`, Rolex & `notpublishable` guards, `_ensure_not_public` (`PUBLIC_REMOVAL_TOKEN`), `ALREADY_PUBLISHED`, non-clobbering hashtag merge, `Crawled url` logo retry fallback, S3 multipart fix, compact E.164 phone parsing, and `ssl=False`.
+2. Manual Routing & Sync: 20-domain active batch cap per IE tab (`route_manual_failures_to_ies`), cross-IE dedup, immediate per-IE writeback callback, validation of `"Done"` rows before crediting Published / Engine Clear Time with reset to `"To be picked"` on incomplete rework (`sync_completed_ie_rows_to_main_sheet_async`), main-sheet Tracxn movements on Discovery completion, and detached 5-minute monitor loop in `Sheet1/api.py`.
+3. CDP Quality: `[email protected]` rejection, hosting/CMS/cPanel title rejection + `rule_clean_company_name`, Next.js logo unwrap & HTTP reachability verification, compact E.164 phone normalization + Sheet `'` escape (`_format_sheet_cell`), internal `/about`/`/contact` subpage enrichment, raw HTML forwarding from `WaterfallScraper`, and dedicated `NVIDIA_KEY_1..27` NIM QA verification gate.
+4. SR / Feed / Prompting / Scraper: Consolidated Config caching (`Discovery - Prompts`, `SR - Prompts`, `Feed Check - Prompts`) with Title Case + singular/plural Industry aliases, `NVIDIA_FEED_GENERATION_MODEL` multi-line classification (`extract_classification_number_or_terminal`), `FEED_CHECK_*` verification (`Col AV`), Gemini/SR `ssl=False`, and `WaterfallScraper` proxy/neterror filter + Playwright Tier 4 fallback.
+Related tests:
+- `Temp_Test/test_operations_refinements.py`
+
 ## [2026-12-03] Add Blog URL Detection to Social Media Extraction
 Files changed:
 - `common/cdp_integration.py`:

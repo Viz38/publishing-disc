@@ -334,9 +334,20 @@ async def _delayed_smart_resume(req: RunRequest, delay_sec: int):
     logger.info(f"🚀 Autonomously resuming pipeline: start_row={req.start_row}, mode={req.mode}, sheet_id={req.sheet_id}")
     await run_pipeline_task(req)
 
+async def _manual_ie_monitor_loop():
+    """Detached 5-minute loop syncing completed IE rows and dispatching <=20-domain batches."""
+    await asyncio.sleep(15)
+    try:
+        from common.manual_router import run_manual_ie_monitor_async
+        await run_manual_ie_monitor_async(interval_seconds=300)
+    except Exception as err:
+        logger.error(f"❌ [Manual IE Monitor] Stopped unexpectedly: {err}", exc_info=True)
+
+
 @app.on_event("startup")
 async def startup_event():
     asyncio.create_task(_daily_5am_ist_watchdog())
+    asyncio.create_task(_manual_ie_monitor_loop())
 
     # Check if previous execution died due to desktop shutdown / power cut / reboot
     should_resume, saved_state = EXEC_TRACKER.should_auto_resume()

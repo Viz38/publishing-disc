@@ -429,7 +429,7 @@ async def sync_sr_profile_descriptions_async(
         active_sess = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
         close_sess = True
     try:
-        async with active_sess.post(url, json=payload, headers=headers) as resp:
+        async with active_sess.post(url, json=payload, headers=headers, ssl=False) as resp:
             if resp.status == 200:
                 return True
             logger.warning(f"SR profile update returned HTTP {resp.status} for {domain_profile_id}")

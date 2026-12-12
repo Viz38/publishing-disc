@@ -1766,6 +1766,40 @@ def _match_label_in_live_map(label: str, live_name_map: Dict[str, Tuple[str, str
     return ("", "")
 
 
+def extract_classification_number_or_terminal(val: Any) -> str:
+    """Extract clean serial number or terminal status from single-line or multi-line LLM classification output."""
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    terminal_upper = {"MARKED_IRRELEVANT", "ESCALATED", "SNOOZED", "MARKED_FOR_LATER"}
+    if s.upper() in terminal_upper:
+        return s.upper()
+    m_lead = re.match(r"^(\d{1,3})(?:[.:)\s]|$)", s)
+    if m_lead and "\n" not in s:
+        return m_lead.group(1)
+    lines = [ln.strip(" \t*`\"'.") for ln in s.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if ln.upper() in terminal_upper:
+            return ln.upper()
+        if re.fullmatch(r"\d{1,3}", ln):
+            return ln
+        m_tail = re.search(
+            r"(?:final answer|answer|output|serial number|category|industry|feed|classification)\s*(?:is|:|=)?\s*[*`\"']*(\d{1,3}|MARKED_IRRELEVANT|ESCALATED)[*`\"']*\.?$",
+            ln,
+            re.IGNORECASE,
+        )
+        if m_tail:
+            tok = m_tail.group(1)
+            return tok.upper() if not tok.isdigit() else tok
+    if m_lead:
+        return m_lead.group(1)
+    trail_nums = re.findall(r"(?:^|[\s(*\"'])(\d{1,3}|MARKED_IRRELEVANT|ESCALATED)[*\"')]*\.?\s*$", s)
+    if trail_nums:
+        tok = trail_nums[-1]
+        return tok.upper() if not tok.isdigit() else tok
+    return ""
+
+
 def resolve_industry_funnel_from_config(
     val: Any,
     config_funnel_prompt: Optional[Dict[str, Any]] = None,
@@ -1835,8 +1869,8 @@ def resolve_industry_funnel_from_config(
     if s.upper() in terminal_upper:
         return ("", "")
 
-    # 1. Leading number prefix (e.g., "18", "18.", "20. Non Profit")
-    m = re.match(r"^(\d{1,3})(?:[.:)\s]|$)", s)
+    # 1. Leading number prefix on single-line output (e.g., "18", "18.", "20. Non Profit")
+    m = re.match(r"^(\d{1,3})(?:[.:)\s]|$)", s) if "\n" not in s else None
     if m:
         num_prefix = m.group(1)
         if num_prefix in live_num_map:
@@ -1871,6 +1905,21 @@ def resolve_industry_funnel_from_config(
             if num_str in live_num_map:
                 return live_num_map[num_str]
             matched = _match_label_in_live_map(cat_label, live_name_map)
+            if matched[0] and matched[1]:
+                return matched
+
+    # 4. Multi-line reasoning conclusion fallback (e.g. "reasoning...\nFinal Answer: 3")
+    extracted = extract_classification_number_or_terminal(s)
+    if extracted and extracted != s:
+        if extracted.upper() in terminal_upper:
+            return ("", "")
+        if extracted in live_num_map:
+            return live_num_map[extracted]
+        prompt_label = prompt_cats.get(extracted, "")
+        if prompt_label:
+            if prompt_label.upper() in terminal_upper:
+                return ("", "")
+            matched = _match_label_in_live_map(prompt_label, live_name_map)
             if matched[0] and matched[1]:
                 return matched
 
