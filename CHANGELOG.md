@@ -1,6 +1,17 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-13] Add IE Console Col W Manual Curation Status Dropdown (Pending / WIP / Done)
+Files changed:
+- common/schema_constants.py
+- common/ie_router.py
+- Temp_Test/verify_or_engine_audit.py
+Reason:
+1. Expanded IE Console schema to 23 columns (`A..W`, `IE_TOTAL_SCHEMA_COLUMNS = 23`, `IE_IDX_STATUS = 22`) with `W1 = "Manual Curation"`, `W2 = "Status"`, and `build_ie_status_col_w_requests` configuring `Pending` (Light Red), `WIP` (Light Orange), and `Done` (Light Green) dropdown validation and conditional formatting across all 15 IE sheets.
+2. Updated `build_ie_console_row` (`common/ie_router.py`) to initialize `Col W` to `"Pending"`, updated `_count_pending_from_rows` and `sync_ie_clear_times` to treat `Col W == "Done"` as completed (stamping `Col F` IST and incrementing Roster `Col M`), and updated `sync_completed_ie_rows_to_main_sheet` to sync assigned fields back to Main Console while stripping `"Manual - Pending"` / `"Do not Update"` placeholders.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-12] Enforce Role-Split AL..AN Links, Immediate Writeback, Col U=No Handling & Email Guard
 Files changed:
 - common/ie_router.py

@@ -47,7 +47,7 @@ from typing import Any, Dict, Final, Iterable, List, Tuple
 
 TOTAL_SCHEMA_COLUMNS: Final[int] = 38
 CONSOLE_INGEST_COLUMNS: Final[int] = 41
-IE_TOTAL_SCHEMA_COLUMNS: Final[int] = 22
+IE_TOTAL_SCHEMA_COLUMNS: Final[int] = 23
 
 MAIN_CONSOLE_HEADERS: Final[Tuple[str, ...]] = (
     "Ticket ID",
@@ -113,6 +113,7 @@ IE_CONSOLE_HEADERS: Final[Tuple[str, ...]] = (
     "Phone",
     "Curation",
     "Company Data Points",
+    "Status",
 )
 
 COLUMN_INDEX_MAP: Final[Dict[int, str]] = {
@@ -166,7 +167,7 @@ IDX_CURATION_SHEET: Final[int] = 38
 IDX_CDP_SHEET: Final[int] = 39
 IDX_SOURCE: Final[int] = 40
 
-# 0-based column indices for IE Console (22 columns: A..V)
+# 0-based column indices for IE Console (23 columns: A..W)
 IE_IDX_TICKET_ID: Final[int] = 0
 IE_IDX_DOMAIN: Final[int] = 1
 IE_IDX_PROFILE_ID: Final[int] = 2
@@ -189,6 +190,81 @@ IE_IDX_EMAIL: Final[int] = 18
 IE_IDX_PHONE: Final[int] = 19
 IE_IDX_CURATION_STATUS: Final[int] = 20
 IE_IDX_CDP_STATUS: Final[int] = 21
+IE_IDX_STATUS: Final[int] = 22
+
+IE_STATUS_STYLE_SPECS: Final[Tuple[Tuple[str, Dict[str, float], Dict[str, float]], ...]] = (
+    ("Pending", {"red": 0.957, "green": 0.800, "blue": 0.800}, {"red": 0.600, "green": 0.100, "blue": 0.100}),
+    ("WIP", {"red": 0.988, "green": 0.898, "blue": 0.804}, {"red": 0.706, "green": 0.373, "blue": 0.024}),
+    ("Done", {"red": 0.851, "green": 0.918, "blue": 0.827}, {"red": 0.153, "green": 0.306, "blue": 0.075}),
+)
+
+
+def build_ie_status_col_w_requests(sheet_id: int, row_count: int) -> List[Dict[str, Any]]:
+    """Build Sheets API requests for Col W dropdown ('Pending'/'WIP'/'Done') and colors."""
+    end_row = max(int(row_count or 0), 3)
+    w_range = {
+        "sheetId": int(sheet_id),
+        "startRowIndex": 2,
+        "endRowIndex": end_row,
+        "startColumnIndex": IE_IDX_STATUS,
+        "endColumnIndex": IE_IDX_STATUS + 1,
+    }
+    reqs: List[Dict[str, Any]] = [
+        {
+            "copyPaste": {
+                "source": {
+                    "sheetId": int(sheet_id),
+                    "startRowIndex": 0,
+                    "endRowIndex": 2,
+                    "startColumnIndex": IE_IDX_CDP_STATUS,
+                    "endColumnIndex": IE_IDX_CDP_STATUS + 1,
+                },
+                "destination": {
+                    "sheetId": int(sheet_id),
+                    "startRowIndex": 0,
+                    "endRowIndex": 2,
+                    "startColumnIndex": IE_IDX_STATUS,
+                    "endColumnIndex": IE_IDX_STATUS + 1,
+                },
+                "pasteType": "PASTE_FORMAT",
+            }
+        },
+        {
+            "setDataValidation": {
+                "range": w_range,
+                "rule": {
+                    "condition": {
+                        "type": "ONE_OF_LIST",
+                        "values": [{"userEnteredValue": val} for val, _, _ in IE_STATUS_STYLE_SPECS],
+                    },
+                    "showCustomUi": True,
+                    "strict": True,
+                },
+            }
+        },
+    ]
+    for label, bg_rgb, fg_rgb in IE_STATUS_STYLE_SPECS:
+        reqs.append(
+            {
+                "addConditionalFormatRule": {
+                    "rule": {
+                        "ranges": [w_range],
+                        "booleanRule": {
+                            "condition": {
+                                "type": "TEXT_EQ",
+                                "values": [{"userEnteredValue": label}],
+                            },
+                            "format": {
+                                "backgroundColor": bg_rgb,
+                                "textFormat": {"foregroundColor": fg_rgb, "bold": True},
+                            },
+                        },
+                    },
+                    "index": 0,
+                }
+            }
+        )
+    return reqs
 
 _SDLD_PATTERN = re.compile(
     r"(?:\*{0,2})SD\s*[:\-]\*{0,2}\s*(.*?)\s*(?:\*{0,2})LD\s*[:\-]\*{0,2}\s*(.*)",

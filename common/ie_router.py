@@ -39,6 +39,9 @@ MAX_BATCH_SIZE = 20
 MANUAL_PENDING = "Manual - Pending"
 DO_NOT_UPDATE = "Do not Update"
 NOT_REQUIRED = "NOT REQUIRED"
+STATUS_PENDING = "Pending"
+STATUS_WIP = "WIP"
+STATUS_DONE = "Done"
 
 
 def _extract_sheet_id(url: str) -> str:
@@ -238,11 +241,14 @@ async def increment_ie_roster_counts(
 
 
 def _count_pending_from_rows(rows: List[List[Any]], status_col_idx: int) -> int:
-    """Count rows in an already-fetched Console table where `status_col_idx` is not 'Done'."""
+    """Count rows in an already-fetched Console table where work is still pending (Col W != Done)."""
     pending = 0
     for row in rows[2:]:  # Rows 1-2 are headers
         domain = _clean(row[1]) if len(row) > 1 else ""
         if not domain:
+            continue
+        col_w = _clean(row[22]).lower() if len(row) > 22 else ""
+        if col_w == "done":
             continue
         status = _clean(row[status_col_idx]).lower() if len(row) > status_col_idx else ""
         if status and status not in ("done", "not required"):
@@ -337,6 +343,7 @@ def build_ie_console_row(
         *company_fields,
         curation_status,
         company_status,
+        STATUS_PENDING,
     ]
 
 
@@ -618,9 +625,16 @@ async def sync_ie_clear_times(
                 clear_time = _clean(row[5]) if len(row) > 5 else ""
                 col_u = _clean(row[20]).lower() if len(row) > 20 else ""
                 col_v = _clean(row[21]).lower() if len(row) > 21 else ""
+                col_w = _clean(row[22]).lower() if len(row) > 22 else ""
                 if not domain or clear_time:
                     continue
-                if col_u in ("done", "not required") and col_v in ("done", "not required") and ("done" in (col_u, col_v)):
+                is_done = (col_w == "done") or (
+                    not col_w
+                    and col_u in ("done", "not required")
+                    and col_v in ("done", "not required")
+                    and ("done" in (col_u, col_v))
+                )
+                if is_done:
                     updates.append({"range": f"F{r_num}", "values": [[now_ist]]})
                     completed_ie_rows.append(row)
             if updates:
@@ -688,22 +702,29 @@ async def sync_completed_ie_rows_to_main_sheet(
             m_row = (list(raw_m_row) + [""] * 41)[:41]
             u_val = _clean(ie_row[20] if len(ie_row) > 20 else "").lower()
             v_val = _clean(ie_row[21] if len(ie_row) > 21 else "").lower()
+            w_done = (_clean(ie_row[22] if len(ie_row) > 22 else "").lower() == "done")
+            cur_done = (u_val == "done") or (w_done and u_val != "not required")
+            comp_done = (v_val == "done") or (w_done and v_val != "not required")
 
-            if u_val == "done":
-                sd_v = _clean(ie_row[6] if len(ie_row) > 6 else "")
-                ld_v = _clean(ie_row[7] if len(ie_row) > 7 else "")
+            def _ie_val(col_i: int) -> str:
+                raw_v = _clean(ie_row[col_i] if len(ie_row) > col_i else "")
+                return "" if raw_v.lower() in ("manual - pending", "do not update") else raw_v
+
+            if cur_done:
+                sd_v = _ie_val(6)
+                ld_v = _ie_val(7)
                 if sd_v or ld_v:
                     m_row[12] = sd_v or m_row[12]
                     m_row[13] = ld_v or m_row[13]
                     updates.append({"range": f"M{m_rnum}:N{m_rnum}", "values": [[m_row[12], m_row[13]]]})
-                if_name = _clean(ie_row[8] if len(ie_row) > 8 else "")
-                if_id = _clean(ie_row[9] if len(ie_row) > 9 else "")
+                if_name = _ie_val(8)
+                if_id = _ie_val(9)
                 if if_name or if_id:
                     m_row[15] = if_name or m_row[15]
                     m_row[16] = if_id or m_row[16]
                     updates.append({"range": f"P{m_rnum}:Q{m_rnum}", "values": [[m_row[15], m_row[16]]]})
-                feed_name = _clean(ie_row[10] if len(ie_row) > 10 else "")
-                feed_id = _clean(ie_row[11] if len(ie_row) > 11 else "")
+                feed_name = _ie_val(10)
+                feed_id = _ie_val(11)
                 if feed_name or feed_id:
                     m_row[18] = feed_name or m_row[18]
                     m_row[19] = feed_id or m_row[19]
@@ -766,8 +787,8 @@ async def sync_completed_ie_rows_to_main_sheet(
                     except Exception as api_err:
                         logging.warning(f"IE Sync: post-curation movement error for {dom}: {api_err}")
 
-            if v_val == "done":
-                cdp_vals = [_clean(ie_row[c]) if len(ie_row) > c else "" for c in range(12, 20)]  # AB..AI
+            if comp_done:
+                cdp_vals = [_ie_val(c) for c in range(12, 20)]  # AB..AI
                 if any(cdp_vals):
                     for idx_off, val_c in enumerate(cdp_vals):
                         if val_c:
@@ -792,7 +813,7 @@ async def sync_completed_ie_rows_to_main_sheet(
             }
             cdp_complete = not compute_cdp_needs_manual(merged_cdp)
 
-            if write_apis_enabled and http_sess is not None and _clean(m_row[2]) and (v_val == "done" or (movements_complete and cdp_complete)):
+            if write_apis_enabled and http_sess is not None and _clean(m_row[2]) and (comp_done or (movements_complete and cdp_complete)):
                 try:
                     tags_list = [t.strip() for t in m_row[25].split(",") if t.strip()]
                     cpt_out = await execute_cpt_write_api(
@@ -809,7 +830,7 @@ async def sync_completed_ie_rows_to_main_sheet(
                     logging.warning(f"IE Sync: CPT write error for {dom}: {cpt_err}")
 
             # Publish gate & Manual-work status cleanup
-            if movements_complete and (v_val == "done" or cdp_complete):
+            if movements_complete and (comp_done or cdp_complete):
                 updates.append({"range": f"AJ{m_rnum}", "values": [["Published"]]})
                 updates.append({"range": f"AL{m_rnum}", "values": [[""]]})
                 if not _clean(m_row[5]):
@@ -822,11 +843,11 @@ async def sync_completed_ie_rows_to_main_sheet(
                     "feed": _clean(m_row[18]),
                     "feed_id": _clean(m_row[19]),
                 })
-            elif u_val == "done" and not cdp_complete:
+            elif cur_done and not cdp_complete:
                 updates.append({"range": f"AK{m_rnum}", "values": [["Company Data Points"]]})
                 if not _clean(m_row[39]):
                     updates.append({"range": f"AL{m_rnum}", "values": [["Yes"]]})
-            elif v_val == "done" and not movements_complete:
+            elif comp_done and not movements_complete:
                 updates.append({"range": f"AK{m_rnum}", "values": [["Curation"]]})
                 if not _clean(m_row[38]):
                     updates.append({"range": f"AL{m_rnum}", "values": [["Yes"]]})
