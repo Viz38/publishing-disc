@@ -7763,64 +7763,11 @@ async def _run_pipeline_core(start_row: int = None, mode: str = None, sheet_id: 
 
             await asyncio.sleep(5)
 
-        # IE Manual Curation Routing Phase: route Col AL == "Yes" rows to available IEs
+        # Flush final buffered sheet writes and push completed rows to SS Handoff
+        # (IE Manual Curation dispatch runs independently every 5m in run_ie_clear_time_monitor)
         if mode_arg == "full" and not os.path.exists(STOP_FILE):
             try:
-                from common.ie_router import dispatch_manual_curation_batches
                 await flush_stream_write_buffer(active_sheet_id, CF_EXTRACTING_SHEET_NAME)
-                pf_for_ie = await read_sheet_data(client, active_sheet_id, CF_EXTRACTING_SHEET_NAME, start_row=start_row_arg)
-                curation_candidates = []
-                row_num_by_domain = {}
-                for _i, _r in enumerate(pf_for_ie):
-                    if not _r or len(_r) <= 1 or not safe_str(_r[1]).strip():
-                        continue
-                    _manual_flag = safe_str(_r[37] if len(_r) > 37 else "").strip().upper()
-                    if _manual_flag != "YES":
-                        continue
-                    _dom = safe_str(_r[1]).strip()
-                    row_num_by_domain[_dom.lower()] = start_row_arg + _i
-                    curation_candidates.append({
-                        "ticket_id": safe_str(_r[0]),
-                        "domain": _dom,
-                        "domain_profile_id": safe_str(_r[2] if len(_r) > 2 else ""),
-                        "platform_link": safe_str(_r[3] if len(_r) > 3 else ""),
-                        "sd": safe_str(_r[12] if len(_r) > 12 else ""),
-                        "ld": safe_str(_r[13] if len(_r) > 13 else ""),
-                        "industry_name": safe_str(_r[15] if len(_r) > 15 else ""),
-                        "industry_funnel_id": safe_str(_r[16] if len(_r) > 16 else ""),
-                        "feed_name": safe_str(_r[18] if len(_r) > 18 else ""),
-                        "feed_id": safe_str(_r[19] if len(_r) > 19 else ""),
-                        "company_name": safe_str(_r[27] if len(_r) > 27 else ""),
-                        "fy": safe_str(_r[28] if len(_r) > 28 else ""),
-                        "logo": safe_str(_r[29] if len(_r) > 29 else ""),
-                        "address": safe_str(_r[30] if len(_r) > 30 else ""),
-                        "linkedin": safe_str(_r[31] if len(_r) > 31 else ""),
-                        "social_media": safe_str(_r[32] if len(_r) > 32 else ""),
-                        "email": safe_str(_r[33] if len(_r) > 33 else ""),
-                        "phone": safe_str(_r[34] if len(_r) > 34 else ""),
-                        "curation_type": safe_str(_r[36] if len(_r) > 36 else ""),
-                    })
-                if curation_candidates:
-                    logging.info(f"📋 Dispatching {len(curation_candidates)} manual curation domains to IEs...")
-                    dispatch_res = await dispatch_manual_curation_batches(client, curation_candidates)
-                    assigned_list = dispatch_res.get("assigned_domains", []) if isinstance(dispatch_res, dict) else []
-                    assigned_details = dispatch_res.get("assigned_details", {}) if isinstance(dispatch_res, dict) else {}
-                    for _adom in assigned_list:
-                        _dkey = str(_adom).strip().lower()
-                        _rnum = row_num_by_domain.get(_dkey)
-                        if _rnum:
-                            _det = assigned_details.get(_dkey, {}) if isinstance(assigned_details, dict) else {}
-                            _cur_target = safe_str(_det.get("curation") or "")
-                            _comp_target = safe_str(_det.get("company") or "")
-                            await write_sheet_data(
-                                client,
-                                active_sheet_id,
-                                CF_EXTRACTING_SHEET_NAME,
-                                [["Assigned", _cur_target, _comp_target]],
-                                _rnum,
-                                38,
-                            )
-                    await flush_stream_write_buffer(active_sheet_id, CF_EXTRACTING_SHEET_NAME)
                 try:
                     from common.ss_handoff import (
                         extract_published_records_from_main_rows,

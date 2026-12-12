@@ -812,8 +812,91 @@ async def sync_completed_ie_rows_to_main_sheet(
     return synced_count
 
 
+_IE_DISPATCH_LOCK = asyncio.Lock()
+
+
+async def dispatch_pending_ie_from_main_sheet(
+    agc: Any,
+    main_sheet_id: str = "",
+    start_row: int = 3,
+) -> Dict[str, Any]:
+    """
+    Scan Main Console (`Col AL == 'Yes'`) and dispatch eligible domains to available
+    ('In') IEs, writing `['Assigned', curation_link, company_link]` to `AL..AN`.
+    """
+    target_sheet_id = (
+        main_sheet_id
+        or os.getenv("SHEET_ID_1", "").strip()
+        or "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA"
+    )
+    if not target_sheet_id:
+        return {"assigned_curation": 0, "assigned_company": 0, "assigned_domains": [], "assigned_details": {}}
+
+    async with _IE_DISPATCH_LOCK:
+        agc = await _ensure_agc(agc)
+        sh = await _open_by_key_with_failover(agc, target_sheet_id)
+        ws = await sh.worksheet(MAIN_CONSOLE_TAB_NAME)
+        all_rows = await _ws_get_all_values(ws)
+
+        curation_candidates: List[Dict[str, str]] = []
+        row_num_by_domain: Dict[str, int] = {}
+        for idx, row in enumerate(all_rows[max(start_row - 1, 0):], start=start_row):
+            if not row or len(row) <= 1 or not _clean(row[1]):
+                continue
+            manual_flag = _clean(row[37] if len(row) > 37 else "").upper()
+            if manual_flag != "YES":
+                continue
+            dom = _clean(row[1])
+            row_num_by_domain[dom.lower()] = idx
+            curation_candidates.append({
+                "ticket_id": _clean(row[0]),
+                "domain": dom,
+                "domain_profile_id": _clean(row[2] if len(row) > 2 else ""),
+                "platform_link": _clean(row[3] if len(row) > 3 else ""),
+                "sd": _clean(row[12] if len(row) > 12 else ""),
+                "ld": _clean(row[13] if len(row) > 13 else ""),
+                "industry_name": _clean(row[15] if len(row) > 15 else ""),
+                "industry_funnel_id": _clean(row[16] if len(row) > 16 else ""),
+                "feed_name": _clean(row[18] if len(row) > 18 else ""),
+                "feed_id": _clean(row[19] if len(row) > 19 else ""),
+                "company_name": _clean(row[27] if len(row) > 27 else ""),
+                "fy": _clean(row[28] if len(row) > 28 else ""),
+                "logo": _clean(row[29] if len(row) > 29 else ""),
+                "address": _clean(row[30] if len(row) > 30 else ""),
+                "linkedin": _clean(row[31] if len(row) > 31 else ""),
+                "social_media": _clean(row[32] if len(row) > 32 else ""),
+                "email": _clean(row[33] if len(row) > 33 else ""),
+                "phone": _clean(row[34] if len(row) > 34 else ""),
+                "curation_type": _clean(row[36] if len(row) > 36 else ""),
+            })
+
+        if not curation_candidates:
+            return {"assigned_curation": 0, "assigned_company": 0, "assigned_domains": [], "assigned_details": {}}
+
+        dispatch_res = await dispatch_manual_curation_batches(agc, curation_candidates)
+        assigned_list = dispatch_res.get("assigned_domains", []) if isinstance(dispatch_res, dict) else []
+        assigned_details = dispatch_res.get("assigned_details", {}) if isinstance(dispatch_res, dict) else {}
+
+        updates: List[Dict[str, Any]] = []
+        for adom in assigned_list:
+            dkey = str(adom).strip().lower()
+            rnum = row_num_by_domain.get(dkey)
+            if not rnum:
+                continue
+            det = assigned_details.get(dkey, {}) if isinstance(assigned_details, dict) else {}
+            cur_target = _clean(det.get("curation") or "")
+            comp_target = _clean(det.get("company") or "")
+            updates.append({
+                "range": f"AL{rnum}:AN{rnum}",
+                "values": [["Assigned", cur_target, comp_target]],
+            })
+        if updates:
+            await ws.batch_update(updates, value_input_option="USER_ENTERED")
+        return dispatch_res
+
+
 async def run_ie_clear_time_monitor(agc: Any, interval_seconds: int = 300) -> None:
-    """Continuously check all 15 IE sheets every 5 minutes (300s) and stamp Col F in IST."""
+    """Every 5 minutes (300s), sync completed IE rows (freeing slots) and dispatch pending Console rows."""
     while True:
         try:
             cleared = await sync_ie_clear_times(agc)
@@ -821,4 +904,11 @@ async def run_ie_clear_time_monitor(agc: Any, interval_seconds: int = 300) -> No
                 logging.info(f"IE Clear Time Monitor: Stamped Col F (IST) for {cleared} completed rows.")
         except Exception as err:
             logging.error(f"IE Clear Time Monitor error: {err}")
+        try:
+            dispatch_res = await dispatch_pending_ie_from_main_sheet(agc)
+            assigned = len(dispatch_res.get("assigned_domains", []) if isinstance(dispatch_res, dict) else [])
+            if assigned:
+                logging.info(f"IE 5-Min Dispatch Monitor: Assigned {assigned} pending domain(s) to 'In' IEs.")
+        except Exception as derr:
+            logging.error(f"IE 5-Min Dispatch Monitor error: {derr}")
         await asyncio.sleep(interval_seconds)

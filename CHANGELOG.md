@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-12] Detach IE Manual Curation Dispatch into 5-Minute Background Monitor
+Files changed:
+- common/ie_router.py
+- common/pipeline_engine.py
+- Temp_Test/verify_or_engine_audit.py
+Reason:
+1. Added `dispatch_pending_ie_from_main_sheet` in `common/ie_router.py` (guarded by `_IE_DISPATCH_LOCK`) to scan Main Console `Col AL == 'Yes'` rows, dispatch eligible domains to `'In'` IEs, and batch-update `AL..AN` (`['Assigned', curation_link, company_link]`).
+2. Updated `run_ie_clear_time_monitor` (`interval_seconds=300`, 5m) to run `dispatch_pending_ie_from_main_sheet` right after `sync_ie_clear_times` so completed IE slots free up and new domains are assigned every 5 minutes independently of `mode="full"` runs.
+3. Removed the inline `dispatch_manual_curation_batches` block from `common/pipeline_engine.py` `main()`.
+Related tests:
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-12] Remove unused aria2c installation/checks from control.sh
 Files changed:
 - control.sh
