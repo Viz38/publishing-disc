@@ -2709,9 +2709,9 @@ async def execute_cpt_write_api(
     }
     sd_val = str(cdp_data.get("sd") or "").strip()
     ld_val = str(cdp_data.get("ld") or "").strip()
-    if sd_val and not has_sd:
+    if sd_val:
         hm["shortDescription"] = {"value": sd_val}
-    if ld_val and not has_ld:
+    if ld_val:
         hm["description"] = {"value": ld_val}
 
     if existing_tags is not None:

@@ -1,6 +1,16 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-13] Always Overwrite SD/LD in CPT Write API
+Files changed:
+- common/cpt_extractor.py
+- Temp_Test/test_or_publish_and_ie_sync.py
+Reason:
+Removed `not has_sd` and `not has_ld` guards in `execute_cpt_write_api` (`common/cpt_extractor.py`) so generated `shortDescription` (`SD`) and `description` (`LD`) always overwrite any pre-existing stale text on Tracxn.
+Related tests:
+Temp_Test/test_or_publish_and_ie_sync.py
+Temp_Test/test_feed_retry_and_cleanup.py
+
 ## [2026-12-13] 5-Attempt Feed Verification Curation Retry & Desktop Startup Auto-Clean
 Files changed:
 - common/pipeline_engine.py
