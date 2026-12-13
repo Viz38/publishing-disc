@@ -534,6 +534,9 @@ def _format_jsonld_address(addr_obj: Any) -> str:
 
 def _clean_social_url(url: str) -> str:
     u = str(url or "").strip().split("?")[0].split("#")[0].rstrip("/")
+    m_li = re.search(r"linkedin\.com/company/([^/?#]+)", u, re.IGNORECASE)
+    if m_li:
+        return f"https://www.linkedin.com/company/{m_li.group(1)}"
     return u
 
 
@@ -1716,6 +1719,8 @@ async def validate_and_enrich_cdp_row(
     st, rw_fields = await _validate_and_enrich_linkedin_via_railway(session, dom, cur_li)
     if st == "MATCH":
         _apply_verified_li_fields(out, {}, rw_fields)
+        if out.get("linkedin"):
+            out["linkedin"] = _clean_social_url(out["linkedin"])
         if out.get("company_name"):
             cleaned_cn = rule_clean_company_name(out["company_name"], dom)
             if cleaned_cn and not _is_garbage_title(cleaned_cn):
@@ -1950,6 +1955,8 @@ async def extract_company_data_points(
     if result["company_name"]:
         cleaned_cn = rule_clean_company_name(result["company_name"], dom)
         result["company_name"] = cleaned_cn if (cleaned_cn and not _is_garbage_title(cleaned_cn)) else ""
+    if result["linkedin"]:
+        result["linkedin"] = _clean_social_url(result["linkedin"])
     if result["fy"]:
         result["fy"] = extract_year(result["fy"])
     if result["logo"]:
@@ -1973,7 +1980,7 @@ async def extract_company_data_points(
     # Preserve LinkedIn/DB-verified fields against NIM QA clearing (while keeping NIM's clean address if non-empty)
     if verified_li_fields:
         if verified_li_fields.get("linkedin"):
-            result["linkedin"] = verified_li_fields["linkedin"]
+            result["linkedin"] = _clean_social_url(verified_li_fields["linkedin"])
         if verified_li_fields.get("company_name"):
             cn_ver = rule_clean_company_name(verified_li_fields["company_name"], dom)
             result["company_name"] = cn_ver if (cn_ver and not _is_garbage_title(cn_ver)) else verified_li_fields["company_name"]
@@ -2695,7 +2702,7 @@ async def execute_cpt_write_api(
         "companyName": {"value": cname_val or None},
         "foundedYear": {"value": fy_val or None},
         "twitterHandle": {"value": tw or None},
-        "linkedInHandle": {"value": str(cdp_data.get("linkedin") or "").strip() or None},
+        "linkedInHandle": {"value": _clean_social_url(str(cdp_data.get("linkedin") or "")) or None},
         "facebookHandle": {"value": fb or None},
         "domainEmailList": {"value": {"others": emails or None}},
         "domainPhoneList": {"value": phone_objs or None},

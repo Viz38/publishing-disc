@@ -1134,7 +1134,10 @@ async def dispatch_pending_ie_from_main_sheet(
 
                         new_ak = (
                             "Both" if (cur_needs_now and not cdp_complete_now)
-                            else ("Curation" if cur_needs_now else ("Company Data Points" if not cdp_complete_now else ""))
+                            else (
+                                "Curation" if cur_needs_now
+                                else ("Company Data Points" if (not cdp_complete_now or movements_ok) else (rec["curation_type"] or "Curation"))
+                            )
                         )
                         if changed or new_ak != rec["curation_type"]:
                             rec["curation_type"] = new_ak

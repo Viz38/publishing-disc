@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-13] Canonicalize Regional LinkedIn Subdomains & Preserve AK on Publish Failure
+Files changed:
+- common/cpt_extractor.py
+- common/ie_router.py
+- Temp_Test/test_or_publish_and_ie_sync.py
+Reason:
+1. Updated `_clean_social_url`, `validate_and_enrich_cdp_row`, `extract_company_data_points`, and `execute_cpt_write_api` (`common/cpt_extractor.py`) to canonicalize regional LinkedIn company URLs (e.g., `eg.linkedin.com`, `in.linkedin.com`, `ng.linkedin.com`) to `https://www.linkedin.com/company/<slug>`, preventing Tracxn `HTTP_400 LinkedIn Url is Invalid`.
+2. Fixed `dispatch_pending_ie_from_main_sheet` (`common/ie_router.py`) so `AK` (`Curation Type`) is never blanked to `""` while `AL == 'Yes'` when a `MATCH` row's `execute_cpt_write_api` call fails or movements are incomplete.
+Related tests:
+Temp_Test/test_or_publish_and_ie_sync.py
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-13] Runtime Automated LinkedIn Validation Guards & Contaminated External Field Rollback
 Files changed:
 - common/cpt_extractor.py
