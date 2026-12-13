@@ -2,6 +2,7 @@ import os
 import sys
 import csv
 import random
+import inspect
 import contextvars
 try:
     import certifi
@@ -383,6 +384,328 @@ def is_row_hashtags_missing(row: list) -> bool:
 def is_eligible_for_tc_30min_recheck(row: list, active_waterfall_in_flight: Optional[set] = None) -> bool:
     """Tech Crawler permanently disabled; Waterfall Scraper handles all scraping."""
     return False
+
+
+_MAX_CURATION_ATTEMPTS = 5
+_CURATION_ATTEMPT_TEMPS = (0.0, 0.25, 0.40, 0.55, 0.70)
+_CENTRALISED_PROMPTS_CACHE: Dict[str, Any] = {}
+_CENTRALISED_PROMPTS_TTL_SEC = 300.0
+
+
+def _resolve_feed_mapping_tuple(output_data_if_name: str, output_data_feed: str) -> Tuple[str, str, str, str, str]:
+    """Resolve raw Feed model output to (norm_feed_num, feed_name, feed_id, pub_funnel_name, pub_funnel_id)."""
+    global config_feed_num_funnel_map, config_feed_name_funnel_map
+    if not output_data_feed:
+        return "", "", "", "", ""
+    feed_clean = safe_str(output_data_feed).strip()
+
+    if not config_feed_num_funnel_map or not config_feed_name_funnel_map:
+        _rc_fm = _RUN_CACHE.get("feed_mappings", {}) if isinstance(_RUN_CACHE, dict) else {}
+        if not _rc_fm:
+            try:
+                for _cf in (
+                    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "run_cache.json"),
+                    os.path.join(os.path.dirname(os.path.abspath(__file__)), "run_cache.json"),
+                ):
+                    if os.path.exists(_cf):
+                        with open(_cf, "r") as _f:
+                            _rc = json.load(_f)
+                            _rc_fm = _rc.get("feed_mappings", {})
+                            if _rc_fm:
+                                break
+            except Exception as _e_rc:
+                logging.debug(f"Fallback run_cache load in _resolve_feed_mapping_tuple: {_e_rc}")
+        if _rc_fm:
+            if not config_feed_num_funnel_map and _rc_fm.get("FeedNumFunnelMap"):
+                config_feed_num_funnel_map = _rc_fm["FeedNumFunnelMap"]
+            if not config_feed_name_funnel_map and _rc_fm.get("FeedNameFunnelMap"):
+                config_feed_name_funnel_map = _rc_fm["FeedNameFunnelMap"]
+
+    matched_feed_row = (
+        config_feed_num_funnel_map.get(f"{str(output_data_if_name or '').strip().lower()}::{feed_clean}")
+        or _lookup_feed_mapping_row(
+            output_data_if_name,
+            feed_clean,
+            config_feed_num_funnel_map,
+            config_feed_name_funnel_map,
+        )
+    )
+    if not matched_feed_row:
+        return feed_clean, "", "", "", ""
+    if len(matched_feed_row) > 1 and str(matched_feed_row[1] or "").strip():
+        feed_clean = str(matched_feed_row[1]).strip()
+    return (
+        feed_clean,
+        matched_feed_row[2] if len(matched_feed_row) > 2 else "",
+        matched_feed_row[3] if len(matched_feed_row) > 3 else "",
+        matched_feed_row[5] if len(matched_feed_row) > 5 else "",
+        matched_feed_row[6] if len(matched_feed_row) > 6 and matched_feed_row[6] is not None else "",
+    )
+
+
+async def _run_feed_verification_check(
+    client: Any,
+    session: Any,
+    domain: str,
+    final_feed_name: str,
+    summary_text: str,
+) -> str:
+    """Verify candidate Feed Name against SR/SS Feed Check Prompts."""
+    if not final_feed_name or not summary_text or session is None:
+        return ""
+    if not getattr(settings, "GEMINI_TOKEN", ""):
+        return ""
+    try:
+        cp_fc = _get_centralised_prompts_cached(client)
+        fc_spec = cp_fc.get("feed_check_prompts_by_feed", {})
+        fc_gen = cp_fc.get("feed_check_general_prompt", "")
+        f_key = final_feed_name.strip().lower()
+        if f_key in fc_spec:
+            fc_prompt = fc_spec[f_key]
+            fc_model = os.getenv("FEED_CHECK_SPECIFIC_MODEL", "gemini-3-flash-preview")
+        else:
+            fc_prompt = fc_gen
+            fc_model = os.getenv("FEED_CHECK_GENERAL_MODEL", "gemini-3.1-flash-lite")
+        if not fc_prompt:
+            return ""
+        fc_url = f"https://generativelanguage.googleapis.com/v1beta/models/{fc_model}:generateContent?key={settings.GEMINI_TOKEN}"
+        fc_payload = {
+            "system_instruction": {"parts": [{"text": fc_prompt}]},
+            "contents": [{"parts": [{"text": f"Feed Name: {final_feed_name}\n\nCompany Summary:\n{summary_text}"}]}],
+            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 512},
+        }
+        async with session.post(fc_url, json=fc_payload, timeout=30, ssl=False) as fc_resp:
+            if fc_resp.status == 200:
+                fc_json = await fc_resp.json()
+                return (
+                    fc_json.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                    .strip()
+                )
+    except Exception as fc_err:
+        logging.warning(f"Feed Verification (Col U) failed for {domain}: {fc_err}")
+    return ""
+
+
+async def _predict_feed_for_curation_attempt(
+    *,
+    domain: str,
+    summary_text: str,
+    output_data_if: str,
+    output_data_if_name: str,
+    output_data_if_id: str,
+    output_data_if_validation: str,
+    config_funnel_name_prompt: dict,
+    config_funnel_id_prompt: dict,
+    config_funnel_name_Feed_Cached_prompt: dict,
+    config_funnel_name_Feed_Cached_API_Token: dict,
+    config_funnel_name_Feed_Cached_Gen_Date: dict,
+    config_funnel_name_Feed_Cached_Final_Status: dict,
+    token_rotator: Any,
+    token_rotator_if: Any,
+    token_rotator_feed: Any,
+    session: Any,
+    temperature: float,
+) -> Tuple[str, str, str, str, Dict[str, Any]]:
+    """Run Feed prediction for a given IF and summary, returning (base_prompt, input_summary, input_prompt, raw_output, token_meta)."""
+    tok_meta: Dict[str, Any] = {
+        "input_Token": "", "thinking_Token": "", "cached_Token": "",
+        "output_Token": "", "total_Token": "", "model": "",
+    }
+    if not (
+        output_data_if_validation
+        and "Yes" in output_data_if_validation
+        and output_data_if_id
+        and not classify_terminal_if_action(output_data_if)
+    ):
+        return "", "", "", "", tok_meta
+
+    _if_row = None
+    for _cand_name in _if_name_variants(output_data_if_name):
+        _if_row = config_funnel_name_prompt.get(_cand_name)
+        if _if_row:
+            break
+    if not _if_row and output_data_if_id:
+        _if_row = config_funnel_id_prompt.get(output_data_if_id)
+
+    base_prompt_for_feed = ""
+    base_prompt_for_feed_cache_id = ""
+    status_for_feed_cache_id = ""
+    token_for_feed_cache_id = ""
+    date_prompt_for_feed_cache_id = ""
+    if _if_row and len(_if_row) > 5:
+        base_prompt_for_feed = _if_row[5]
+        base_prompt_for_feed_cache_id = config_funnel_name_Feed_Cached_prompt.get(output_data_if_name, "")
+        status_for_feed_cache_id = config_funnel_name_Feed_Cached_Final_Status.get(output_data_if_name, "")
+        token_for_feed_cache_id = config_funnel_name_Feed_Cached_API_Token.get(output_data_if_name, "")
+        date_prompt_for_feed_cache_id = config_funnel_name_Feed_Cached_Gen_Date.get(output_data_if_name, "")
+
+    if not base_prompt_for_feed:
+        logging.warning(f"⚠️ No Feed prompt found for IF '{output_data_if_name}' ({output_data_if_id}); skipping Feed prediction for {domain}.")
+        return "", "", "", "", tok_meta
+
+    input_sumry_for_feed = summary_text
+    summary_candidate_tokens = [replacable_char, "YYYY", "[Domain_Extraction]", "[Extract_Summary]"]
+    domain_candidate_tokens = [replacable_char_Domain, "XXXX", "[Extract_Domain]", "[Domain]"]
+    input_data_for_feed = Utility_Replace_Response(input_sumry_for_feed, base_prompt_for_feed, summary_candidate_tokens)
+    input_data_for_feed = Utility_Replace_Response(domain, input_data_for_feed, domain_candidate_tokens)
+    if not str(input_sumry_for_feed or "").strip().startswith("Domain URL :"):
+        input_sumry_for_feed = "Domain URL : " + domain + "\n\n" + "Company Description: \n" + str(input_sumry_for_feed or "")
+
+    output_data_feed = ""
+    try:
+        if Nvidia_Feed_Model:
+            rotator_feed = token_rotator_feed or token_rotator_if or token_rotator
+            nim_feed_raw = await Nvidia_API_ASYNC(
+                input_data_for_feed,
+                token_rotator=rotator_feed,
+                max_attempts=5,
+                session=session,
+                is_classification=True,
+                max_tokens=int(os.getenv("NVIDIA_FEED_GENERATION_MAX_TOKENS", "8192") or 8192),
+                model=Nvidia_Feed_Model,
+                enable_thinking=(os.getenv("NVIDIA_FEED_GENERATION_THINKING", "true").strip().lower() == "true"),
+                temperature=temperature,
+                system_instruction=(
+                    "You are an expert market research analyst. "
+                    "Classify the company into the predefined feed serial number from the prompt. "
+                    "Do not repeat or echo the prompt text. "
+                    "Provide concise, direct reasoning comparing candidate feeds against the company description, then conclude and output strictly the Serial Number of the feed (e.g. \"1\")."
+                ),
+            )
+            if isinstance(nim_feed_raw, dict):
+                output_data_feed = nim_feed_raw.get("output", "")
+            else:
+                output_data_feed = str(nim_feed_raw or "").strip()
+            if output_data_feed:
+                logging.info(f"NIM {Nvidia_Feed_Model} Feed prediction raw output for {domain}: '{output_data_feed}'")
+                tok_meta["model"] = Nvidia_Feed_Model
+
+        if not output_data_feed:
+            if Nvidia_Feed_Model:
+                logging.warning(f"⚠️ NIM Feed Prediction ({Nvidia_Feed_Model}) returned empty for {domain}. Seamlessly falling back to Gemini API...")
+            current_valid_dates = get_valid_dates()
+            use_feed_cache = (
+                GEMINI_TOKEN == token_for_feed_cache_id
+                and clean_date(date_prompt_for_feed_cache_id) in current_valid_dates
+                and status_for_feed_cache_id in ("Sucess", "Success")
+                and base_prompt_for_feed_cache_id
+            )
+            if use_feed_cache:
+                try:
+                    gem_res = await Gemini_API_WITH_CACHE(input_sumry_for_feed, GEMINI_TOKEN, base_prompt_for_feed_cache_id, session=session)
+                except Exception as e_fcache:
+                    logging.warning(f"⚠️ Feed Prediction Cache failed ({e_fcache}). Seamlessly falling back to direct Gemini_API_ASYNC for {domain}...")
+                    gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
+            else:
+                gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
+
+            if isinstance(gem_res, dict) and not gem_res.get("output"):
+                logging.warning(f"⚠️ Feed Prediction output empty. Retrying direct Gemini_API_ASYNC for {domain}...")
+                gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
+
+            if isinstance(gem_res, dict):
+                tok_meta["input_Token"] = gem_res.get("input_Token", "")
+                tok_meta["thinking_Token"] = gem_res.get("thinking_Token", "")
+                tok_meta["cached_Token"] = gem_res.get("cached_Token", "")
+                tok_meta["output_Token"] = gem_res.get("output_Token", "")
+                tok_meta["total_Token"] = gem_res.get("total_Token", "")
+                tok_meta["model"] = gem_res.get("model", "")
+                output_data_feed = gem_res.get("output", "")
+            else:
+                output_data_feed = str(gem_res or "").strip()
+    except Exception as e:
+        logging.error(f"Prediction API (Feed) failed: {e}")
+        output_data_feed = ""
+
+    return base_prompt_for_feed, input_sumry_for_feed, input_data_for_feed, output_data_feed, tok_meta
+
+
+def _extract_feed_attempt_count(feed_verification_val: Any) -> int:
+    """Parse attempted count from Col U (Feed Verification). Legacy 'No*' counts as 1."""
+    s = safe_str(feed_verification_val).strip()
+    if not s:
+        return 0
+    m = re.search(r"\[Attempts?:\s*(\d+)\s*/\s*\d+\]", s, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    if s.lower().startswith("no"):
+        return 1
+    return 0
+
+
+def _is_unexhausted_feed_rejection(row: list, cache_rec: Optional[Dict[str, Any]] = None) -> bool:
+    """Return True if an un-Published row has Col U starting with 'No' and < 5 total attempts."""
+    if not row or len(row) <= 1 or not safe_str(row[1]).strip():
+        return False
+    pub_status = safe_str(row[35] if len(row) > 35 else "").strip().upper()
+    if pub_status == "PUBLISHED":
+        return False
+    col_u = safe_str(row[20] if len(row) > 20 else "").strip()
+    if not col_u.lower().startswith("no"):
+        return False
+    if _extract_feed_attempt_count(col_u) >= _MAX_CURATION_ATTEMPTS:
+        return False
+    if isinstance(cache_rec, dict):
+        try:
+            if int(safe_str(cache_rec.get("feed_verification_attempts") or "0") or 0) >= _MAX_CURATION_ATTEMPTS:
+                return False
+        except ValueError:
+            pass
+    return True
+
+
+def _format_exhausted_feed_verification(
+    raw_result: Any,
+    attempts: int = _MAX_CURATION_ATTEMPTS,
+    max_attempts: int = _MAX_CURATION_ATTEMPTS,
+) -> str:
+    """Append canonical [Attempts: N/M] tag to a rejected Col U value without breaking startswith('no')."""
+    base = safe_str(raw_result).strip() or "No"
+    base = re.sub(r"\s*\[Attempts?:\s*\d+\s*/\s*\d+\]\s*$", "", base, flags=re.IGNORECASE).strip()
+    if not base.lower().startswith("no"):
+        base = f"No\n{base}"
+    return f"{base}\n[Attempts: {attempts}/{max_attempts}]"
+
+
+def _build_curation_retry_feedback(rejected_history: List[Dict[str, str]]) -> str:
+    """Build retry feedback listing previously rejected Industry/Feed pairs and reasons."""
+    if not rejected_history:
+        return ""
+    lines = [
+        "CRITICAL RETRY GUIDANCE (Previous Curation Attempt(s) Failed Feed Verification):",
+        "The following Industry Funnel / Feed prediction(s) were REJECTED by Feed Verification (SR/SS Prompts).",
+        "Do NOT repeat any of the rejected Industry + Feed combinations below. Re-read the company summary and rejection reason(s), identify the actual primary buyer and product category, and select the best alternative:",
+    ]
+    for h in rejected_history:
+        if_desc = safe_str(h.get("if_name") or h.get("if_num") or "Unknown").strip()
+        feed_desc = safe_str(h.get("feed_name") or h.get("feed_num") or "Unknown").strip()
+        reason = safe_str(h.get("reason") or "Rejected").strip().replace("\n", " | ")[:240]
+        lines.append(
+            f"- Attempt {h.get('attempt', '?')}: Industry='{if_desc}', Feed='{feed_desc}' -> Rejected: {reason}"
+        )
+    return "\n".join(lines)
+
+
+def _get_centralised_prompts_cached(gc, ttl_seconds: float = _CENTRALISED_PROMPTS_TTL_SEC) -> dict:
+    """Return cached centralised prompts within TTL to avoid Sheets read-quota spikes during retries."""
+    now_mono = time.monotonic()
+    cache_key = (id(load_centralised_prompts), id(gc))
+    cached = _CENTRALISED_PROMPTS_CACHE.get("data")
+    ts = float(_CENTRALISED_PROMPTS_CACHE.get("ts") or 0.0)
+    if (
+        isinstance(cached, dict)
+        and _CENTRALISED_PROMPTS_CACHE.get("key") == cache_key
+        and (now_mono - ts) < ttl_seconds
+    ):
+        return cached
+    data = load_centralised_prompts(gc)
+    _CENTRALISED_PROMPTS_CACHE["key"] = cache_key
+    _CENTRALISED_PROMPTS_CACHE["data"] = data if isinstance(data, dict) else {}
+    _CENTRALISED_PROMPTS_CACHE["ts"] = now_mono
+    return _CENTRALISED_PROMPTS_CACHE["data"]
 
 
 # **************************************************************************************************************************
@@ -1890,13 +2213,21 @@ def load_centralised_prompts(gc, cfg_id: str = "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJ
             cached_cp.get("summarization_prompt")
             or cached_cp.get("industry_prompt")
             or cached_cp.get("feed_prompts_by_industry")
+            or cached_cp.get("feed_check_general_prompt")
+            or cached_cp.get("feed_check_prompts_by_feed")
         ):
             return cached_cp
     sh = gc.open_by_key(cfg_id)
     result = _load_centralised_prompts_from_sheet(sh)
     if (
         isinstance(_RUN_CACHE, dict)
-        and (result["summarization_prompt"] or result["industry_prompt"] or result["feed_prompts_by_industry"])
+        and (
+            result["summarization_prompt"]
+            or result["industry_prompt"]
+            or result["feed_prompts_by_industry"]
+            or result.get("feed_check_general_prompt")
+            or result.get("feed_check_prompts_by_feed")
+        )
     ):
         _RUN_CACHE["centralised_prompts"] = result
     return result
@@ -4302,24 +4633,33 @@ async def Extract_AI_Engine_Output(
     final_feed_id = ""
     final_pub_funnel_name = ""
     final_pub_funnel_id = ""
+    feed_check_result = ""
+    is_feed_rejected = False
+    last_attempt_used = 1
+
+    col_u_init = safe_str(row[20] if len(row) > 20 else "").strip()
+    col_u_is_no = col_u_init.lower().startswith("no")
+    cache_rec_init = LOCAL_CACHE.get_record(domain) if "LOCAL_CACHE" in globals() and domain else None
+    cached_attempts_init = 0
+    if isinstance(cache_rec_init, dict):
+        try:
+            cached_attempts_init = int(safe_str(cache_rec_init.get("feed_verification_attempts") or "0") or 0)
+        except ValueError:
+            cached_attempts_init = 0
+    prior_attempts = max(
+        _extract_feed_attempt_count(col_u_init),
+        cached_attempts_init if col_u_is_no else 0,
+    )
 
     if EXTRACTING_SHEET_NAME != IF_EXTRACTING_SHEET_NAME:
-
-        # ******************************* Gemini output for - IF ***********************
-        input_data_for_if = output_data_summery  # Summery Input will be the Input for Second Query
         base_prompt_for_if = if_pred_base_prompt
-        output_data_if = ""
-        output_data_if_name = ""
-        output_data_if_id = ""
 
-        if len(row) > 14 and safe_str(row[14]).strip():
-            # 38-col Console schema: Col O (idx 14) is IF Number, Col P (idx 15) is IF Name, Col Q (idx 16) is IF ID
-            output_data_if = safe_str(row[14]).strip()
-            if len(row) > 15 and safe_str(row[15]).strip():
-                output_data_if_name = safe_str(row[15]).strip()
-            if len(row) > 16 and safe_str(row[16]).strip():
-                output_data_if_id = safe_str(row[16]).strip()
-            if not output_data_if_name or output_data_if_name.islower() or not output_data_if_id:
+        if col_u_is_no and prior_attempts >= _MAX_CURATION_ATTEMPTS:
+            # Already exhausted all 5 curation attempts; preserve existing fields for manual curation
+            output_data_if = safe_str(row[14] if len(row) > 14 else "").strip()
+            output_data_if_name = safe_str(row[15] if len(row) > 15 else "").strip()
+            output_data_if_id = safe_str(row[16] if len(row) > 16 else "").strip()
+            if output_data_if and (not output_data_if_name or not output_data_if_id):
                 res_name, res_id = _resolve_if_output_dynamically(
                     output_data_if,
                     config_funnel_prompt=config_funnel_prompt,
@@ -4327,133 +4667,262 @@ async def Extract_AI_Engine_Output(
                     config_funnel_id_prompt=config_funnel_id_prompt,
                     if_prompt_text=if_pred_base_prompt,
                 )
-                if res_name and res_id:
-                    output_data_if_name = res_name
-                    output_data_if_id = output_data_if_id or res_id
-            logging.info(f"Smart resume: reusing existing IF prediction for {domain}: {output_data_if}")
-        elif output_data_summery:
-            if not base_prompt_for_if:
-                base_prompt_for_if = if_pred_base_prompt
-            else:
-                base_prompt_for_if = if_pred_base_prompt
-
-            input_data_for_if = Utility_Replace_Response(input_data_for_if, base_prompt_for_if, replacable_char)
-            input_data_for_if = Utility_Replace_Response(domain, input_data_for_if, replacable_char_Domain)
-
-            try:
-                # NIM-Only Industry Funnel Prediction via nvidia/nemotron-3.5-super-vl-120b-a12b
-                # Uses dedicated IF key manager (token_rotator_if), retries within NIM pool on 429/timeouts, ZERO Gemini fallback
-                rotator_if = token_rotator_if or token_rotator
-                nim_if_raw = await Nvidia_API_ASYNC(
-                    input_data_for_if,
-                    token_rotator=rotator_if,
-                    max_attempts=5,
-                    session=session,
-                    is_classification=True,
-                    max_tokens=int(os.getenv("NVIDIA_IF_MAX_TOKENS", "8192") or 8192),
-                    model=Nvidia_IF_Model,
-                    enable_thinking=(os.getenv("NVIDIA_IF_THINKING", "true").strip().lower() == "true"),
-                    temperature=float(os.getenv("NVIDIA_IF_TEMP") or os.getenv("NVIDIA_IF_TEMPERATURE") or "0.0"),
+                output_data_if_name = output_data_if_name or res_name
+                output_data_if_id = output_data_if_id or res_id
+            output_data_if_validation = "Yes"
+            output_data_feed = safe_str(row[17] if len(row) > 17 else "").strip()
+            final_feed_name = safe_str(row[18] if len(row) > 18 else "").strip()
+            final_feed_id = safe_str(row[19] if len(row) > 19 else "").strip()
+            final_pub_funnel_name = safe_str(row[21] if len(row) > 21 else "").strip()
+            final_pub_funnel_id = safe_str(row[22] if len(row) > 22 else "").strip()
+            if output_data_feed and not final_feed_id:
+                output_data_feed, r_fn, r_fid, r_pn, r_pid = _resolve_feed_mapping_tuple(
+                    output_data_if_name, output_data_feed
                 )
-                if isinstance(nim_if_raw, dict):
-                    output_data_if = nim_if_raw.get("output", "")
-                else:
-                    output_data_if = str(nim_if_raw or "").strip()
-                logging.info(f"NIM Super-VL-120B IF prediction raw output for {domain}: '{output_data_if}'")
-                output_data_if_llm_model = Nvidia_IF_Model
-            except Exception as error:
-                logging.error(f"Issue during NIM IF Prediction for domain {domain}: {error}")
+                final_feed_name = final_feed_name or r_fn
+                final_feed_id = final_feed_id or r_fid
+                final_pub_funnel_name = final_pub_funnel_name or r_pn
+                final_pub_funnel_id = final_pub_funnel_id or r_pid
+            feed_check_result = (
+                col_u_init
+                if re.search(r"\[Attempts?:\s*\d+\s*/\s*\d+\]", col_u_init, re.IGNORECASE)
+                else _format_exhausted_feed_verification(col_u_init, _MAX_CURATION_ATTEMPTS, _MAX_CURATION_ATTEMPTS)
+            )
+            is_feed_rejected = True
+            last_attempt_used = prior_attempts
+            logging.info(f"⏭️ Skipping curation retry for {domain}: already exhausted ({prior_attempts}/{_MAX_CURATION_ATTEMPTS}).")
+        else:
+            start_attempt = (prior_attempts + 1) if (col_u_is_no and prior_attempts >= 1) else 1
+            rejected_history: List[Dict[str, str]] = []
+            if start_attempt > 1:
+                init_if_num = safe_str(row[14] if len(row) > 14 else "").strip()
+                init_if_name = safe_str(row[15] if len(row) > 15 else "").strip()
+                init_feed_num = safe_str(row[17] if len(row) > 17 else "").strip()
+                init_feed_name = safe_str(row[18] if len(row) > 18 else "").strip()
+                if init_feed_num and not init_feed_name and init_if_name:
+                    _, init_feed_name, _, _, _ = _resolve_feed_mapping_tuple(init_if_name, init_feed_num)
+                rejected_history.append({
+                    "attempt": prior_attempts,
+                    "if_num": init_if_num,
+                    "if_name": init_if_name,
+                    "feed_num": init_feed_num,
+                    "feed_name": init_feed_name,
+                    "reason": col_u_init,
+                })
+
+            max_curation_loop = (
+                1
+                if (mode in ("phase1", "phase2", "phase3") or not output_data_summery)
+                else _MAX_CURATION_ATTEMPTS
+            )
+            env_if_temp = float(os.getenv("NVIDIA_IF_TEMP") or os.getenv("NVIDIA_IF_TEMPERATURE") or "0.0")
+            env_feed_temp = float(os.getenv("NVIDIA_FEED_GENERATION_TEMP") or os.getenv("NVIDIA_FEED_GENERATION_TEMPERATURE") or "0.0")
+
+            for attempt in range(start_attempt, max_curation_loop + 1):
+                last_attempt_used = attempt
+                attempt_temp = _CURATION_ATTEMPT_TEMPS[min(attempt - 1, len(_CURATION_ATTEMPT_TEMPS) - 1)]
+                retry_feedback = _build_curation_retry_feedback(rejected_history) if attempt >= 2 else ""
+                summary_for_attempt = (
+                    f"{output_data_summery}\n\n{retry_feedback}"
+                    if (retry_feedback and output_data_summery)
+                    else output_data_summery
+                )
+
+                # Reset per-attempt outputs cleanly
                 output_data_if = ""
+                output_data_if_name = ""
+                output_data_if_id = ""
+                output_data_if_validation = "Yes"
+                input_sumry_for_feed = ""
+                base_prompt_for_feed = ""
+                input_data_for_feed = ""
+                output_data_feed = ""
+                final_feed_name = ""
+                final_feed_id = ""
+                final_pub_funnel_name = ""
+                final_pub_funnel_id = ""
+                feed_check_result = ""
+                is_feed_rejected = False
 
-            # logging.info(f"Second Gemini Result OUTPUT IF - {output_data_if}")
+                # Step 1: Industry Funnel (IF) prediction (reuse row[14] only on fresh attempt 1)
+                if attempt == 1 and not col_u_is_no and len(row) > 14 and safe_str(row[14]).strip():
+                    output_data_if = safe_str(row[14]).strip()
+                    if len(row) > 15 and safe_str(row[15]).strip():
+                        output_data_if_name = safe_str(row[15]).strip()
+                    if len(row) > 16 and safe_str(row[16]).strip():
+                        output_data_if_id = safe_str(row[16]).strip()
+                    if not output_data_if_name or output_data_if_name.islower() or not output_data_if_id:
+                        res_name, res_id = _resolve_if_output_dynamically(
+                            output_data_if,
+                            config_funnel_prompt=config_funnel_prompt,
+                            config_funnel_name_prompt=config_funnel_name_prompt,
+                            config_funnel_id_prompt=config_funnel_id_prompt,
+                            if_prompt_text=if_pred_base_prompt,
+                        )
+                        if res_name and res_id:
+                            output_data_if_name = res_name
+                            output_data_if_id = output_data_if_id or res_id
+                    logging.info(f"Smart resume: reusing existing IF prediction for {domain}: {output_data_if}")
+                elif summary_for_attempt:
+                    input_data_for_if = Utility_Replace_Response(summary_for_attempt, base_prompt_for_if, replacable_char)
+                    input_data_for_if = Utility_Replace_Response(domain, input_data_for_if, replacable_char_Domain)
+                    try:
+                        rotator_if = token_rotator_if or token_rotator
+                        nim_if_raw = await Nvidia_API_ASYNC(
+                            input_data_for_if,
+                            token_rotator=rotator_if,
+                            max_attempts=5,
+                            session=session,
+                            is_classification=True,
+                            max_tokens=int(os.getenv("NVIDIA_IF_MAX_TOKENS", "8192") or 8192),
+                            model=Nvidia_IF_Model,
+                            enable_thinking=(os.getenv("NVIDIA_IF_THINKING", "true").strip().lower() == "true"),
+                            temperature=max(env_if_temp, attempt_temp),
+                        )
+                        if isinstance(nim_if_raw, dict):
+                            output_data_if = nim_if_raw.get("output", "")
+                        else:
+                            output_data_if = str(nim_if_raw or "").strip()
+                        logging.info(f"NIM Super-VL-120B IF prediction raw output (attempt {attempt}/{_MAX_CURATION_ATTEMPTS}) for {domain}: '{output_data_if}'")
+                        output_data_if_llm_model = Nvidia_IF_Model
+                    except Exception as error:
+                        logging.error(f"Issue during NIM IF Prediction for domain {domain} (attempt {attempt}): {error}")
+                        output_data_if = ""
 
-            # Config - Funnel Map (Single Source of Truth: Config Sheet Live Funnels)
-            if output_data_if:
-                output_data_if = output_data_if.strip()
-                res_name, res_id = _resolve_if_output_dynamically(
-                    output_data_if,
-                    config_funnel_prompt=config_funnel_prompt,
-                    config_funnel_name_prompt=config_funnel_name_prompt,
-                    config_funnel_id_prompt=config_funnel_id_prompt,
-                    if_prompt_text=if_pred_base_prompt,
+                    if output_data_if:
+                        output_data_if = output_data_if.strip()
+                        res_name, res_id = _resolve_if_output_dynamically(
+                            output_data_if,
+                            config_funnel_prompt=config_funnel_prompt,
+                            config_funnel_name_prompt=config_funnel_name_prompt,
+                            config_funnel_id_prompt=config_funnel_id_prompt,
+                            if_prompt_text=if_pred_base_prompt,
+                        )
+                        if res_name and res_id:
+                            output_data_if_name = res_name
+                            output_data_if_id = res_id
+                            clean_if_num = extract_classification_number_or_terminal(output_data_if)
+                            if clean_if_num:
+                                output_data_if = clean_if_num
+
+                # Step 2: IF Validation (currently pass-through Yes)
+                if output_data_if_name and output_data_if_name in config_funnel_name_prompt:
+                    base_prompt_for_if_validation = config_funnel_name_prompt[output_data_if_name][4]
+                elif output_data_if_id and output_data_if_id in config_funnel_id_prompt:
+                    base_prompt_for_if_validation = config_funnel_id_prompt[output_data_if_id][4]
+
+                # Step 3: Feed prediction (reuse row[17] only on fresh attempt 1)
+                if attempt == 1 and not col_u_is_no and len(row) > 17 and safe_str(row[17]).strip():
+                    output_data_feed = safe_str(row[17]).strip()
+                    logging.info(f"Smart resume: reusing existing Feed prediction for {domain}: {output_data_feed}")
+                else:
+                    (
+                        base_prompt_for_feed,
+                        input_sumry_for_feed,
+                        input_data_for_feed,
+                        output_data_feed,
+                        feed_tok,
+                    ) = await _predict_feed_for_curation_attempt(
+                        domain=domain,
+                        summary_text=summary_for_attempt,
+                        output_data_if=output_data_if,
+                        output_data_if_name=output_data_if_name,
+                        output_data_if_id=output_data_if_id,
+                        output_data_if_validation=output_data_if_validation,
+                        config_funnel_name_prompt=config_funnel_name_prompt,
+                        config_funnel_id_prompt=config_funnel_id_prompt,
+                        config_funnel_name_Feed_Cached_prompt=config_funnel_name_Feed_Cached_prompt,
+                        config_funnel_name_Feed_Cached_API_Token=config_funnel_name_Feed_Cached_API_Token,
+                        config_funnel_name_Feed_Cached_Gen_Date=config_funnel_name_Feed_Cached_Gen_Date,
+                        config_funnel_name_Feed_Cached_Final_Status=config_funnel_name_Feed_Cached_Final_Status,
+                        token_rotator=token_rotator,
+                        token_rotator_if=token_rotator_if,
+                        token_rotator_feed=token_rotator_feed,
+                        session=session,
+                        temperature=max(env_feed_temp, attempt_temp),
+                    )
+                    output_data_feed_input_Token = feed_tok.get("input_Token", "")
+                    output_data_feed_thought_Token = feed_tok.get("thinking_Token", "")
+                    output_data_feed_cache_Token = feed_tok.get("cached_Token", "")
+                    output_data_feed_output_Token = feed_tok.get("output_Token", "")
+                    output_data_feed_total_Token = feed_tok.get("total_Token", "")
+                    output_data_feed_llm_model = feed_tok.get("model", "") or output_data_feed_llm_model
+
+                output_data_feed, final_feed_name, final_feed_id, final_pub_funnel_name, final_pub_funnel_id = (
+                    _resolve_feed_mapping_tuple(output_data_if_name, output_data_feed)
                 )
-                if res_name and res_id:
-                    output_data_if_name = res_name
-                    output_data_if_id = res_id
-                    clean_if_num = extract_classification_number_or_terminal(output_data_if)
-                    if clean_if_num:
-                        output_data_if = clean_if_num
 
-        # logging.info(f"Second Gemini Result OUTPUT IF with Name - {output_data_if_name}")
-        # logging.info(f"Second Gemini Result OUTPUT IF with ID - {output_data_if_id}")
+                # Step 4: Feed Verification (SR/SS Prompts) on clean company summary
+                if final_feed_name and output_data_summery and mode not in ("phase1", "phase2", "phase3"):
+                    feed_check_result = await _run_feed_verification_check(
+                        client, session, domain, final_feed_name, output_data_summery
+                    )
+                is_feed_rejected = feed_check_result.strip().lower().startswith("no")
 
+                if mode in ("phase1", "phase2", "phase3") or not output_data_summery:
+                    break
 
-        # ******************************* Gemini output for - IF VALIDATION ***********************
+                passed_curation = bool(
+                    output_data_if_id
+                    and not classify_terminal_if_action(output_data_if)
+                    and final_feed_id
+                    and not is_feed_rejected
+                )
+                if passed_curation:
+                    if attempt > 1:
+                        logging.info(
+                            f"✅ Curation retry succeeded on Attempt {attempt}/{_MAX_CURATION_ATTEMPTS} "
+                            f"for {domain} (IF={output_data_if_name}, Feed={final_feed_name})"
+                        )
+                    break
 
-        # Gemini output for - Industry Validation
-        input_data_for_if_validation = ""
-        input_sumry_for_if_validation = ""
-        base_prompt_for_if_validation = ""
-        base_prompt_for_if_validation_cache_id = ""
-        output_data_if_validation = "Yes"
+                rej_reason = (
+                    feed_check_result
+                    if is_feed_rejected
+                    else (
+                        f"Terminal/unresolved IF ({output_data_if})"
+                        if (not output_data_if_id or classify_terminal_if_action(output_data_if))
+                        else f"Unresolved Feed ({output_data_feed})"
+                    )
+                )
+                logging.info(
+                    f"🔄 [Curation Attempt {attempt}/{_MAX_CURATION_ATTEMPTS}] Rejected for {domain} "
+                    f"(IF={output_data_if_name or output_data_if}, Feed={final_feed_name or output_data_feed}): {rej_reason[:120]}"
+                )
+                rejected_history.append({
+                    "attempt": attempt,
+                    "if_num": output_data_if,
+                    "if_name": output_data_if_name,
+                    "feed_num": output_data_feed,
+                    "feed_name": final_feed_name,
+                    "reason": rej_reason,
+                })
+                if attempt >= _MAX_CURATION_ATTEMPTS:
+                    if not feed_check_result and rejected_history:
+                        last_rej = next(
+                            (
+                                h for h in reversed(rejected_history)
+                                if safe_str(h.get("reason")).strip().lower().startswith("no")
+                            ),
+                            None,
+                        )
+                        if last_rej:
+                            if not output_data_if and last_rej.get("if_num"):
+                                output_data_if = last_rej["if_num"]
+                                output_data_if_name = last_rej.get("if_name") or output_data_if_name
+                            if not output_data_feed and last_rej.get("feed_num"):
+                                output_data_feed = last_rej["feed_num"]
+                                output_data_feed, final_feed_name, final_feed_id, final_pub_funnel_name, final_pub_funnel_id = (
+                                    _resolve_feed_mapping_tuple(output_data_if_name, output_data_feed)
+                                )
+                            feed_check_result = safe_str(last_rej.get("reason"))
+                            is_feed_rejected = True
+                    if is_feed_rejected:
+                        feed_check_result = _format_exhausted_feed_verification(
+                            feed_check_result, _MAX_CURATION_ATTEMPTS, _MAX_CURATION_ATTEMPTS
+                        )
 
-        if output_data_if_name and output_data_if_name in config_funnel_name_prompt:
-            base_prompt_for_if_validation = config_funnel_name_prompt[output_data_if_name][4]
-            
-            base_prompt_for_if_validation_cache_id = config_funnel_name_Validation_Cached_prompt.get(output_data_if_name, "")
-
-        elif output_data_if_id and output_data_if_id in config_funnel_id_prompt:
-            base_prompt_for_if_validation = config_funnel_id_prompt[output_data_if_id][4]
-
-        if base_prompt_for_if_validation:
-            input_sumry_for_if_validation = output_data_summery
-            input_data_for_if_validation = Utility_Replace_Response(input_sumry_for_if_validation,
-                                                                    base_prompt_for_if_validation, replacable_char)
-
-            # logging.info("Input For IF Validation :" + input_data_for_if_validation)
-
-            try:
-                try:
-                    # output_data_summery  = "Domain URL : " + domain + "\n" + "\n" + "Company Description: " + "\n" + output_data_summery
-                    # # output_data_if = await Gemini_API_WITH_CACHE Gemini_API_ASYNC(input_data_for_if)
-                    # try :
-                        # output_data_if = await Gemini_API_WITH_CACHE(output_data_summery,GEMINI_TOKEN,base_prompt_for_if_validation_cache_id)
-                    # except :
-                    #     print("**** LLM Feed entered in Normal Call, As Error Found in Cache ****")
-                    #     output_data_feed = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
-
-                    output_data_if_validation = "Yes" #await Gemini_API_ASYNC(input_data_for_if_validation)
-                    # validation_if_input_Token = output_data_if_validation.get("input_Token","")
-                    # validation_if_thought_Token = output_data_if_validation.get("thinking_Token","")
-                    # validation_if_cache_Token = output_data_if_validation.get("cached_Token","")
-                    # validation_if_output_Token = output_data_if_validation.get("output_Token","")
-                    # validation_if_total_Token = output_data_if_validation.get("total_Token","")
-                    # validation_if_llm_model = output_data_if_validation.get("model","")                  
-                except Exception as e:
-                    logging.error(f"Gemini API (IF Validation) failed: {e}")
-                    output_data_if_validation = ""
-                    validation_if_input_Token = ""
-                    validation_if_thought_Token = ""
-                    validation_if_cache_Token = ""
-                    validation_if_output_Token = ""
-                    validation_if_total_Token = ""
-                    validation_if_llm_model = ""
-
-            except Exception as error:
-                logging.error(f"Issue is coming with this IF Prediction result: {error}")
-
-        # logging.info(f"Third Gemini Result IF Validation - {output_data_if_validation}")
-
-
-
-# **************************************************************************************************************
-# ************************************* Engine For IF >> PF ****************************************************
-# **************************************************************************************************************
-
-    if EXTRACTING_SHEET_NAME == IF_EXTRACTING_SHEET_NAME:
-        input_data_for_if_validation = ""
-        input_sumry_for_if_validation = ""
-        base_prompt_for_if_validation = ""
+    else:
         output_data_if_validation = "Yes"
         input_data_for_if = output_data_summery
         base_prompt_for_if = if_pred_base_prompt
@@ -4461,260 +4930,49 @@ async def Extract_AI_Engine_Output(
         output_data_if_name = safe_str(row[15] if len(row) > 15 else "").strip()
         output_data_if_id = safe_str(row[16] if len(row) > 16 else "").strip()
 
-        if output_data_if_name and output_data_if_name in config_funnel_name_prompt:
-            base_prompt_for_if_validation = config_funnel_name_prompt[output_data_if_name][4]
-
-        elif output_data_if_id and output_data_if_id in config_funnel_id_prompt:
-            base_prompt_for_if_validation = config_funnel_id_prompt[output_data_if_id][4]
-
-        if base_prompt_for_if_validation:
-            input_sumry_for_if_validation = output_data_summery
-            input_data_for_if_validation = Utility_Replace_Response(input_sumry_for_if_validation,base_prompt_for_if_validation, replacable_char)
-            input_data_for_if_validation = Utility_Replace_Response(domain,input_data_for_if_validation, replacable_char_Domain)
-
-            # logging.info("Input For IF Validation :" + input_data_for_if_validation)
-
-            try:
-                try:
-                    output_data_if_validation = "Yes" #await Gemini_API_ASYNC(input_data_for_if_validation)
-                except Exception as e:
-                    logging.error(f"Gemini API (IF Validation) failed: {e}")
-                    output_data_if_validation = ""
-
-            except Exception as error:
-                logging.error(f"Issue is coming with this IF Prediction result: {error}")
-
-        # logging.info(f"Third Gemini Result IF Validation - {output_data_if_validation}")
-
-        if "No" in output_data_if_validation :
-            
-            output_data_if_validation = "Different IF Found" #"Yes"   
-
-            # ******************************* Gemini output for - IF ***********************
-
-            # if output_data_summery:
-            #     if not base_prompt_for_if:
-            #         base_prompt_for_if = if_pred_base_prompt
-            #     else:
-            #         base_prompt_for_if = if_pred_base_prompt
-
-            #     input_data_for_if = Utility_Replace_Response(input_data_for_if, base_prompt_for_if, replacable_char)
-            #     input_data_for_if = Utility_Replace_Response(domain, input_data_for_if, replacable_char_Domain)
-
-            #     try:
-            #         try:
-            #             output_data_if = await Gemini_API_ASYNC(input_data_for_if)
-            #         except Exception as e:
-            #             logging.error(f"Gemini API (IF) failed: {e}")
-            #             output_data_if = ""
-
-            #     except Exception as error:
-            #         logging.error(f"Issue is coming with this IF Prediction result: {error}")
-
-            #     # logging.info(f"Second Gemini Result OUTPUT IF - {output_data_if}")
-
-            #     # Config - Funnel Map
-            #     if output_data_if:
-            #         output_data_if = output_data_if.strip()
-
-            #         if output_data_if in funnel_num_map:
-            #             output_data_if_name = funnel_num_map[output_data_if][0]
-            #             output_data_if_id = funnel_num_map[output_data_if][1]
-            #         elif output_data_if in funnel_name_map:
-            #             output_data_if_name = funnel_name_map[output_data_if][0]
-            #             output_data_if_id = funnel_name_map[output_data_if][1]
-            #         elif output_data_if in funnel_id_map:
-            #             output_data_if_name = funnel_id_map[output_data_if][0]
-            #             output_data_if_id = funnel_id_map[output_data_if][1]
-            
-            # # logging.info(f"Second Gemini Result OUTPUT IF with Name - {output_data_if_name}")
-            # # logging.info(f"Second Gemini Result OUTPUT IF with ID - {output_data_if_id}")
-
-
-
-# **************************************************************************************************************
-# ************************************* Engine For Integrated ****************************************************
-# **************************************************************************************************************
-
-    # ******************************* Gemini output for - Feed Output ***********************
-
-    # Gemini output for - Feed
-    input_data_for_feed = ""
-    input_sumry_for_feed = ""
-    base_prompt_for_feed = ""
-    base_prompt_for_feed_cache_id = ""
-    status_for_feed_cache_id = ""
-    token_for_feed_cache_id = ""
-    date_prompt_for_feed_cache_id = ""
-    output_data_feed = ""
-
-    if len(row) > 17 and safe_str(row[17]).strip():
-        output_data_feed = safe_str(row[17]).strip()
-        logging.info(f"Smart resume: reusing existing Feed prediction for {domain}: {output_data_feed}")
-    elif (
-        output_data_if_validation
-        and "Yes" in output_data_if_validation
-        and output_data_if_id
-        and not classify_terminal_if_action(output_data_if)
-    ):
-        _if_row = None
-        for _cand_name in _if_name_variants(output_data_if_name):
-            _if_row = config_funnel_name_prompt.get(_cand_name)
-            if _if_row:
-                break
-        if not _if_row and output_data_if_id:
-            _if_row = config_funnel_id_prompt.get(output_data_if_id)
-        if _if_row and len(_if_row) > 5:
-            base_prompt_for_feed = _if_row[5]
-            base_prompt_for_feed_cache_id = config_funnel_name_Feed_Cached_prompt.get(output_data_if_name, "")
-            status_for_feed_cache_id = config_funnel_name_Feed_Cached_Final_Status.get(output_data_if_name, "")
-            token_for_feed_cache_id = config_funnel_name_Feed_Cached_API_Token.get(output_data_if_name, "")
-            date_prompt_for_feed_cache_id = config_funnel_name_Feed_Cached_Gen_Date.get(output_data_if_name, "")
-
-        if not base_prompt_for_feed:
-            logging.warning(f"⚠️ No Feed prompt found for IF '{output_data_if_name}' ({output_data_if_id}); skipping Feed prediction for {domain}.")
+        if len(row) > 17 and safe_str(row[17]).strip():
+            output_data_feed = safe_str(row[17]).strip()
         else:
-            input_sumry_for_feed = output_data_summery
-            summary_candidate_tokens = [replacable_char, "YYYY", "[Domain_Extraction]", "[Extract_Summary]"]
-            domain_candidate_tokens = [replacable_char_Domain, "XXXX", "[Extract_Domain]", "[Domain]"]
-            input_data_for_feed = Utility_Replace_Response(input_sumry_for_feed, base_prompt_for_feed, summary_candidate_tokens)
-            input_data_for_feed = Utility_Replace_Response(domain, input_data_for_feed, domain_candidate_tokens)
-
-            if not str(input_sumry_for_feed or "").strip().startswith("Domain URL :"):
-                input_sumry_for_feed = "Domain URL : " + domain + "\n\n" + "Company Description: \n" + str(input_sumry_for_feed or "")
-
-            try:
-                output_data_feed = ""
-                if Nvidia_Feed_Model:
-                    rotator_feed = token_rotator_feed or token_rotator_if or token_rotator
-                    nim_feed_raw = await Nvidia_API_ASYNC(
-                        input_data_for_feed,
-                        token_rotator=rotator_feed,
-                        max_attempts=5,
-                        session=session,
-                        is_classification=True,
-                        max_tokens=int(os.getenv("NVIDIA_FEED_GENERATION_MAX_TOKENS", "8192") or 8192),
-                        model=Nvidia_Feed_Model,
-                        enable_thinking=(os.getenv("NVIDIA_FEED_GENERATION_THINKING", "true").strip().lower() == "true"),
-                        temperature=float(os.getenv("NVIDIA_FEED_GENERATION_TEMP") or os.getenv("NVIDIA_FEED_GENERATION_TEMPERATURE") or "0.0"),
-                        system_instruction=(
-                            "You are an expert market research analyst. "
-                            "Classify the company into the predefined feed serial number from the prompt. "
-                            "Do not repeat or echo the prompt text. "
-                            "Provide concise, direct reasoning comparing candidate feeds against the company description, then conclude and output strictly the Serial Number of the feed (e.g. \"1\")."
-                        ),
-                    )
-                    if isinstance(nim_feed_raw, dict):
-                        output_data_feed = nim_feed_raw.get("output", "")
-                    else:
-                        output_data_feed = str(nim_feed_raw or "").strip()
-                    if output_data_feed:
-                        logging.info(f"NIM {Nvidia_Feed_Model} Feed prediction raw output for {domain}: '{output_data_feed}'")
-                        output_data_feed_llm_model = Nvidia_Feed_Model
-
-                if not output_data_feed:
-                    if Nvidia_Feed_Model:
-                        logging.warning(f"⚠️ NIM Feed Prediction ({Nvidia_Feed_Model}) returned empty for {domain}. Seamlessly falling back to Gemini API...")
-                    current_valid_dates = get_valid_dates()
-                    use_feed_cache = (
-                        GEMINI_TOKEN == token_for_feed_cache_id
-                        and clean_date(date_prompt_for_feed_cache_id) in current_valid_dates
-                        and status_for_feed_cache_id in ("Sucess", "Success")
-                        and base_prompt_for_feed_cache_id
-                    )
-                    gem_res = None
-                    if use_feed_cache:
-                        try:
-                            gem_res = await Gemini_API_WITH_CACHE(input_sumry_for_feed, GEMINI_TOKEN, base_prompt_for_feed_cache_id, session=session)
-                        except Exception as e_fcache:
-                            logging.warning(f"⚠️ Feed Prediction Cache failed ({e_fcache}). Seamlessly falling back to direct Gemini_API_ASYNC for {domain}...")
-                            gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
-                    else:
-                        gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
-
-                    if isinstance(gem_res, dict) and not gem_res.get("output"):
-                        logging.warning(f"⚠️ Feed Prediction output empty. Retrying direct Gemini_API_ASYNC for {domain}...")
-                        gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
-
-                    if isinstance(gem_res, dict):
-                        output_data_feed_input_Token = gem_res.get("input_Token", "")
-                        output_data_feed_thought_Token = gem_res.get("thinking_Token", "")
-                        output_data_feed_cache_Token = gem_res.get("cached_Token", "")
-                        output_data_feed_output_Token = gem_res.get("output_Token", "")
-                        output_data_feed_total_Token = gem_res.get("total_Token", "")
-                        output_data_feed_llm_model = gem_res.get("model", "")
-                        output_data_feed = gem_res.get("output", "")
-                    else:
-                        output_data_feed = str(gem_res or "").strip()
-
-            except Exception as e:
-                logging.error(f"Prediction API (Feed) failed: {e}")
-                output_data_feed = ""
-                output_data_feed_input_Token = ""
-                output_data_feed_thought_Token = ""
-                output_data_feed_cache_Token = ""
-                output_data_feed_output_Token = ""
-                output_data_feed_total_Token = ""
-                output_data_feed_llm_model = ""
-
-    # logging.info(f"Fourth Gemini Result Feed - {output_data_feed}")
-
-    # Config - Publish Funnel output
-    final_feed_name = ""
-    final_feed_id = ""
-    final_pub_funnel_name = ""
-    final_pub_funnel_id = ""
-
-    global config_feed_num_funnel_map, config_feed_name_funnel_map
-    if output_data_feed:
-        output_data_feed = output_data_feed.strip()
-
-        # Fallback to _RUN_CACHE or run_cache.json if global maps are not populated
-        if not config_feed_num_funnel_map or not config_feed_name_funnel_map:
-            _rc_fm = _RUN_CACHE.get("feed_mappings", {}) if isinstance(_RUN_CACHE, dict) else {}
-            if not _rc_fm:
-                try:
-                    for _cf in [
-                        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "run_cache.json"),
-                        os.path.join(os.path.dirname(os.path.abspath(__file__)), "run_cache.json")
-                    ]:
-                        if os.path.exists(_cf):
-                            with open(_cf, "r") as _f:
-                                _rc = json.load(_f)
-                                _rc_fm = _rc.get("feed_mappings", {})
-                                if _rc_fm:
-                                    break
-                except Exception as _e_rc:
-                    logging.debug(f"Fallback run_cache load in Extract_AI_Engine_Output: {_e_rc}")
-            if _rc_fm:
-                if not config_feed_num_funnel_map and _rc_fm.get("FeedNumFunnelMap"):
-                    config_feed_num_funnel_map = _rc_fm["FeedNumFunnelMap"]
-                if not config_feed_name_funnel_map and _rc_fm.get("FeedNameFunnelMap"):
-                    config_feed_name_funnel_map = _rc_fm["FeedNameFunnelMap"]
-
-        matched_feed_row = (
-            config_feed_num_funnel_map.get(f"{str(output_data_if_name or '').strip().lower()}::{str(output_data_feed or '').strip()}")
-            or _lookup_feed_mapping_row(
-                output_data_if_name,
+            (
+                base_prompt_for_feed,
+                input_sumry_for_feed,
+                input_data_for_feed,
                 output_data_feed,
-                config_feed_num_funnel_map,
-                config_feed_name_funnel_map,
+                feed_tok,
+            ) = await _predict_feed_for_curation_attempt(
+                domain=domain,
+                summary_text=output_data_summery,
+                output_data_if=output_data_if,
+                output_data_if_name=output_data_if_name,
+                output_data_if_id=output_data_if_id,
+                output_data_if_validation=output_data_if_validation,
+                config_funnel_name_prompt=config_funnel_name_prompt,
+                config_funnel_id_prompt=config_funnel_id_prompt,
+                config_funnel_name_Feed_Cached_prompt=config_funnel_name_Feed_Cached_prompt,
+                config_funnel_name_Feed_Cached_API_Token=config_funnel_name_Feed_Cached_API_Token,
+                config_funnel_name_Feed_Cached_Gen_Date=config_funnel_name_Feed_Cached_Gen_Date,
+                config_funnel_name_Feed_Cached_Final_Status=config_funnel_name_Feed_Cached_Final_Status,
+                token_rotator=token_rotator,
+                token_rotator_if=token_rotator_if,
+                token_rotator_feed=token_rotator_feed,
+                session=session,
+                temperature=float(os.getenv("NVIDIA_FEED_GENERATION_TEMP") or os.getenv("NVIDIA_FEED_GENERATION_TEMPERATURE") or "0.0"),
             )
-        )
-        if matched_feed_row:
-            if len(matched_feed_row) > 1 and str(matched_feed_row[1] or "").strip():
-                output_data_feed = str(matched_feed_row[1]).strip()
-            final_feed_name = matched_feed_row[2] if len(matched_feed_row) > 2 else ""
-            final_feed_id = matched_feed_row[3] if len(matched_feed_row) > 3 else ""
-            final_pub_funnel_name = matched_feed_row[5] if len(matched_feed_row) > 5 else ""
-            final_pub_funnel_id = (
-                matched_feed_row[6]
-                if len(matched_feed_row) > 6 and matched_feed_row[6] is not None
-                else ""
-            )
+            output_data_feed_input_Token = feed_tok.get("input_Token", "")
+            output_data_feed_thought_Token = feed_tok.get("thinking_Token", "")
+            output_data_feed_cache_Token = feed_tok.get("cached_Token", "")
+            output_data_feed_output_Token = feed_tok.get("output_Token", "")
+            output_data_feed_total_Token = feed_tok.get("total_Token", "")
+            output_data_feed_llm_model = feed_tok.get("model", "") or output_data_feed_llm_model
 
-        # logging.info("Output of Feed  :" + final_feed_name)
-        # logging.info("Output of Publish Funnel  :" + final_pub_funnel_name)
+        output_data_feed, final_feed_name, final_feed_id, final_pub_funnel_name, final_pub_funnel_id = (
+            _resolve_feed_mapping_tuple(output_data_if_name, output_data_feed)
+        )
+        if final_feed_name and output_data_summery and mode not in ("phase1", "phase2", "phase3"):
+            feed_check_result = await _run_feed_verification_check(
+                client, session, domain, final_feed_name, output_data_summery
+            )
+        is_feed_rejected = feed_check_result.strip().lower().startswith("no")
 
 # ***************************** Write API (Tracxn Movements + Hashtags) ******************************
     domain = safe_str(row[1] if len(row) > 1 else "").strip()
@@ -4736,41 +4994,6 @@ async def Extract_AI_Engine_Output(
     tag_name_pf = "bu_llm_feed_prediction"
     comment_text = globals().get("comment") or "OR Discovery Engine"
 
-    # Run Feed Check verification BEFORE executing any Tracxn Write APIs
-    feed_check_result = ""
-    if final_feed_name and output_data_summery and mode not in ("phase1", "phase2", "phase3"):
-        try:
-            cp_fc = load_centralised_prompts(client)
-            fc_spec = cp_fc.get("feed_check_prompts_by_feed", {})
-            fc_gen = cp_fc.get("feed_check_general_prompt", "")
-            f_key = final_feed_name.strip().lower()
-            if f_key in fc_spec:
-                fc_prompt = fc_spec[f_key]
-                fc_model = os.getenv("FEED_CHECK_SPECIFIC_MODEL", "gemini-3-flash-preview")
-            else:
-                fc_prompt = fc_gen
-                fc_model = os.getenv("FEED_CHECK_GENERAL_MODEL", "gemini-3.1-flash-lite")
-            if fc_prompt and getattr(settings, "GEMINI_TOKEN", "") and session is not None:
-                fc_url = f"https://generativelanguage.googleapis.com/v1beta/models/{fc_model}:generateContent?key={settings.GEMINI_TOKEN}"
-                fc_payload = {
-                    "system_instruction": {"parts": [{"text": fc_prompt}]},
-                    "contents": [{"parts": [{"text": f"Feed Name: {final_feed_name}\n\nCompany Summary:\n{output_data_summery}"}]}],
-                    "generationConfig": {"temperature": 0.0, "maxOutputTokens": 512},
-                }
-                async with session.post(fc_url, json=fc_payload, timeout=30, ssl=False) as fc_resp:
-                    if fc_resp.status == 200:
-                        fc_json = await fc_resp.json()
-                        feed_check_result = (
-                            fc_json.get("candidates", [{}])[0]
-                            .get("content", {})
-                            .get("parts", [{}])[0]
-                            .get("text", "")
-                            .strip()
-                        )
-        except Exception as fc_err:
-            logging.warning(f"Feed Verification (Col U) failed for {domain}: {fc_err}")
-
-    is_feed_rejected = feed_check_result.strip().lower().startswith("no")
     if is_feed_rejected:
         cf_if_status = "Skipped (Feed Check: No)"
         if_pf_status = "Skipped (Feed Check: No)"
@@ -4837,7 +5060,7 @@ async def Extract_AI_Engine_Output(
                     input_data_for_if, output_data_if, output_data_if_name, output_data_if_id,
                     input_sumry_for_if_validation, base_prompt_for_if_validation, input_data_for_if_validation,
                     output_data_if_validation, input_sumry_for_feed, base_prompt_for_feed, input_data_for_feed,
-                    output_data_feed, final_feed_name, final_feed_id, final_pub_funnel_name, final_pub_funnel_id,cf_if_status, cf_if_time, if_pf_status, if_pf_time, tag_status_if, tag_status_pf, tag_status_discovery, summary_input_Token, summary_thought_Token, summary_cache_Token, summary_output_Token, summary_total_Token, summary_llm_model, output_data_if_input_Token, output_data_if_thought_Token, output_data_if_cache_Token, output_data_if_output_Token, output_data_if_total_Token, output_data_if_llm_model, validation_if_input_Token, validation_if_thought_Token, validation_if_cache_Token, validation_if_output_Token, validation_if_total_Token, validation_if_llm_model, output_data_feed_input_Token, output_data_feed_thought_Token, output_data_feed_cache_Token, output_data_feed_output_Token, output_data_feed_total_Token, output_data_feed_llm_model, feed_check_result]
+                    output_data_feed, final_feed_name, final_feed_id, final_pub_funnel_name, final_pub_funnel_id,cf_if_status, cf_if_time, if_pf_status, if_pf_time, tag_status_if, tag_status_pf, tag_status_discovery, summary_input_Token, summary_thought_Token, summary_cache_Token, summary_output_Token, summary_total_Token, summary_llm_model, output_data_if_input_Token, output_data_if_thought_Token, output_data_if_cache_Token, output_data_if_output_Token, output_data_if_total_Token, output_data_if_llm_model, validation_if_input_Token, validation_if_thought_Token, validation_if_cache_Token, validation_if_output_Token, validation_if_total_Token, validation_if_llm_model, output_data_feed_input_Token, output_data_feed_thought_Token, output_data_feed_cache_Token, output_data_feed_output_Token, output_data_feed_total_Token, output_data_feed_llm_model, feed_check_result, str(last_attempt_used)]
 
 
     final_map[domain] = [final_raw_data, base_prompt_for_summery, input_data_summery, output_data_summery, base_prompt_for_if,
@@ -4906,6 +5129,15 @@ async def Integrated_Process_domain(
 ):
     async with semaphore:
         try:
+            orig_am = safe_str(rowData[38] if len(rowData) > 38 else "").strip()
+            orig_an = safe_str(rowData[39] if len(rowData) > 39 else "").strip()
+            orig_ao = safe_str(rowData[40] if len(rowData) > 40 else "").strip()
+            had_valid_summary = bool(
+                precomputed_summary
+                or (len(rowData) > 13 and safe_str(rowData[12]).strip() and safe_str(rowData[13]).strip())
+            )
+            orig_tc_status = safe_str(rowData[8] if len(rowData) > 8 else "").strip()
+
             # Safe index check to prevent IndexError on 38-col Console rows (A..AL / idx 0..37)
             rowData = (list(rowData) + [""] * max(0, 38 - len(rowData)))[:38]
             rowData, _ = LOCAL_CACHE.hydrate_row_from_cache(domain, rowData)
@@ -4989,6 +5221,10 @@ async def Integrated_Process_domain(
                     tc_error_code = ""
                     tc_error_reason = ""
                     logging.info(f"✅ Waterfall Scraper recovered {domain} via {scrape_method} (length: {len(home_body)}, raw_html: {len(wf_raw_html)})")
+                elif had_valid_summary and orig_tc_status.upper() in ("DONE", "SUCCESS"):
+                    home_body = ""
+                    scrappingBeautySoup = ""
+                    tc_status = orig_tc_status
                 else:
                     home_body = ""
                     scrappingBeautySoup = ""
@@ -5191,6 +5427,7 @@ async def Integrated_Process_domain(
                 write_start_p2 = 5
                 new_row_data = (list(rowData) + [""] * 38)[:38]
                 new_row_data[4:14] = phase2_data
+                new_row_data_full = (list(new_row_data) + [orig_am, orig_an, orig_ao])[:41]
                 LOCAL_CACHE.save_record(domain, {
                     "enginePickedTime": enginePickedTime,
                     "engineClearedTime": engineClearedTime,
@@ -5214,7 +5451,7 @@ async def Integrated_Process_domain(
                     "raw_html": raw_html_for_cdp,
                     "clean_text": scrappingBeautySoup,
                     "summary": output_data_summery,
-                    "rowData": new_row_data,
+                    "rowData": new_row_data_full,
                     "write_data": phase2_data,
                     "start_col": write_start_p2
                 }
@@ -5285,7 +5522,11 @@ async def Integrated_Process_domain(
 
             manual_needed = needs_manual_curation(
                 tc_status=tc_status,
-                raw_data=home_body or scrappingBeautySoup,
+                raw_data=(
+                    home_body
+                    or scrappingBeautySoup
+                    or (f"{sd_text}\n{ld_text}" if safe_str(tc_status).strip().upper() in ("DONE", "SUCCESS") and sd_text and ld_text else "")
+                ),
                 summary_status=summary_status,
                 sd_text=sd_text,
                 ld_text=ld_text,
@@ -5320,6 +5561,19 @@ async def Integrated_Process_domain(
                 execute_cpt_write_api,
                 extract_company_data_points,
             )
+            existing_cdp_map = {
+                "company_name": safe_str(rowData[27]),
+                "fy": safe_str(rowData[28]),
+                "logo": safe_str(rowData[29]),
+                "address": safe_str(rowData[30]),
+                "linkedin": safe_str(rowData[31]),
+                "social_media": safe_str(rowData[32]),
+                "email": safe_str(rowData[33]),
+                "phone": safe_str(rowData[34]),
+                "sd": sd_text,
+                "ld": ld_text,
+            }
+            existing_cdp_complete = bool(orig_an) and (not compute_cdp_needs_manual(existing_cdp_map))
             cdp_clean_text = safe_str(
                 locals().get("final_raw_data")
                 or locals().get("scrappingBeautySoup")
@@ -5332,18 +5586,27 @@ async def Integrated_Process_domain(
                 cdp_clean_text,
                 raw_html=raw_html_for_cdp,
             )
-            merged_cdp = {
-                "company_name": safe_str(cdp_data.get("company_name") or rowData[27]),
-                "fy": safe_str(cdp_data.get("fy") or rowData[28]),
-                "logo": safe_str(cdp_data.get("logo") or rowData[29]),
-                "address": safe_str(cdp_data.get("address") or rowData[30]),
-                "linkedin": safe_str(cdp_data.get("linkedin") or rowData[31]),
-                "social_media": safe_str(cdp_data.get("social_media") or rowData[32]),
-                "email": safe_str(cdp_data.get("email") or rowData[33]),
-                "phone": safe_str(cdp_data.get("phone") or rowData[34]),
-                "sd": sd_text,
-                "ld": ld_text,
-            }
+            if existing_cdp_complete:
+                # Preserve verified manual CDP values completed by an IE instead of overwriting with weaker scrapes
+                merged_cdp = {
+                    k: safe_str(existing_cdp_map.get(k) or cdp_data.get(k))
+                    for k in ("company_name", "fy", "logo", "address", "linkedin", "social_media", "email", "phone")
+                }
+                merged_cdp["sd"] = sd_text
+                merged_cdp["ld"] = ld_text
+            else:
+                merged_cdp = {
+                    "company_name": safe_str(cdp_data.get("company_name") or rowData[27]),
+                    "fy": safe_str(cdp_data.get("fy") or rowData[28]),
+                    "logo": safe_str(cdp_data.get("logo") or rowData[29]),
+                    "address": safe_str(cdp_data.get("address") or rowData[30]),
+                    "linkedin": safe_str(cdp_data.get("linkedin") or rowData[31]),
+                    "social_media": safe_str(cdp_data.get("social_media") or rowData[32]),
+                    "email": safe_str(cdp_data.get("email") or rowData[33]),
+                    "phone": safe_str(cdp_data.get("phone") or rowData[34]),
+                    "sd": sd_text,
+                    "ld": ld_text,
+                }
             cdp_manual_needed = compute_cdp_needs_manual(merged_cdp)
 
             # Write Company Data Points to Tracxn regardless of Curation state;
@@ -5382,11 +5645,14 @@ async def Integrated_Process_domain(
 
             if manual_needed or cdp_manual_needed:
                 published_status = existing_pub_status if existing_pub_status.lower() != "published" else ""
-                manual_work_val = "Yes"
+                if (not manual_needed) and cdp_manual_needed and orig_an:
+                    manual_work_val = "Assigned"
+                else:
+                    manual_work_val = "Yes"
             elif eligible_cpt_val == "Yes" and not cpt_publish_ok:
                 published_status = existing_pub_status if existing_pub_status.lower() != "published" else ""
                 curation_type_val = "Company Data Points"
-                manual_work_val = "Yes"
+                manual_work_val = "Assigned" if orig_an else "Yes"
             else:
                 published_status = (
                     "Published"
@@ -5394,6 +5660,19 @@ async def Integrated_Process_domain(
                     else (existing_pub_status or ("Completed" if both_movements_done else ""))
                 )
                 manual_work_val = ""
+
+            if published_status == "Published":
+                am_an_update = ["", ""]
+                sync_cdp_ie = False
+            elif (not manual_needed) and cdp_manual_needed and orig_an:
+                am_an_update = ["", orig_an]
+                sync_cdp_ie = True
+            elif manual_needed:
+                am_an_update = ["", orig_an]
+                sync_cdp_ie = False
+            else:
+                am_an_update = [orig_am, orig_an]
+                sync_cdp_ie = False
 
             # Stamp Col F (Engine Clear Time) ONLY after the domain is published
             if mode == "full" and published_status == "Published":
@@ -5472,6 +5751,10 @@ async def Integrated_Process_domain(
                 "output_data_feed": output_data_feed,
                 "final_feed_name": final_feed_name,
                 "final_feed_id": final_feed_id,
+                "feed_verification": feed_check_result,
+                "feed_verification_attempts": safe_str(
+                    AI_Engine_Output_Result[53] if len(AI_Engine_Output_Result) > 53 else ""
+                ),
                 "final_pub_funnel_name": final_pub_funnel_name,
                 "final_pub_funnel_id": final_pub_funnel_id,
                 "cf_if_status": cf_if_status,
@@ -5486,16 +5769,33 @@ async def Integrated_Process_domain(
 
             if write_to_sheet and full_write_row:
                 await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [full_write_row], row, write_start_col)
+                if published_status == "Published":
+                    await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [["", ""]], row, 39)
+                elif am_an_update[0] != orig_am:
+                    await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [[am_an_update[0]]], row, 39)
 
+            updated_row_38 = (list(rowData[:4]) + list(full_write_row))[:38]
             return {
                 "tc_status": tc_status,
                 "domain": domain,
                 "row": row,
                 "tc_job_id": tc_job_id,
-                "rowData": (list(rowData[:4]) + list(full_write_row))[:38],
+                "rowData": updated_row_38,
                 "body": body_results,
                 "write_data": full_write_row,
-                "start_col": write_start_col
+                "start_col": write_start_col,
+                "orig_am": orig_am,
+                "orig_an": orig_an,
+                "am_an_update": am_an_update,
+                "sync_cdp_ie": sync_cdp_ie,
+                "cdp_ie_payload": {
+                    "sd": sd_text,
+                    "ld": ld_text,
+                    "industry_name": output_data_if_name,
+                    "industry_funnel_id": output_data_if_id,
+                    "feed_name": final_feed_name,
+                    "feed_id": final_feed_id,
+                } if sync_cdp_ie else None,
             }
 
         except Exception as e:
@@ -5954,6 +6254,103 @@ async def recheck_unprocessed_tc_failed_candidates(
 
 
 
+async def _resolve_async_agc(client_or_agc: Any) -> Any:
+    """Convert sync gspread.Client or return existing async client/mock cleanly."""
+    if client_or_agc is not None and inspect.iscoroutinefunction(getattr(client_or_agc, "open_by_key", None)):
+        return client_or_agc
+    mgr = await get_gspread_client()
+    return await mgr.authorize()
+
+
+async def reconcile_unexhausted_feed_rejections_before_run(
+    client_or_agc: Any,
+    sheet_id: str,
+    sheet_name: str,
+    pf_data: List[List[Any]],
+    start_row_num: int = 3,
+) -> Dict[str, Any]:
+    """
+    One-time/self-healing startup reconcile on desktop:
+    Finds un-Published rows where Col U starts with 'No' and < 5 attempts have been run,
+    cleans any unstarted pending Curation rows from IE Curation sheets (updating Roster Col L:M),
+    and resets Main Console AM/AL in memory & sheet so Integrated_Extract_domains retries
+    Attempts 2..5 (leaving Done IE work, CDP assignments in AN, and Published rows untouched).
+    """
+    candidate_indices: Dict[str, int] = {}
+    extra_curation_sids: set = set()
+    extra_curation_names: set = set()
+    for idx, r in enumerate(pf_data):
+        dom = safe_str(r[1] if r and len(r) > 1 else "").strip().lower()
+        if not dom:
+            continue
+        cache_rec = LOCAL_CACHE.get_record(dom) if "LOCAL_CACHE" in globals() else None
+        if not _is_unexhausted_feed_rejection(r, cache_rec):
+            continue
+        candidate_indices[dom] = idx
+        am_val = safe_str(r[38] if len(r) > 38 else "").strip()
+        if am_val:
+            m_sid = re.search(r"/spreadsheets/d/([a-zA-Z0-9_-]+)", am_val)
+            if m_sid:
+                extra_curation_sids.add(m_sid.group(1))
+            else:
+                extra_curation_names.add(am_val)
+
+    if not candidate_indices:
+        return {"cleaned_domains": set(), "preserved_done_domains": set(), "ie_removed": set()}
+
+    agc = await _resolve_async_agc(client_or_agc)
+    from common.ie_router import cleanup_unexhausted_feed_rejections_from_ie_sheets
+
+    preserved_done: set = set()
+    ie_removed: set = set()
+    try:
+        ie_res = await cleanup_unexhausted_feed_rejections_from_ie_sheets(
+            agc,
+            set(candidate_indices.keys()),
+            extra_curation_sheet_ids=extra_curation_sids,
+            extra_curation_names=extra_curation_names,
+        )
+        preserved_done = set(ie_res.get("already_curated_done") or set())
+        ie_removed = set(ie_res.get("removed_domains") or set())
+    except Exception as ie_err:
+        logging.warning(f"Startup IE Curation cleanup warning: {ie_err}")
+
+    main_updates: List[Dict[str, Any]] = []
+    cleaned_domains: set = set()
+    for dom, idx in candidate_indices.items():
+        if dom in preserved_done:
+            continue
+        row_ref = pf_data[idx]
+        if len(row_ref) < 41:
+            row_ref.extend([""] * (41 - len(row_ref)))
+        had_al = safe_str(row_ref[37]).strip()
+        had_am = safe_str(row_ref[38]).strip()
+        row_ref[37] = ""
+        row_ref[38] = ""
+        cleaned_domains.add(dom)
+        if had_al or had_am:
+            r_num = start_row_num + idx
+            main_updates.append({"range": f"AL{r_num}:AM{r_num}", "values": [["", ""]]})
+
+    if main_updates:
+        try:
+            sh_main = await agc.open_by_key(sheet_id)
+            ws_main = await sh_main.worksheet(sheet_name)
+            await ws_main.batch_update(main_updates, value_input_option="USER_ENTERED")
+        except Exception as m_err:
+            logging.warning(f"Startup Main Console AL:AM cleanup warning: {m_err}")
+
+    logging.info(
+        f"🔄 [Feed Retry Startup Reconcile] Queued {len(cleaned_domains)} unexhausted 'No*' domain(s) "
+        f"for Attempts 2..5 (IE rows removed: {len(ie_removed)}, Done IE preserved: {len(preserved_done)})."
+    )
+    return {
+        "cleaned_domains": cleaned_domains,
+        "preserved_done_domains": preserved_done,
+        "ie_removed": ie_removed,
+    }
+
+
 async def Integrated_Extract_domains(
     client,
     SHEET_ID,
@@ -5977,6 +6374,18 @@ async def Integrated_Extract_domains(
 ):
 
     pf_data = await read_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, start_row=start_row_num)
+
+    if mode == "full" and EXTRACTING_SHEET_NAME != IF_EXTRACTING_SHEET_NAME:
+        try:
+            await reconcile_unexhausted_feed_rejections_before_run(
+                client, SHEET_ID, EXTRACTING_SHEET_NAME, pf_data, start_row_num=start_row_num
+            )
+        except Exception as rec_err:
+            logging.warning(f"Unexhausted Feed Verification reconciliation skipped: {rec_err}")
+
+    cdp_ie_sync_map: Dict[str, Dict[str, str]] = {}
+    extra_cdp_ie_sids: set = set()
+    extra_cdp_ie_names: set = set()
 
     # 🚀 HIGH-SPEED BULK STARTUP CACHE-TO-SHEET SYNC
     # Scan pf_data starting layout for 38-col Console schema
@@ -6638,6 +7047,23 @@ async def Integrated_Extract_domains(
                                 existing_slice = (list(row) + [""] * 38)[slice_start : slice_start + expected_cols]
                                 await sheet_write_queue.put((row_number, target_start_col, existing_slice))
 
+                            if isinstance(full_res, dict) and expected_cols == 34:
+                                am_an_upd = full_res.get("am_an_update")
+                                orig_am_an = [full_res.get("orig_am", ""), full_res.get("orig_an", "")]
+                                if isinstance(am_an_upd, list) and len(am_an_upd) == 2:
+                                    if am_an_upd == ["", ""] and orig_am_an != ["", ""]:
+                                        await sheet_write_queue.put((row_number, 39, ["", ""]))
+                                    elif am_an_upd[0] != orig_am_an[0]:
+                                        await sheet_write_queue.put((row_number, 39, [am_an_upd[0]]))
+                                if full_res.get("sync_cdp_ie") and full_res.get("cdp_ie_payload"):
+                                    cdp_ie_sync_map[domain.strip().lower()] = full_res["cdp_ie_payload"]
+                                    if orig_am_an[1]:
+                                        m_an = re.search(r"/spreadsheets/d/([a-zA-Z0-9_-]+)", orig_am_an[1])
+                                        if m_an:
+                                            extra_cdp_ie_sids.add(m_an.group(1))
+                                        else:
+                                            extra_cdp_ie_names.add(orig_am_an[1])
+
                             # Live telemetry counter update for resolved domains (38-col schema)
                             if final_write_data:
                                 updated_row = (list(row[:4]) + list(final_write_data))[:38]
@@ -6936,6 +7362,21 @@ async def Integrated_Extract_domains(
         await sheet_write_queue.put(None)
         await writer_task
 
+        if cdp_ie_sync_map and mode == "full":
+            try:
+                from common.ie_router import sync_cdp_ie_rows_after_curation
+                agc_cdp = await _resolve_async_agc(client)
+                synced_ie_cnt = await sync_cdp_ie_rows_after_curation(
+                    agc_cdp,
+                    cdp_ie_sync_map,
+                    extra_company_sheet_ids=extra_cdp_ie_sids,
+                    extra_company_names=extra_cdp_ie_names,
+                )
+                if synced_ie_cnt:
+                    logging.info(f"✅ Synced {synced_ie_cnt} pending CDP IE sheet row(s) after automated Curation passed.")
+            except Exception as cdp_sync_err:
+                logging.warning(f"CDP IE sync warning after Curation pass: {cdp_sync_err}")
+
         if _SHEET_DIR and GSHEET_CIRCUIT_BREAKER.should_skip_gsheet() and pf_data:
             persist_local_sheet_csv(_SHEET_DIR, pf_data)
 
@@ -7197,6 +7638,18 @@ async def Process_Review_Caller(client, mainheaders, SHEET_ID, EXTRACTING_SHEET_
         return
 
     pf_data = await read_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, start_row=start_row_num)
+
+    if mode == "full" and EXTRACTING_SHEET_NAME != IF_EXTRACTING_SHEET_NAME:
+        try:
+            await reconcile_unexhausted_feed_rejections_before_run(
+                client, SHEET_ID, EXTRACTING_SHEET_NAME, pf_data, start_row_num=start_row_num
+            )
+        except Exception as rec_err:
+            logging.warning(f"Unexhausted Feed Verification reconciliation skipped: {rec_err}")
+
+    cdp_ie_sync_map: Dict[str, Dict[str, str]] = {}
+    extra_cdp_ie_sids: set = set()
+    extra_cdp_ie_names: set = set()
     semaphore = asyncio.Semaphore(MAX_WORKERS)
     batch_size = BATCH_SIZE
     domains_batches = [pf_data[i:i + batch_size] for i in range(0, len(pf_data), batch_size)]
@@ -7328,6 +7781,18 @@ async def Execute_Phase4_Ingestion_Write_APIs(client, mainheaders, SHEET_ID, EXT
         return
 
     pf_data = await read_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, start_row=start_row_num)
+
+    if mode == "full" and EXTRACTING_SHEET_NAME != IF_EXTRACTING_SHEET_NAME:
+        try:
+            await reconcile_unexhausted_feed_rejections_before_run(
+                client, SHEET_ID, EXTRACTING_SHEET_NAME, pf_data, start_row_num=start_row_num
+            )
+        except Exception as rec_err:
+            logging.warning(f"Unexhausted Feed Verification reconciliation skipped: {rec_err}")
+
+    cdp_ie_sync_map: Dict[str, Dict[str, str]] = {}
+    extra_cdp_ie_sids: set = set()
+    extra_cdp_ie_names: set = set()
     total = len(pf_data)
     semaphore = asyncio.Semaphore(MAX_WORKERS)
     batch_size = BATCH_SIZE

@@ -18,7 +18,7 @@ import logging
 import os
 import re
 import time
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
@@ -74,6 +74,13 @@ async def _fetch_sheet_metadata(sh: Any, params: Dict[str, Any]) -> Dict[str, An
     if hasattr(sh, "fetch_sheet_metadata"):
         return await sh.fetch_sheet_metadata(params)
     return await asyncio.to_thread(sh.ss.fetch_sheet_metadata, params)
+
+
+async def _book_batch_update(sh: Any, body: Dict[str, Any]) -> Any:
+    """Execute spreadsheet-level batch_update across AsyncioGspreadSpreadsheet or mocks."""
+    if hasattr(sh, "batch_update"):
+        return await sh.batch_update(body)
+    return await asyncio.to_thread(sh.ss.batch_update, body)
 
 
 async def _open_by_key_with_failover(agc: Any, sheet_id: str) -> Any:
@@ -158,10 +165,22 @@ async def fetch_ticket_ids_map(
     return ticket_map
 
 
-async def load_available_ies(agc: Any, roster_sheet_id: str = IE_ROSTER_SHEET_ID) -> List[Dict[str, Any]]:
-    """Load IEs marked 'In' in Col C with their Curation (Col D) & Company Data (Col E) capabilities."""
+def _to_int_safe(val: Any) -> int:
+    try:
+        return int(str(val).strip())
+    except (ValueError, TypeError):
+        return 0
+
+
+async def _load_roster_entries(
+    agc: Any,
+    roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+    *,
+    include_out: bool = False,
+) -> Tuple[Any, Any, List[Dict[str, Any]]]:
+    """Load IE Roster rows with parsed hyperlinks, capabilities, and current L:M counts."""
     agc = await _ensure_agc(agc)
-    sh = await agc.open_by_key(roster_sheet_id)
+    sh = await _open_by_key_with_failover(agc, roster_sheet_id)
     ws = await sh.worksheet(IE_ROSTER_TAB_NAME)
     rows = await _ws_get_all_values(ws)
     meta = await _fetch_sheet_metadata(
@@ -173,7 +192,7 @@ async def load_available_ies(agc: Any, roster_sheet_id: str = IE_ROSTER_SHEET_ID
         },
     )
     o_cells = meta["sheets"][0]["data"][0].get("rowData", [])
-    ies: List[Dict[str, Any]] = []
+    entries: List[Dict[str, Any]] = []
     for i, row in enumerate(rows[1:]):
         idx = i + 2
         if len(row) < 5:
@@ -186,18 +205,29 @@ async def load_available_ies(agc: Any, roster_sheet_id: str = IE_ROSTER_SHEET_ID
         o_cell = o_cells[i].get("values", [{}])[0] if i < len(o_cells) else {}
         sheet_link = _clean(o_cell.get("hyperlink")) or (_clean(row[14]) if len(row) > 14 else "")
         sheet_id = _extract_sheet_id(sheet_link)
-        if not name or availability != "in" or not sheet_id:
+        if not name or not sheet_id:
+            continue
+        if not include_out and availability != "in":
             continue
         if not (can_curation or can_company):
             continue
-        ies.append({
+        entries.append({
             "row_number": idx,
             "name": name,
             "email": email,
+            "availability": availability,
             "can_curation": can_curation,
             "can_company": can_company,
+            "assigned_count": _to_int_safe(row[11] if len(row) > 11 else 0),
+            "completed_count": _to_int_safe(row[12] if len(row) > 12 else 0),
             "sheet_id": sheet_id,
         })
+    return sh, ws, entries
+
+
+async def load_available_ies(agc: Any, roster_sheet_id: str = IE_ROSTER_SHEET_ID) -> List[Dict[str, Any]]:
+    """Load IEs marked 'In' in Col C with their Curation (Col D) & Company Data (Col E) capabilities."""
+    _, _, ies = await _load_roster_entries(agc, roster_sheet_id=roster_sheet_id, include_out=False)
     return ies
 
 
@@ -1102,7 +1132,7 @@ async def dispatch_pending_ie_from_main_sheet(
                         cur_needs_now = (
                             "both" in old_ak_low
                             or "curation" in old_ak_low
-                            or _clean(rec.get("feed_verification")).lower() == "no"
+                            or _clean(rec.get("feed_verification")).lower().startswith("no")
                             or any(not _clean(rec.get(k)) for k in ("sd", "ld", "industry_name", "industry_funnel_id", "feed_name", "feed_id"))
                         )
 
@@ -1204,6 +1234,198 @@ async def dispatch_pending_ie_from_main_sheet(
         if remaining_details:
             await _flush_batch_to_main(remaining_details)
         return dispatch_res
+
+
+async def cleanup_unexhausted_feed_rejections_from_ie_sheets(
+    agc: Any,
+    target_domains: Iterable[str],
+    *,
+    extra_curation_sheet_ids: Optional[Iterable[str]] = None,
+    extra_curation_names: Optional[Iterable[str]] = None,
+    roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+) -> Dict[str, Any]:
+    """
+    Remove unstarted pending Curation rows for unexhausted Feed Verification ('No*') domains
+    from assigned IE Curation sheets and recount Roster Col L:M. Preserves any Done rows.
+    """
+    target_doms = {_clean(d).lower() for d in (target_domains or []) if _clean(d)}
+    if not target_doms:
+        return {"removed_domains": set(), "already_curated_done": set(), "roster_updates": 0}
+
+    extra_sids = {_extract_sheet_id(s) or _clean(s) for s in (extra_curation_sheet_ids or []) if _clean(s)}
+    extra_names = {_clean(n).lower() for n in (extra_curation_names or []) if _clean(n)}
+    agc = await _ensure_agc(agc)
+    _, ws_roster, entries = await _load_roster_entries(agc, roster_sheet_id=roster_sheet_id, include_out=True)
+
+    curation_entries = [
+        e for e in entries
+        if e["can_curation"]
+        and (
+            e["assigned_count"] > 0
+            or e["availability"] == "in"
+            or e["sheet_id"] in extra_sids
+            or e["name"].lower() in extra_names
+        )
+    ]
+
+    removed_domains: set = set()
+    already_curated_done: set = set()
+    roster_updates: List[Dict[str, Any]] = []
+    seen_sids: set = set()
+
+    for entry in curation_entries:
+        sid = entry["sheet_id"]
+        if not sid or sid in seen_sids:
+            continue
+        seen_sids.add(sid)
+        try:
+            sh_ie = await _open_by_key_with_failover(agc, sid)
+            ws_ie = await sh_ie.worksheet(IE_CONSOLE_TAB_NAME)
+            ie_rows = await _ws_get_all_values(ws_ie)
+        except Exception as err:
+            logging.warning(f"IE Feed Retry Cleanup: Could not read {entry['name']} ({sid}): {err}")
+            continue
+
+        del_indices: List[int] = []
+        del_index_set: set = set()
+        for r_idx, ir in enumerate(ie_rows[2:], start=2):
+            dom = _clean(ir[1] if len(ir) > 1 else "").lower()
+            if not dom or dom not in target_doms:
+                continue
+            f_clr = _clean(ir[5] if len(ir) > 5 else "")
+            u_val = _clean(ir[20] if len(ir) > 20 else "").lower()
+            w_val = _clean(ir[22] if len(ir) > 22 else "").lower()
+            if f_clr or u_val == "done" or w_val == "done":
+                already_curated_done.add(dom)
+                continue
+            del_indices.append(r_idx)
+            del_index_set.add(r_idx)
+            removed_domains.add(dom)
+
+        if not del_indices:
+            continue
+
+        ws_id = getattr(ws_ie, "id", 0) or 0
+        delete_reqs = [
+            {
+                "deleteDimension": {
+                    "range": {
+                        "sheetId": ws_id,
+                        "dimension": "ROWS",
+                        "startIndex": idx,
+                        "endIndex": idx + 1,
+                    }
+                }
+            }
+            for idx in sorted(del_indices, reverse=True)
+        ]
+        await _book_batch_update(sh_ie, {"requests": delete_reqs})
+
+        tot_rows = 0
+        done_rows = 0
+        for r_idx, ir in enumerate(ie_rows[2:], start=2):
+            if r_idx in del_index_set:
+                continue
+            dom = _clean(ir[1] if len(ir) > 1 else "")
+            if not dom:
+                continue
+            tot_rows += 1
+            f_clr = _clean(ir[5] if len(ir) > 5 else "")
+            w_val = _clean(ir[22] if len(ir) > 22 else "").lower()
+            if f_clr or w_val == "done":
+                done_rows += 1
+
+        if tot_rows != entry["assigned_count"] or done_rows != entry["completed_count"]:
+            rnum = entry["row_number"]
+            roster_updates.append({"range": f"L{rnum}:M{rnum}", "values": [[tot_rows, done_rows]]})
+
+    if roster_updates:
+        await ws_roster.batch_update(roster_updates, value_input_option="USER_ENTERED")
+
+    return {
+        "removed_domains": removed_domains,
+        "already_curated_done": already_curated_done,
+        "roster_updates": len(roster_updates),
+    }
+
+
+async def sync_cdp_ie_rows_after_curation(
+    agc: Any,
+    updated_records_by_domain: Dict[str, Dict[str, str]],
+    *,
+    extra_company_sheet_ids: Optional[Iterable[str]] = None,
+    extra_company_names: Optional[Iterable[str]] = None,
+    roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+) -> int:
+    """
+    When automated Curation finishes (on retry 2..5) for a domain whose Company Data Points
+    remain assigned on an IE CDP sheet, update G:L (SD, LD, Industry Name/ID, Feed Name/ID).
+    """
+    dom_map = {_clean(k).lower(): v for k, v in (updated_records_by_domain or {}).items() if _clean(k) and isinstance(v, dict)}
+    if not dom_map:
+        return 0
+
+    extra_sids = {_extract_sheet_id(s) or _clean(s) for s in (extra_company_sheet_ids or []) if _clean(s)}
+    extra_names = {_clean(n).lower() for n in (extra_company_names or []) if _clean(n)}
+    agc = await _ensure_agc(agc)
+    _, _, entries = await _load_roster_entries(agc, roster_sheet_id=roster_sheet_id, include_out=True)
+
+    cdp_entries = [
+        e for e in entries
+        if e["can_company"]
+        and (
+            e["assigned_count"] > 0
+            or e["availability"] == "in"
+            or e["sheet_id"] in extra_sids
+            or e["name"].lower() in extra_names
+        )
+    ]
+
+    total_updated = 0
+    seen_sids: set = set()
+    for entry in cdp_entries:
+        sid = entry["sheet_id"]
+        if not sid or sid in seen_sids:
+            continue
+        seen_sids.add(sid)
+        try:
+            sh_ie = await _open_by_key_with_failover(agc, sid)
+            ws_ie = await sh_ie.worksheet(IE_CONSOLE_TAB_NAME)
+            ie_rows = await _ws_get_all_values(ws_ie)
+        except Exception as err:
+            logging.warning(f"IE CDP Sync: Could not inspect {entry['name']} ({sid}): {err}")
+            continue
+
+        updates: List[Dict[str, Any]] = []
+        for r_num, ir in enumerate(ie_rows[2:], start=3):
+            dom = _clean(ir[1] if len(ir) > 1 else "").lower()
+            if not dom or dom not in dom_map:
+                continue
+            f_clr = _clean(ir[5] if len(ir) > 5 else "")
+            w_val = _clean(ir[22] if len(ir) > 22 else "").lower()
+            if f_clr or w_val == "done":
+                continue
+            rec = dom_map[dom]
+            def _keep_or_set(new_v: str, idx: int) -> str:
+                if _clean(new_v):
+                    return _clean(new_v)
+                cur = _clean(ir[idx] if len(ir) > idx else "")
+                return "" if cur.lower() in ("manual - pending", "do not update") else cur
+            row_gl = [
+                _keep_or_set(rec.get("sd", ""), 6),
+                _keep_or_set(rec.get("ld", ""), 7),
+                _keep_or_set(rec.get("industry_name", ""), 8),
+                _keep_or_set(rec.get("industry_funnel_id", ""), 9),
+                _keep_or_set(rec.get("feed_name", ""), 10),
+                _keep_or_set(rec.get("feed_id", ""), 11),
+            ]
+            updates.append({"range": f"G{r_num}:L{r_num}", "values": [row_gl]})
+            total_updated += 1
+
+        if updates:
+            await ws_ie.batch_update(updates, value_input_option="USER_ENTERED")
+
+    return total_updated
 
 
 async def run_ie_clear_time_monitor(agc: Any, interval_seconds: int = 300) -> None:

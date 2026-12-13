@@ -157,7 +157,7 @@ class LocalSheetCache:
         "summary_status", "output_data_summery", "output_data_sd", "output_data_ld",
         "output_data_if", "output_data_if_name", "output_data_if_id",
         "output_data_if_validation", "output_data_feed",
-        "final_feed_name", "final_feed_id", "feed_verification",
+        "final_feed_name", "final_feed_id", "feed_verification", "feed_verification_attempts",
         "final_pub_funnel_name", "final_pub_funnel_id",
         "cf_if_status", "cf_if_time", "if_pf_status", "if_pf_time",
         "tag_status_if", "tag_status_pf", "hashtags_added", "eligible_cpt",
@@ -194,21 +194,27 @@ class LocalSheetCache:
         return d
 
     def load(self):
+        needs_compact = False
         with self._lock:
             if not os.path.exists(self.csv_path) or os.path.getsize(self.csv_path) == 0:
                 return
             try:
                 with open(self.csv_path, mode="r", encoding="utf-8", newline="", errors="ignore") as f:
                     reader = csv.DictReader(f)
+                    if reader.fieldnames and set(reader.fieldnames) != set(self.CSV_FIELDS):
+                        needs_compact = True
                     count = 0
                     for row in reader:
                         norm_d = self._normalize(row.get("domain", ""))
                         if norm_d:
-                            self._cache[norm_d] = dict(row)
+                            clean_row = {k: str(row.get(k, "") or "") for k in self.CSV_FIELDS}
+                            self._cache[norm_d] = clean_row
                             count += 1
                     logging.info(f"Loaded {count} cached domain records from local cache: {self.csv_path}")
             except Exception as e:
                 logging.warning(f"Could not load local cache from {self.csv_path}: {e}")
+        if needs_compact:
+            self.compact(force=True)
 
     def get(self, domain: str) -> Optional[Dict[str, str]]:
         norm_d = self._normalize(domain)
@@ -239,7 +245,7 @@ class LocalSheetCache:
                     writer = csv.DictWriter(f, fieldnames=self.CSV_FIELDS)
                     writer.writeheader()
                     for r in self._cache.values():
-                        writer.writerow(r)
+                        writer.writerow({k: str(r.get(k, "") or "") for k in self.CSV_FIELDS})
                 os.replace(tmp_path, self.csv_path)
                 self._appended_count = 0
                 logging.debug(f"Compacted {len(self._cache)} unique domain records to {self.csv_path}")

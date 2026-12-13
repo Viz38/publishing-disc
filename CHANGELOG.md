@@ -1,6 +1,21 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-13] 5-Attempt Feed Verification Curation Retry & Desktop Startup Auto-Clean
+Files changed:
+- common/pipeline_engine.py
+- common/ie_router.py
+- common/local_cache.py
+- Temp_Test/test_feed_retry_and_cleanup.py
+Reason:
+1. Added up to 5 curation attempts (1 initial + up to 4 retries) in `Extract_AI_Engine_Output` (`common/pipeline_engine.py`) whenever `Feed Verification (SR/SS Prompts)` (`Col U`) starts with `No`, reusing already-scraped content and `SD/LD` summaries while re-running Industry Funnel + Feed prediction with prior rejection feedback and escalated temperatures (`0.0 -> 0.25 -> 0.40 -> 0.55 -> 0.70`), and caching centralised prompts with a 5-minute TTL.
+2. Configured retry resume awareness (`_extract_feed_attempt_count`, `_is_unexhausted_feed_rejection`, `[Attempts: 5/5]` exhaustion marker, and `LocalSheetCache` `feed_verification_attempts` persistence in `common/local_cache.py`) so existing `Col U = No*` rows start at Attempt 2 (up to 4 retries) and stop cleanly after Attempt 5 without re-triggering on subsequent runs.
+3. Added `reconcile_unexhausted_feed_rejections_before_run` (`common/pipeline_engine.py`) and `cleanup_unexhausted_feed_rejections_from_ie_sheets` / `sync_cdp_ie_rows_after_curation` (`common/ie_router.py`) so the desktop pipeline automatically removes unstarted pending Curation rows from assigned IE sheets, updates IE Roster `Col L:M`, preserves completed IE work, pending/done `Col AN` CDP assignments, and already-`Published` rows, preserves manual `AB..AI` values during auto-publish (`AM:AN` cleared upon publish), and syncs verified `SD/LD/IF/Feed` into `Col AN` CDP IE sheets when Curation passes.
+Related tests:
+Temp_Test/test_feed_retry_and_cleanup.py
+Temp_Test/test_or_publish_and_ie_sync.py
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-13] Clear Main Console AM:AN Upon Published & Clean Unneeded AN Cells
 Files changed:
 - common/ie_router.py
