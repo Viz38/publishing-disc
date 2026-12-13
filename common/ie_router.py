@@ -713,10 +713,28 @@ async def sync_completed_ie_rows_to_main_sheet(
     synced_count = 0
     write_apis_enabled = os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() == "true"
 
-    from common.cpt_extractor import compute_cdp_needs_manual, execute_cpt_write_api, format_ie_address_and_phone
+    from common.cpt_extractor import (
+        _DEFAULT_VALIDATE_RW,
+        _default_open_railway_worksheet,
+        _open_railway_worksheet,
+        _validate_and_enrich_linkedin_via_railway,
+        compute_cdp_needs_manual,
+        execute_cpt_write_api,
+        format_ie_address_and_phone,
+        validate_and_enrich_cdp_row,
+    )
+    import common.cpt_extractor as _cpt_mod
     import aiohttp
 
-    http_sess: Optional[aiohttp.ClientSession] = aiohttp.ClientSession() if write_apis_enabled else None
+    rw_live_ok = (
+        type(agc).__name__ == "AsyncioGspreadClient"
+        or _cpt_mod._open_railway_worksheet is not _default_open_railway_worksheet
+        or _cpt_mod._validate_and_enrich_linkedin_via_railway is not _DEFAULT_VALIDATE_RW
+    )
+    http_sess: Optional[aiohttp.ClientSession] = (
+        aiohttp.ClientSession() if (write_apis_enabled or rw_live_ok) else None
+    )
+    rw_sess: Optional[aiohttp.ClientSession] = http_sess if rw_live_ok else None
     try:
         for ie_row in completed_rows:
             dom = (ie_row[1] if len(ie_row) > 1 else "").strip().lower()
@@ -882,6 +900,16 @@ async def sync_completed_ie_rows_to_main_sheet(
                 "sd": _clean(m_row[12]),
                 "ld": _clean(m_row[13]),
             }
+            if not comp_done and _clean(m_row[31]) and "linkedin.com/company/" in _clean(m_row[31]).lower():
+                rw_st, rw_updated = await validate_and_enrich_cdp_row(
+                    rw_sess, dom, merged_cdp, clear_on_mismatch=True
+                )
+                if rw_st in ("MATCH", "MISMATCH"):
+                    cdp_keys_8 = ("company_name", "fy", "logo", "address", "linkedin", "social_media", "email", "phone")
+                    for k_i, k_n in enumerate(cdp_keys_8):
+                        merged_cdp[k_n] = rw_updated.get(k_n, "")
+                        m_row[27 + k_i] = merged_cdp[k_n]
+                    updates.append({"range": f"AB{m_rnum}:AI{m_rnum}", "values": [m_row[27:35]]})
             cdp_complete = not compute_cdp_needs_manual(merged_cdp)
             # Curation-assigned IE only adds SD/LD/Industry/Feed data; Tracxn movements execute on Main Console
             curation_data_complete = bool(
@@ -1000,43 +1028,135 @@ async def dispatch_pending_ie_from_main_sheet(
         curation_candidates: List[Dict[str, str]] = []
         rec_by_domain: Dict[str, Dict[str, str]] = {}
         row_meta_by_domain: Dict[str, Dict[str, Any]] = {}
-        for idx, row in enumerate(all_rows[max(start_row - 1, 0):], start=start_row):
-            if not row or len(row) <= 1 or not _clean(row[1]):
-                continue
-            manual_flag = _clean(row[37] if len(row) > 37 else "").upper()
-            if manual_flag != "YES":
-                continue
-            dom = _clean(row[1])
-            dkey = dom.lower()
-            existing_am = _clean(row[38] if len(row) > 38 else "")
-            existing_an = _clean(row[39] if len(row) > 39 else "")
-            rec = {
-                "ticket_id": _clean(row[0]),
-                "domain": dom,
-                "domain_profile_id": _clean(row[2] if len(row) > 2 else ""),
-                "platform_link": _clean(row[3] if len(row) > 3 else ""),
-                "sd": _clean(row[12] if len(row) > 12 else ""),
-                "ld": _clean(row[13] if len(row) > 13 else ""),
-                "industry_name": _clean(row[15] if len(row) > 15 else ""),
-                "industry_funnel_id": _clean(row[16] if len(row) > 16 else ""),
-                "feed_name": _clean(row[18] if len(row) > 18 else ""),
-                "feed_id": _clean(row[19] if len(row) > 19 else ""),
-                "feed_verification": _clean(row[20] if len(row) > 20 else ""),
-                "company_name": _clean(row[27] if len(row) > 27 else ""),
-                "fy": _clean(row[28] if len(row) > 28 else ""),
-                "logo": _clean(row[29] if len(row) > 29 else ""),
-                "address": _clean(row[30] if len(row) > 30 else ""),
-                "linkedin": _clean(row[31] if len(row) > 31 else ""),
-                "social_media": _clean(row[32] if len(row) > 32 else ""),
-                "email": _clean(row[33] if len(row) > 33 else ""),
-                "phone": _clean(row[34] if len(row) > 34 else ""),
-                "curation_type": _clean(row[36] if len(row) > 36 else ""),
-                "existing_curation_sheet": existing_am,
-                "existing_company_sheet": existing_an,
-            }
-            rec_by_domain[dkey] = rec
-            row_meta_by_domain[dkey] = {"row_number": idx, "am": existing_am, "an": existing_an}
-            curation_candidates.append(rec)
+        pre_updates: List[Dict[str, Any]] = []
+        pre_published_records: List[Dict[str, str]] = []
+        write_apis_enabled = os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() == "true"
+
+        import aiohttp
+        import common.cpt_extractor as _cpt_mod
+
+        rw_live_ok = (
+            type(agc).__name__ == "AsyncioGspreadClient"
+            or _cpt_mod._open_railway_worksheet is not _cpt_mod._default_open_railway_worksheet
+            or _cpt_mod._validate_and_enrich_linkedin_via_railway is not _cpt_mod._DEFAULT_VALIDATE_RW
+        )
+        rw_http_sess: Optional[aiohttp.ClientSession] = (
+            aiohttp.ClientSession() if (rw_live_ok or write_apis_enabled) else None
+        )
+        rw_sess: Optional[aiohttp.ClientSession] = rw_http_sess if rw_live_ok else None
+        try:
+            for idx, row in enumerate(all_rows[max(start_row - 1, 0):], start=start_row):
+                if not row or len(row) <= 1 or not _clean(row[1]):
+                    continue
+                manual_flag = _clean(row[37] if len(row) > 37 else "").upper()
+                if manual_flag != "YES":
+                    continue
+                dom = _clean(row[1])
+                dkey = dom.lower()
+                existing_am = _clean(row[38] if len(row) > 38 else "")
+                existing_an = _clean(row[39] if len(row) > 39 else "")
+                rec = {
+                    "ticket_id": _clean(row[0]),
+                    "domain": dom,
+                    "domain_profile_id": _clean(row[2] if len(row) > 2 else ""),
+                    "platform_link": _clean(row[3] if len(row) > 3 else ""),
+                    "sd": _clean(row[12] if len(row) > 12 else ""),
+                    "ld": _clean(row[13] if len(row) > 13 else ""),
+                    "industry_name": _clean(row[15] if len(row) > 15 else ""),
+                    "industry_funnel_id": _clean(row[16] if len(row) > 16 else ""),
+                    "feed_name": _clean(row[18] if len(row) > 18 else ""),
+                    "feed_id": _clean(row[19] if len(row) > 19 else ""),
+                    "feed_verification": _clean(row[20] if len(row) > 20 else ""),
+                    "company_name": _clean(row[27] if len(row) > 27 else ""),
+                    "fy": _clean(row[28] if len(row) > 28 else ""),
+                    "logo": _clean(row[29] if len(row) > 29 else ""),
+                    "address": _clean(row[30] if len(row) > 30 else ""),
+                    "linkedin": _clean(row[31] if len(row) > 31 else ""),
+                    "social_media": _clean(row[32] if len(row) > 32 else ""),
+                    "email": _clean(row[33] if len(row) > 33 else ""),
+                    "phone": _clean(row[34] if len(row) > 34 else ""),
+                    "curation_type": _clean(row[36] if len(row) > 36 else ""),
+                    "existing_curation_sheet": existing_am,
+                    "existing_company_sheet": existing_an,
+                }
+
+                # Guard pre-d730110/unvalidated automated LinkedIn rows before IE dispatch
+                if not existing_an and rec["linkedin"] and "linkedin.com/company/" in rec["linkedin"].lower():
+                    rw_st, rw_updated = await _cpt_mod.validate_and_enrich_cdp_row(
+                        rw_sess, dom, rec, clear_on_mismatch=True
+                    )
+                    if rw_st in ("MATCH", "MISMATCH"):
+                        cdp_keys_8 = ("company_name", "fy", "logo", "address", "linkedin", "social_media", "email", "phone")
+                        changed = any(rec[k] != rw_updated.get(k, "") for k in cdp_keys_8)
+                        for k in cdp_keys_8:
+                            rec[k] = rw_updated.get(k, "")
+                        cdp_complete_now = not _cpt_mod.compute_cdp_needs_manual(rec)
+                        old_ak_low = _clean(rec.get("curation_type")).lower()
+                        x_done = _clean(row[23] if len(row) > 23 else "").lower() in ("yes", "done")
+                        y_done = _clean(row[24] if len(row) > 24 else "").lower() in ("yes", "done")
+                        z_str = _clean(row[25] if len(row) > 25 else "")
+                        z_done = bool(z_str) and z_str.lower() not in ("no", "none", "failed")
+                        aa_done = _clean(row[26] if len(row) > 26 else "").lower() == "yes"
+                        movements_ok = x_done and y_done and z_done and aa_done
+                        cur_needs_now = (
+                            "both" in old_ak_low
+                            or "curation" in old_ak_low
+                            or _clean(rec.get("feed_verification")).lower() == "no"
+                            or any(not _clean(rec.get(k)) for k in ("sd", "ld", "industry_name", "industry_funnel_id", "feed_name", "feed_id"))
+                        )
+
+                        if rw_st == "MATCH" and cdp_complete_now and movements_ok and write_apis_enabled and rw_http_sess is not None and rec["domain_profile_id"]:
+                            tags_list = [t.strip() for t in z_str.split(",") if t.strip()]
+                            cpt_out = await _cpt_mod.execute_cpt_write_api(
+                                session=rw_http_sess,
+                                domain=dom,
+                                domain_profile_id=rec["domain_profile_id"],
+                                cdp_data=rec,
+                                publish_eligible=True,
+                                hashtags=tags_list or None,
+                            )
+                            cpt_status_note = str(cpt_out.get("status") or "")
+                            if cpt_out.get("ok") and cpt_status_note in ("PUBLISHED", "ALREADY_PUBLISHED"):
+                                pre_updates.append({"range": f"AB{idx}:AI{idx}", "values": [[rec[k] for k in cdp_keys_8]]})
+                                pre_updates.append({"range": f"AJ{idx}", "values": [["Published"]]})
+                                pre_updates.append({"range": f"AK{idx}:AL{idx}", "values": [["", ""]]})
+                                if not _clean(row[5] if len(row) > 5 else ""):
+                                    pre_updates.append({"range": f"F{idx}", "values": [[get_ist_now_str()]]})
+                                pre_published_records.append({
+                                    "ticket_id": rec["ticket_id"],
+                                    "domain": dom,
+                                    "sd": rec["sd"],
+                                    "ld": rec["ld"],
+                                    "feed": rec["feed_name"],
+                                    "feed_id": rec["feed_id"],
+                                })
+                                continue
+
+                        new_ak = (
+                            "Both" if (cur_needs_now and not cdp_complete_now)
+                            else ("Curation" if cur_needs_now else ("Company Data Points" if not cdp_complete_now else ""))
+                        )
+                        if changed or new_ak != rec["curation_type"]:
+                            rec["curation_type"] = new_ak
+                            pre_updates.append({"range": f"AB{idx}:AI{idx}", "values": [[rec[k] for k in cdp_keys_8]]})
+                            if new_ak != _clean(row[36] if len(row) > 36 else ""):
+                                pre_updates.append({"range": f"AK{idx}", "values": [[new_ak]]})
+
+                rec_by_domain[dkey] = rec
+                row_meta_by_domain[dkey] = {"row_number": idx, "am": existing_am, "an": existing_an}
+                curation_candidates.append(rec)
+
+            if pre_updates:
+                await ws.batch_update(pre_updates, value_input_option="USER_ENTERED")
+            if pre_published_records:
+                try:
+                    from common.ss_handoff import push_published_domains_to_ss
+                    await push_published_domains_to_ss(pre_published_records, agc=agc)
+                except Exception as ss_err:
+                    logging.warning(f"IE Dispatch Guard: SS handoff push error: {ss_err}")
+        finally:
+            if rw_http_sess is not None:
+                await rw_http_sess.close()
 
         if not curation_candidates:
             return {"assigned_curation": 0, "assigned_company": 0, "assigned_domains": [], "assigned_details": {}}

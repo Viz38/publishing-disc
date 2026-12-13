@@ -1690,6 +1690,58 @@ async def _validate_and_enrich_linkedin_via_railway(
     return "SKIPPED", {}
 
 
+_DEFAULT_VALIDATE_RW = _validate_and_enrich_linkedin_via_railway
+
+
+async def validate_and_enrich_cdp_row(
+    session: Optional[aiohttp.ClientSession],
+    domain: str,
+    cdp_data: Dict[str, Any],
+    *,
+    clear_on_mismatch: bool = False,
+) -> Tuple[str, Dict[str, str]]:
+    """
+    Validate an existing row's LinkedIn URL against Railway/local caches and return
+    `(status, updated_cdp)` where `status` is 'MATCH', 'MISMATCH', or 'SKIPPED'.
+    On MATCH, enriches/overwrites `company_name`, `fy`, `logo`, `address` and applies
+    formatting/reachability checks. On MISMATCH, clears `linkedin` (plus `AB..AE` if
+    `clear_on_mismatch=True`, or any `licdn.com` logo).
+    """
+    out: Dict[str, str] = {k: str(v or "").strip() for k, v in (cdp_data or {}).items()}
+    dom = _norm_domain(domain)
+    cur_li = str(out.get("linkedin") or "").strip()
+    if not dom or not cur_li or "linkedin.com/company/" not in cur_li.lower():
+        return "SKIPPED", out
+
+    st, rw_fields = await _validate_and_enrich_linkedin_via_railway(session, dom, cur_li)
+    if st == "MATCH":
+        _apply_verified_li_fields(out, {}, rw_fields)
+        if out.get("company_name"):
+            cleaned_cn = rule_clean_company_name(out["company_name"], dom)
+            if cleaned_cn and not _is_garbage_title(cleaned_cn):
+                out["company_name"] = cleaned_cn
+        if out.get("fy"):
+            out["fy"] = extract_year(out["fy"]) or out["fy"]
+        if out.get("address") and session is not None and _needs_address_prompt_formatting(out["address"]):
+            fmt_addr, _ = await format_ie_address_and_phone(session, domain=dom, address=out["address"])
+            if fmt_addr:
+                out["address"] = fmt_addr
+        if out.get("logo"):
+            out["logo"] = _normalize_logo_url(out["logo"], dom) or out["logo"]
+            if session is not None and out["logo"] and not await _verify_logo_reachable(session, out["logo"]):
+                out["logo"] = ""
+        if out.get("phone"):
+            out["phone"] = normalize_phone_e164(out["phone"], domain=dom, address=out.get("address", ""))
+    elif st == "MISMATCH":
+        out["linkedin"] = ""
+        if clear_on_mismatch:
+            for k in ("company_name", "fy", "logo", "address"):
+                out[k] = ""
+        elif "licdn.com" in str(out.get("logo") or "").lower():
+            out["logo"] = ""
+    return st, out
+
+
 def compute_cdp_needs_manual(cdp_data: Dict[str, Any]) -> bool:
     """
     Company Data Points manual curation gate:
@@ -1731,6 +1783,39 @@ async def extract_company_data_points(
 
     verified_li_fields: Dict[str, str] = {}
     validated_li_keys: set = set()
+    mismatched_li_keys: set = set()
+    ext_contrib_by_li: Dict[str, List[str]] = {}
+    trusted_html_fields: Dict[str, str] = {}
+
+    def _is_known_mismatched_li(li_url: str) -> bool:
+        lk = _norm_linkedin_key(li_url)
+        if not lk:
+            return False
+        if lk in mismatched_li_keys:
+            return True
+        rw_entry = _get_rw_cache_by_linkedin().get(lk)
+        if isinstance(rw_entry, dict):
+            m, _ = _extract_rw_fields(dom, rw_entry)
+            if m is False:
+                return True
+        return False
+
+    def _merge_external(source: Dict[str, Any]) -> None:
+        if not isinstance(source, dict) or not source:
+            return
+        src_li = str(source.get("linkedin") or "").strip()
+        lk = _norm_linkedin_key(src_li)
+        if lk and _is_known_mismatched_li(src_li):
+            return
+        added_keys: List[str] = []
+        for k in result:
+            if not result[k] and source.get(k):
+                val = str(source[k]).strip()
+                if val and val.lower() not in ("null", "none", "n/a", "na", "-"):
+                    result[k] = val
+                    added_keys.append(k)
+        if lk and added_keys:
+            ext_contrib_by_li.setdefault(lk, []).extend(added_keys)
 
     async def _run_linkedin_validation_pass() -> None:
         cur_li = str(result.get("linkedin") or "").strip()
@@ -1741,12 +1826,16 @@ async def extract_company_data_points(
         st, rw_fields = await _validate_and_enrich_linkedin_via_railway(session, dom, cur_li)
         if st == "MISMATCH":
             result["linkedin"] = ""
+            mismatched_li_keys.add(cur_key)
+            for k in ext_contrib_by_li.pop(cur_key, ()):
+                result[k] = ""
+            _merge_cdp(result, trusted_html_fields)
         elif st == "MATCH":
             verified_li_fields["linkedin"] = cur_li
             _apply_verified_li_fields(result, verified_li_fields, rw_fields)
 
     # 1. Local SQLite (`smcp_lookup.sqlite3`)
-    _merge_cdp(result, _lookup_smcp_sqlite(dom))
+    _merge_external(_lookup_smcp_sqlite(dom))
 
     # 2. `logo_picks.json` (domain-indexed)
     if not result["logo"]:
@@ -1758,7 +1847,7 @@ async def extract_company_data_points(
     ce_cache = _get_ce_cache()
     ce_hit = ce_cache.get(dom) or ce_cache.get(f"www.{dom}")
     if isinstance(ce_hit, dict):
-        _merge_cdp(result, {
+        _merge_external({
             "company_name": ce_hit.get("name") or ce_hit.get("company_name") or "",
             "fy": _clean_fy(ce_hit.get("founded_year") or ce_hit.get("fy") or ""),
             "logo": ce_hit.get("logo_url") or ce_hit.get("logo") or "",
@@ -1772,7 +1861,7 @@ async def extract_company_data_points(
     # 4. Candidate LinkedIn maps (`serper_candidates.json`, `ddgs_candidates.json`)
     if not result["linkedin"]:
         cand_li = _get_candidate_linkedin_map().get(dom, "")
-        if cand_li:
+        if cand_li and not _is_known_mismatched_li(cand_li):
             result["linkedin"] = cand_li
 
     # 5. Hydrate from untouched `raw_html` first, else `tc_content.db` (`html` / `md`) + `cleaned_text`
@@ -1789,12 +1878,18 @@ async def extract_company_data_points(
         cleaned_text=effective_text,
         domain=dom,
     )
+    for k, v in (html_meta or {}).items():
+        if v and k in result and k != "linkedin" and not trusted_html_fields.get(k):
+            trusted_html_fields[k] = str(v).strip()
     _merge_cdp(result, html_meta)
 
     # 5b. Internal About/Contact/Company subpages when core fields remain empty
     if session is not None and effective_html and any(not result[k] for k in ("fy", "address", "linkedin")):
         sub_metas, sub_text = await _fetch_about_contact_subpages(session, dom, effective_html)
         for sm in sub_metas:
+            for k, v in (sm or {}).items():
+                if v and k in result and k != "linkedin" and not trusted_html_fields.get(k):
+                    trusted_html_fields[k] = str(v).strip()
             _merge_cdp(result, sm)
         if sub_text:
             effective_text = f"{effective_text}\n\n{sub_text}".strip() if effective_text else sub_text
@@ -1802,7 +1897,7 @@ async def extract_company_data_points(
     # 6. Live `/api/4.0/socialmediainternal` if core fields remain incomplete
     if session is not None and any(not result[k] for k in ("company_name", "fy", "address", "linkedin", "logo")):
         smcp_live = await _lookup_tracxn_smcp_api(session, dom, tr_client=tr_client)
-        _merge_cdp(result, smcp_live)
+        _merge_external(smcp_live)
 
     # 7. Validate LinkedIn via `rw_cache.json` / `smcp_lookup.sqlite3` / Railway Sheet; overwrite website fields on match
     await _run_linkedin_validation_pass()
@@ -1810,13 +1905,13 @@ async def extract_company_data_points(
     # 8. Optional Serper search for missing/rejected LinkedIn
     if not result["linkedin"] and session is not None:
         serper_li = await _lookup_serper_linkedin(session, dom, result["company_name"])
-        if serper_li:
+        if serper_li and not _is_known_mismatched_li(serper_li):
             result["linkedin"] = serper_li
 
     # 9. Optional CompanyEnrich live API
     if any(not result[k] for k in ("company_name", "fy", "address", "linkedin", "logo")):
         ce_live = await _lookup_companyenrich(session, dom)
-        _merge_cdp(result, ce_live)
+        _merge_external(ce_live)
 
     # 10. Dedicated NVIDIA NIM (NVIDIA_KEY_1..27) LLM fallback on remaining empty fields
     missing = [k for k, v in result.items() if not v]

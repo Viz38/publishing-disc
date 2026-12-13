@@ -1,6 +1,19 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-13] Runtime Automated LinkedIn Validation Guards & Contaminated External Field Rollback
+Files changed:
+- common/cpt_extractor.py
+- common/ie_router.py
+- Temp_Test/test_or_publish_and_ie_sync.py
+Reason:
+1. Added `ext_contrib_by_li` and `trusted_html_fields` tracking in `extract_company_data_points` (`common/cpt_extractor.py`) so external SMCP/CompanyEnrich/SQLite/cache fields associated with a mismatched LinkedIn URL are automatically rolled back when Railway rejects the LinkedIn URL, preserving only genuine website HTML fields.
+2. Added `validate_and_enrich_cdp_row` (`common/cpt_extractor.py`) as a shared validation/enrichment/mismatch helper.
+3. Wired runtime automated-LinkedIn guards into `sync_completed_ie_rows_to_main_sheet` (when `not comp_done`, i.e., Curation-only IE completion without manually curated CDP) and `dispatch_pending_ie_from_main_sheet` (`AL='Yes'`) in `common/ie_router.py`, leaving manual IE LinkedIn entries untouched.
+Related tests:
+Temp_Test/test_or_publish_and_ie_sync.py
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-13] Root-Domain LinkedIn Validation & Enrichment via SQLite, rw_cache, & Active Railway Sheet
 Files changed:
 - common/cpt_extractor.py
