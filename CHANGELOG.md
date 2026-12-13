@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-13] Root-Domain LinkedIn Validation & Enrichment via SQLite, rw_cache, & Active Railway Sheet
+Files changed:
+- common/cpt_extractor.py
+- Temp_Test/test_or_publish_and_ie_sync.py
+Reason:
+1. Added `_extract_root_domain` and `_domains_root_match` (`common/cpt_extractor.py`) to verify LinkedIn website/domain ownership strictly at the registrable root-domain level (rejecting blank or mismatched websites).
+2. Updated `_lookup_smcp_sqlite` and added `_lookup_smcp_by_linkedin` and `_extract_rw_fields` so verified matches from `smcp_lookup.sqlite3` and `rw_cache.json` validate the LinkedIn URL and **overwrite** website-scraped `company_name`, `fy`, `logo`, and `address` (`_apply_verified_li_fields`), while mismatched or blank-website LinkedIn entries clear `linkedin`.
+3. Added live Railway Google Sheet submission, `http_429` reopen handling (max 3 retries), unlimited-wait polling until `Ticket == "closed"` (with `.stop_requested` shutdown exit), and `rw_cache.json` persistence on the active `Ops_Railway` spreadsheet (`1JjUuskO6JUDAPace0-58azoGLrMltP1424fEVrAE-zY`, `DataBase` tab), while preserving NIM-QA protection on verified fields and skipping Railway checks for manual IE LinkedIn entries.
+Related tests:
+Temp_Test/test_or_publish_and_ie_sync.py
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-13] Fix Pipeline SS Handoff `pf_for_ie` NameError, Add 5-Min Published Sweep & Backfill
 Files changed:
 - common/pipeline_engine.py

@@ -27,6 +27,7 @@ import logging
 import os
 import re
 import sqlite3
+import time
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -50,6 +51,9 @@ TC_DB_PATH = BASE_DIR / "tc_content.db"
 TC_CACHE_JSON_PATH = BASE_DIR / "tc_content_cache.json"
 
 SMCP_API_URL = "https://platform.tracxn.com/api/4.0/socialmediainternal"
+RAILWAY_SPREADSHEET_ID = os.getenv("RAILWAY_SPREADSHEET_ID", "1JjUuskO6JUDAPace0-58azoGLrMltP1424fEVrAE-zY").strip()
+RAILWAY_SHEET_NAME = os.getenv("RAILWAY_SHEET_NAME", "DataBase").strip()
+_RAILWAY_POLL_INTERVAL_SEC = float(os.getenv("RAILWAY_POLL_INTERVAL_SEC", "10.0"))
 WRITE_EP = "https://platform.tracxn.com/data/entities/2.0/domain-profile"
 COMPANY_EP = "https://platform.tracxn.com/data/entities/2.0/company"
 DOMAINS_EP = "https://platform.tracxn.com/api/2.2/domains"
@@ -88,6 +92,9 @@ _LOGO_PICKS_BY_DOMAIN: Optional[Dict[str, str]] = None
 _RW_CACHE_BY_LINKEDIN: Optional[Dict[str, Dict[str, Any]]] = None
 _CANDIDATE_LI_BY_DOMAIN: Optional[Dict[str, str]] = None
 _TC_JSON_CACHE: Optional[Dict[str, Any]] = None
+_RAILWAY_SUBMITTED: Dict[str, int] = {}
+_RAILWAY_SNAPSHOT: Dict[str, Any] = {"ts": 0.0, "rows": []}
+_RAILWAY_LOCKS_BY_LOOP: Dict[int, Tuple[asyncio.Lock, asyncio.Lock, asyncio.Lock]] = {}
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,10}")
 _PHONE_RE = re.compile(
@@ -137,6 +144,65 @@ def _norm_linkedin_key(url: str) -> str:
     if s.startswith("www."):
         s = s[4:]
     return s
+
+
+_MULTI_PART_TLDS = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au",
+    "co.in", "net.in", "org.in", "firm.in", "gen.in", "ind.in", "ac.in", "edu.in", "gov.in", "res.in",
+    "co.nz", "org.nz", "co.za", "co.jp", "ne.jp", "or.jp", "ac.jp",
+    "com.br", "org.br", "net.br", "com.mx", "com.ar", "com.co",
+    "com.sg", "com.my", "com.hk", "co.kr", "com.tw", "com.cn",
+    "co.id", "co.th", "com.ph", "com.vn", "com.tr", "co.il",
+    "com.pk", "com.bd", "com.eg", "com.sa", "co.ae", "co.ke", "com.ng",
+}
+
+
+def _extract_root_domain(url_or_dom: str) -> str:
+    """Extract normalized registrable root domain from any URL or hostname."""
+    s = str(url_or_dom or "").strip()
+    if not s or s.lower() in ("null", "none", "n/a", "na", "-"):
+        return ""
+    if "://" not in s and "/" in s:
+        s = s.split("/", 1)[0]
+    if "://" in s:
+        try:
+            host = urlparse(s).netloc
+        except Exception:
+            host = s
+    else:
+        host = s
+    host = host.split("@")[-1].split(":")[0].strip().lower().rstrip(".")
+    for prefix in ("www.", "m."):
+        if host.startswith(prefix):
+            host = host[len(prefix):]
+    if not host or "." not in host:
+        return ""
+    parts = [p for p in host.split(".") if p]
+    if len(parts) <= 2:
+        return ".".join(parts)
+    tail2 = ".".join(parts[-2:])
+    if tail2 in _MULTI_PART_TLDS and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def _domains_root_match(target_domain: str, candidate_website: str) -> bool:
+    """Strict registrable root-domain equality check (rejects blank or mismatched websites)."""
+    t = _extract_root_domain(target_domain)
+    c = _extract_root_domain(candidate_website)
+    return bool(t and c and t == c)
+
+
+def _get_railway_locks() -> Tuple[asyncio.Lock, asyncio.Lock, asyncio.Lock]:
+    loop_id = id(asyncio.get_running_loop())
+    locks = _RAILWAY_LOCKS_BY_LOOP.get(loop_id)
+    if locks is None:
+        if len(_RAILWAY_LOCKS_BY_LOOP) > 32:
+            _RAILWAY_LOCKS_BY_LOOP.clear()
+        locks = (asyncio.Lock(), asyncio.Lock(), asyncio.Lock())
+        _RAILWAY_LOCKS_BY_LOOP[loop_id] = locks
+    return locks
 
 
 def _load_json_cache(path: Path) -> Any:
@@ -214,6 +280,56 @@ def _get_rw_cache_by_linkedin() -> Dict[str, Dict[str, Any]]:
     return idx
 
 
+async def _save_rw_cache_entry(linkedin_url: str, entry: Dict[str, Any]) -> None:
+    """Persist a closed Railway scrape result into `rw_cache.json` and in-memory index."""
+    li_k = _norm_linkedin_key(linkedin_url)
+    if not li_k or not isinstance(entry, dict):
+        return
+    idx = _get_rw_cache_by_linkedin()
+    idx[li_k] = entry
+
+    rw_file = Path(RW_CACHE_PATH)
+    cache_key = str(rw_file)
+    _, _, cache_lock = _get_railway_locks()
+    async with cache_lock:
+        raw = _load_json_cache(rw_file)
+        if not isinstance(raw, dict):
+            raw = {}
+        store_key = str(linkedin_url or "").strip() or f"https://www.{li_k}"
+        raw[store_key] = entry
+        _JSON_CACHE[cache_key] = raw
+        try:
+            rw_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_file = rw_file.with_name(f".{rw_file.name}.tmp.{os.getpid()}")
+            tmp_file.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_file, rw_file)
+        except Exception as e:
+            logger.debug(f"Failed saving rw_cache.json entry for {linkedin_url}: {e}")
+
+
+def _extract_rw_fields(domain: str, rec: Dict[str, Any]) -> Tuple[Optional[bool], Dict[str, str]]:
+    """
+    Validate a closed `rw_cache` / Railway record against `domain` root domain.
+    Returns `(True, fields)` on match, `(False, {})` on mismatch/blank website, `(None, {})` if not ready.
+    """
+    if not isinstance(rec, dict):
+        return None, {}
+    ticket = str(rec.get("ticket") or "").strip().lower()
+    if ticket != "closed" or bool(rec.get("is_429")):
+        return None, {}
+    website = str(rec.get("website") or "").strip()
+    if not _domains_root_match(domain, website):
+        return False, {}
+    hq = str(rec.get("location") or rec.get("headquarters") or rec.get("address") or "").strip()
+    cc = str(rec.get("countryCode") or rec.get("country_code") or "").strip()
+    return True, {
+        "company_name": str(rec.get("name") or rec.get("company_name") or "").strip(),
+        "fy": _clean_fy(rec.get("fy") or rec.get("founded_year") or ""),
+        "logo": str(rec.get("logo") or rec.get("logo_url") or "").strip(),
+        "address": _format_hq_country(hq, cc),
+    }
+
+
 def _get_candidate_linkedin_map() -> Dict[str, str]:
     global _CANDIDATE_LI_BY_DOMAIN
     if _CANDIDATE_LI_BY_DOMAIN is not None:
@@ -259,8 +375,28 @@ def _clean_fy(raw_val: Any) -> str:
     return ""
 
 
+def _parse_smcp_row(row: sqlite3.Row) -> Tuple[str, str, Dict[str, str]]:
+    """Return `(row_domain, row_website, normalized_fields)` for a `smcp_lookup` SQLite row."""
+    keys = set(row.keys())
+    row_dom = str(row["domain"] if "domain" in keys else "" or "").strip()
+    row_site = str(row["website"] if "website" in keys else "" or "").strip()
+    hq = str(row["headquarters"] if "headquarters" in keys else (row["address"] if "address" in keys else "") or "").strip()
+    cc = str(row["country_code"] if "country_code" in keys else "" or "").strip()
+    fields = {
+        "company_name": str(row["company_name"] if "company_name" in keys else (row["name"] if "name" in keys else "") or "").strip(),
+        "fy": _clean_fy(row["founded_year"] if "founded_year" in keys else (row["fy"] if "fy" in keys else "")),
+        "logo": str(row["logo_url"] if "logo_url" in keys else (row["logo"] if "logo" in keys else "") or "").strip(),
+        "address": _format_hq_country(hq, cc),
+        "linkedin": str(row["linkedin_url"] if "linkedin_url" in keys else (row["linkedin"] if "linkedin" in keys else "") or "").strip(),
+        "social_media": str(row["social_media"] if "social_media" in keys else "" or "").strip(),
+        "email": str(row["email"] if "email" in keys else "" or "").strip(),
+        "phone": str(row["phone"] if "phone" in keys else "" or "").strip(),
+    }
+    return row_dom, row_site, fields
+
+
 def _lookup_smcp_sqlite(domain: str, db_path: Optional[Path] = None) -> Dict[str, str]:
-    """Query `smcp_lookup.sqlite3` including `headquarters` and `country_code`."""
+    """Query `smcp_lookup.sqlite3` by domain/website with strict root-domain verification."""
     db_file = Path(db_path) if db_path else Path(SMCP_DB_PATH)
     if not db_file.exists():
         return {}
@@ -271,37 +407,64 @@ def _lookup_smcp_sqlite(domain: str, db_path: Optional[Path] = None) -> Dict[str
         conn = sqlite3.connect(str(db_file), timeout=5.0)
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
-        row = None
+        matched_fields: Dict[str, str] = {}
         for cand in (dom, f"www.{dom}"):
             cur.execute("SELECT * FROM lookup WHERE domain = ? LIMIT 1", (cand,))
             row = cur.fetchone()
             if row:
-                break
-        if not row:
-            cur.execute(
-                "SELECT * FROM lookup WHERE website LIKE ? LIMIT 1",
-                (f"%{dom}%",),
-            )
-            row = cur.fetchone()
+                r_dom, r_site, fields = _parse_smcp_row(row)
+                if _domains_root_match(dom, r_site or r_dom):
+                    matched_fields = fields
+                    break
+        if not matched_fields:
+            cur.execute("SELECT * FROM lookup WHERE website LIKE ? LIMIT 10", (f"%{dom}%",))
+            for row in cur.fetchall():
+                r_dom, r_site, fields = _parse_smcp_row(row)
+                if _domains_root_match(dom, r_site or r_dom):
+                    matched_fields = fields
+                    break
         conn.close()
-        if not row:
-            return {}
-        keys = set(row.keys())
-        hq = str(row["headquarters"] if "headquarters" in keys else (row["address"] if "address" in keys else "") or "").strip()
-        cc = str(row["country_code"] if "country_code" in keys else "" or "").strip()
-        return {
-            "company_name": str(row["company_name"] if "company_name" in keys else (row["name"] if "name" in keys else "") or "").strip(),
-            "fy": _clean_fy(row["founded_year"] if "founded_year" in keys else (row["fy"] if "fy" in keys else "")),
-            "logo": str(row["logo_url"] if "logo_url" in keys else (row["logo"] if "logo" in keys else "") or "").strip(),
-            "address": _format_hq_country(hq, cc),
-            "linkedin": str(row["linkedin_url"] if "linkedin_url" in keys else (row["linkedin"] if "linkedin" in keys else "") or "").strip(),
-            "social_media": str(row["social_media"] if "social_media" in keys else "" or "").strip(),
-            "email": str(row["email"] if "email" in keys else "" or "").strip(),
-            "phone": str(row["phone"] if "phone" in keys else "" or "").strip(),
-        }
+        return matched_fields
     except Exception as e:
         logger.debug(f"SQLite smcp_lookup query failed for {domain}: {e}")
         return {}
+
+
+def _lookup_smcp_by_linkedin(
+    linkedin_url: str,
+    domain: str,
+    db_path: Optional[Path] = None,
+) -> Tuple[Optional[bool], Dict[str, str]]:
+    """
+    Look up a LinkedIn company URL in `smcp_lookup.sqlite3` and validate root domain match.
+    Returns `(True, fields)` if root domain matches, `(False, {})` if SQLite assigns it to
+    another domain, or `(None, {})` if absent.
+    """
+    li_k = _norm_linkedin_key(linkedin_url)
+    db_file = Path(db_path) if db_path else Path(SMCP_DB_PATH)
+    if not li_k or not domain or not db_file.exists():
+        return None, {}
+    slug = li_k.split("/")[-1]
+    if not slug:
+        return None, {}
+    try:
+        conn = sqlite3.connect(str(db_file), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM lookup WHERE lower(linkedin_url) LIKE ? LIMIT 20", (f"%{slug}%",))
+        rows = cur.fetchall()
+        conn.close()
+        for row in rows:
+            r_dom, r_site, fields = _parse_smcp_row(row)
+            if _norm_linkedin_key(fields.get("linkedin", "")) != li_k:
+                continue
+            if _domains_root_match(domain, r_site or r_dom):
+                return True, fields
+            return False, {}
+        return None, {}
+    except Exception as e:
+        logger.debug(f"SQLite smcp_by_linkedin failed for {linkedin_url}: {e}")
+        return None, {}
 
 
 def _lookup_tc_content_db(domain: str, db_path: Optional[Path] = None) -> Tuple[str, str]:
@@ -1234,6 +1397,299 @@ def _merge_cdp(target: Dict[str, str], source: Dict[str, Any]) -> None:
                 target[k] = val
 
 
+def _apply_verified_li_fields(
+    target: Dict[str, str],
+    verified_li_fields: Dict[str, str],
+    source: Dict[str, Any],
+    fields: Tuple[str, ...] = ("company_name", "fy", "logo", "address"),
+) -> None:
+    """Overwrite website-scraped CDP fields with verified LinkedIn/DB fields when present."""
+    for k in fields:
+        raw_v = source.get(k)
+        if not raw_v:
+            continue
+        val = str(raw_v).strip()
+        if not val or val.lower() in ("null", "none", "n/a", "na", "-"):
+            continue
+        if k == "fy":
+            val = _clean_fy(val)
+            if not val:
+                continue
+        target[k] = val
+        verified_li_fields[k] = val
+
+
+def _col_num_to_a1(col_1based: int) -> str:
+    n = int(col_1based)
+    out = []
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out.append(chr(65 + rem))
+    return "".join(reversed(out))
+
+
+def _parse_railway_sheet_row(row: List[Any]) -> Dict[str, Any]:
+    def _g(idx_1based: int) -> str:
+        i = idx_1based - 1
+        return str(row[i] if len(row) > i else "").strip()
+
+    status = _g(4)
+    error_col = None
+    for i in range(len(row) - 1, 3, -1):
+        val = str(row[i] or "").strip()
+        if val.lower().startswith("http_"):
+            error_col = i + 1
+            break
+    is_429 = "http_429" in status.lower() or (
+        error_col is not None and "http_429" in str(row[error_col - 1] or "").strip().lower()
+    )
+    return {
+        "domain": _g(1),
+        "linkedin": _g(2),
+        "ticket": _g(3).lower(),
+        "status": status,
+        "name": _g(5),
+        "company_name": _g(5),
+        "location": _g(12),
+        "headquarters": _g(12),
+        "countryCode": _g(13),
+        "fy": _g(14),
+        "website": _g(15),
+        "about": _g(16),
+        "logo": _g(20),
+        "is_429": is_429,
+        "error_col": error_col,
+    }
+
+
+async def _default_open_railway_worksheet():
+    """Open the active Railway LinkedIn `DataBase` worksheet via Google Service Account."""
+    import gspread_asyncio
+    from google.oauth2.service_account import Credentials
+
+    sheet_id = (os.getenv("RAILWAY_SPREADSHEET_ID", "").strip() or RAILWAY_SPREADSHEET_ID)
+    tab_name = (os.getenv("RAILWAY_SHEET_NAME", "").strip() or RAILWAY_SHEET_NAME or "DataBase")
+    if not sheet_id:
+        return None
+    scopes = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
+    for env_var in ("GOOGLE_SERVICE_ACCOUNT_JSON", "GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON"):
+        raw = os.getenv(env_var, "").strip()
+        if not raw:
+            continue
+        try:
+            creds = Credentials.from_service_account_info(json.loads(raw), scopes=scopes)
+            agcm = gspread_asyncio.AsyncioGspreadClientManager(lambda c=creds: c)
+            agc = await agcm.authorize()
+            sh = await agc.open_by_key(sheet_id)
+            return await sh.worksheet(tab_name)
+        except Exception as exc:
+            logger.debug(f"Railway worksheet open via {env_var} failed: {exc}")
+    return None
+
+
+_open_railway_worksheet = _default_open_railway_worksheet
+
+
+async def _rw_get_values(ws: Any, cell_range: Optional[str] = None) -> List[List[Any]]:
+    import inspect
+    if hasattr(ws, "get_values"):
+        res = ws.get_values(cell_range) if cell_range else ws.get_values()
+    elif hasattr(ws, "get_all_values"):
+        res = ws.get_all_values()
+    else:
+        return []
+    return await res if inspect.isawaitable(res) else res
+
+
+def _is_stop_requested() -> bool:
+    stop_env = os.getenv("STOP_FILE", "").strip()
+    if stop_env and os.path.exists(stop_env):
+        return True
+    return any(
+        os.path.exists(p)
+        for p in (
+            BASE_DIR / ".stop_requested",
+            BASE_DIR / "Sheet1" / ".stop_requested",
+        )
+    )
+
+
+async def _validate_and_enrich_linkedin_via_railway(
+    session: Optional[aiohttp.ClientSession],
+    domain: str,
+    linkedin_url: str,
+) -> Tuple[str, Dict[str, str]]:
+    """
+    Validate a LinkedIn company URL against local SQLite/rw_cache first, then live Railway
+    Google Sheet (`DataBase`, unlimited wait until `Ticket == 'closed'`, reopening `http_429`).
+    Returns `("MATCH", fields)`, `("MISMATCH", {})`, or `("SKIPPED", {})`.
+    """
+    dom = _norm_domain(domain)
+    li_raw = str(linkedin_url or "").strip()
+    li_k = _norm_linkedin_key(li_raw)
+    if not dom or not li_k or "linkedin.com/company/" not in li_k:
+        return "SKIPPED", {}
+
+    # 1. Local `rw_cache.json`
+    rw_cached = _get_rw_cache_by_linkedin().get(li_k)
+    if isinstance(rw_cached, dict):
+        matched, rw_fields = _extract_rw_fields(dom, rw_cached)
+        if matched is True:
+            return "MATCH", rw_fields
+        if matched is False:
+            return "MISMATCH", {}
+
+    # 2. Local SQLite (`smcp_lookup.sqlite3`) keyed by LinkedIn URL
+    sql_matched, sql_fields = _lookup_smcp_by_linkedin(li_raw, dom)
+    if sql_matched is True:
+        return "MATCH", sql_fields
+
+    # 3. Live Railway Google Sheet (runs when session is real aiohttp.ClientSession or Railway loader is patched)
+    can_use_live = (
+        _open_railway_worksheet is not _default_open_railway_worksheet
+        or isinstance(session, aiohttp.ClientSession)
+    )
+    if not can_use_live:
+        if sql_matched is False:
+            return "MISMATCH", {}
+        return "SKIPPED", {}
+
+    try:
+        ws = await _open_railway_worksheet()
+    except Exception as exc:
+        logger.warning(f"Railway worksheet open error for {dom}: {exc}")
+        ws = None
+    if ws is None:
+        return "SKIPPED", {}
+
+    write_lock, read_lock, _ = _get_railway_locks()
+    poll_interval = float(globals().get("_RAILWAY_POLL_INTERVAL_SEC", 10.0))
+
+    async def _get_snapshot_rows(force: bool = False) -> List[List[Any]]:
+        async with read_lock:
+            now = time.monotonic()
+            ttl = max(poll_interval * 6.0, 60.0) if poll_interval > 0 else 0.0
+            if not force and _RAILWAY_SNAPSHOT.get("rows") and ttl > 0 and (now - _RAILWAY_SNAPSHOT.get("ts", 0.0)) < ttl:
+                return _RAILWAY_SNAPSHOT["rows"]
+            rows_all = await _rw_get_values(ws, "A:T")
+            _RAILWAY_SNAPSHOT["ts"] = time.monotonic()
+            _RAILWAY_SNAPSHOT["rows"] = rows_all or []
+            return _RAILWAY_SNAPSHOT["rows"]
+
+    row_num: Optional[int] = _RAILWAY_SUBMITTED.get(li_k)
+    existing_parsed: Optional[Dict[str, Any]] = None
+
+    try:
+        rows = await _get_snapshot_rows()
+        for r_idx, r_val in enumerate(rows[1:], start=2):
+            if len(r_val) > 1 and _norm_linkedin_key(r_val[1]) == li_k:
+                row_num = r_idx
+                existing_parsed = _parse_railway_sheet_row(r_val)
+                break
+
+        if existing_parsed and existing_parsed["ticket"] == "closed" and not existing_parsed["is_429"]:
+            cache_entry = {
+                "ticket": "closed",
+                "name": existing_parsed["company_name"],
+                "website": existing_parsed["website"],
+                "fy": existing_parsed["fy"],
+                "location": existing_parsed["location"],
+                "countryCode": existing_parsed["countryCode"],
+                "logo": existing_parsed["logo"],
+            }
+            await _save_rw_cache_entry(li_raw, cache_entry)
+            matched, rw_fields = _extract_rw_fields(dom, cache_entry)
+            return ("MATCH", rw_fields) if matched else ("MISMATCH", {})
+
+        if row_num is None:
+            async with write_lock:
+                # Re-check after acquiring write lock in case a sibling coroutine just submitted this li_k
+                if li_k in _RAILWAY_SUBMITTED:
+                    row_num = _RAILWAY_SUBMITTED[li_k]
+                else:
+                    res = await ws.append_row([dom, li_raw, "open"], value_input_option="RAW")
+                    upd_range = str(((res or {}).get("updates") or {}).get("updatedRange") or "")
+                    m_r = re.search(r"![A-Z]+(\d+)", upd_range)
+                    if m_r:
+                        row_num = int(m_r.group(1))
+                    else:
+                        fresh = await _get_snapshot_rows(force=True)
+                        for r_idx in range(len(fresh), 1, -1):
+                            rv = fresh[r_idx - 1]
+                            if len(rv) > 1 and _norm_linkedin_key(rv[1]) == li_k:
+                                row_num = r_idx
+                                break
+                    if row_num is not None:
+                        _RAILWAY_SUBMITTED[li_k] = row_num
+                        _RAILWAY_SNAPSHOT["ts"] = 0.0
+
+        if row_num is None:
+            return "SKIPPED", {}
+
+        reopen_attempts = 0
+        max_429_retries = 3
+        while not _is_stop_requested():
+            if poll_interval > 0:
+                await asyncio.sleep(poll_interval)
+            try:
+                slice_rows = await _rw_get_values(ws, f"A{row_num}:T{row_num}")
+                row_data = slice_rows[0] if (slice_rows and len(slice_rows) > 0 and isinstance(slice_rows[0], list)) else []
+                if len(slice_rows) >= row_num and row_data and _norm_linkedin_key(row_data[1] if len(row_data) > 1 else "") != li_k:
+                    # Fallback if mocked ws.get_values() returned full sheet regardless of range argument
+                    row_data = slice_rows[row_num - 1]
+            except asyncio.CancelledError:
+                raise
+            except Exception as poll_err:
+                logger.debug(f"Railway poll error for {dom} row {row_num}: {poll_err}")
+                continue
+
+            if not row_data:
+                continue
+            parsed = _parse_railway_sheet_row(row_data)
+            if parsed["ticket"] != "closed":
+                continue
+
+            if parsed["is_429"] and reopen_attempts < max_429_retries:
+                reopen_attempts += 1
+                logger.info(f"Railway {dom} row {row_num} hit http_429; reopening (attempt {reopen_attempts}/{max_429_retries})")
+                reopen_reqs = [{"range": f"C{row_num}:D{row_num}", "values": [["open", ""]]}]
+                err_c = parsed.get("error_col")
+                if err_c and err_c > 4:
+                    col_l = _col_num_to_a1(err_c)
+                    reopen_reqs.append({"range": f"{col_l}{row_num}:{col_l}{row_num}", "values": [[""]]})
+                try:
+                    await ws.batch_update(reopen_reqs, value_input_option="RAW")
+                except Exception as re_err:
+                    logger.warning(f"Railway reopen error for {dom} row {row_num}: {re_err}")
+                continue
+
+            if parsed["is_429"]:
+                logger.warning(f"Railway {dom} row {row_num} exhausted http_429 retries; treating LinkedIn as unverified.")
+                return "MISMATCH", {}
+
+            cache_entry = {
+                "ticket": "closed",
+                "name": parsed["company_name"],
+                "website": parsed["website"],
+                "fy": parsed["fy"],
+                "location": parsed["location"],
+                "countryCode": parsed["countryCode"],
+                "logo": parsed["logo"],
+            }
+            await _save_rw_cache_entry(li_raw, cache_entry)
+            matched, rw_fields = _extract_rw_fields(dom, cache_entry)
+            if matched:
+                logger.info(f"Railway verified LinkedIn {li_raw} for {dom} (website={parsed['website']!r}).")
+                return "MATCH", rw_fields
+            logger.info(f"Railway rejected LinkedIn {li_raw} for {dom} (website={parsed['website']!r} mismatch/blank).")
+            return "MISMATCH", {}
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(f"Railway validation error for {dom}: {exc}")
+    return "SKIPPED", {}
+
+
 def compute_cdp_needs_manual(cdp_data: Dict[str, Any]) -> bool:
     """
     Company Data Points manual curation gate:
@@ -1272,6 +1728,22 @@ async def extract_company_data_points(
     dom = _norm_domain(domain)
     if not dom:
         return result
+
+    verified_li_fields: Dict[str, str] = {}
+    validated_li_keys: set = set()
+
+    async def _run_linkedin_validation_pass() -> None:
+        cur_li = str(result.get("linkedin") or "").strip()
+        cur_key = _norm_linkedin_key(cur_li)
+        if not cur_key or cur_key in validated_li_keys:
+            return
+        validated_li_keys.add(cur_key)
+        st, rw_fields = await _validate_and_enrich_linkedin_via_railway(session, dom, cur_li)
+        if st == "MISMATCH":
+            result["linkedin"] = ""
+        elif st == "MATCH":
+            verified_li_fields["linkedin"] = cur_li
+            _apply_verified_li_fields(result, verified_li_fields, rw_fields)
 
     # 1. Local SQLite (`smcp_lookup.sqlite3`)
     _merge_cdp(result, _lookup_smcp_sqlite(dom))
@@ -1332,18 +1804,10 @@ async def extract_company_data_points(
         smcp_live = await _lookup_tracxn_smcp_api(session, dom, tr_client=tr_client)
         _merge_cdp(result, smcp_live)
 
-    # 7. Enrich missing core fields via `rw_cache.json` keyed by LinkedIn URL
-    if result["linkedin"]:
-        rw_rec = _get_rw_cache_by_linkedin().get(_norm_linkedin_key(result["linkedin"]))
-        if isinstance(rw_rec, dict):
-            _merge_cdp(result, {
-                "company_name": rw_rec.get("name") or rw_rec.get("company_name") or "",
-                "fy": _clean_fy(rw_rec.get("fy") or rw_rec.get("founded_year") or ""),
-                "logo": rw_rec.get("logo") or rw_rec.get("logo_url") or "",
-                "address": rw_rec.get("location") or rw_rec.get("address") or "",
-            })
+    # 7. Validate LinkedIn via `rw_cache.json` / `smcp_lookup.sqlite3` / Railway Sheet; overwrite website fields on match
+    await _run_linkedin_validation_pass()
 
-    # 8. Optional Serper search for missing LinkedIn
+    # 8. Optional Serper search for missing/rejected LinkedIn
     if not result["linkedin"] and session is not None:
         serper_li = await _lookup_serper_linkedin(session, dom, result["company_name"])
         if serper_li:
@@ -1384,6 +1848,9 @@ async def extract_company_data_points(
             except Exception:
                 pass
 
+    # 10b. Validate any newly discovered LinkedIn URL (from Serper / CompanyEnrich / NIM)
+    await _run_linkedin_validation_pass()
+
     # Final normalization & quality gates (ported from cpt_pipeline_new + Logo/Phone rules)
     if result["company_name"]:
         cleaned_cn = rule_clean_company_name(result["company_name"], dom)
@@ -1397,7 +1864,9 @@ async def extract_company_data_points(
 
     # 11. Strict LLM Verification & Format Enforcement Gate (NVIDIA_KEY_1..27)
     has_scraped_context = bool((llm_input and len(llm_input.strip()) >= 50) or (effective_html and len(effective_html.strip()) >= 50))
+    nim_qa_ran = False
     if session is not None and any(result.values()) and has_scraped_context:
+        nim_qa_ran = True
         result = await _verify_and_correct_cdp_with_nim(
             session,
             dom,
@@ -1405,6 +1874,25 @@ async def extract_company_data_points(
             llm_input,
             raw_html=effective_html,
         )
+
+    # Preserve LinkedIn/DB-verified fields against NIM QA clearing (while keeping NIM's clean address if non-empty)
+    if verified_li_fields:
+        if verified_li_fields.get("linkedin"):
+            result["linkedin"] = verified_li_fields["linkedin"]
+        if verified_li_fields.get("company_name"):
+            cn_ver = rule_clean_company_name(verified_li_fields["company_name"], dom)
+            result["company_name"] = cn_ver if (cn_ver and not _is_garbage_title(cn_ver)) else verified_li_fields["company_name"]
+        if verified_li_fields.get("fy"):
+            result["fy"] = extract_year(verified_li_fields["fy"]) or verified_li_fields["fy"]
+        if verified_li_fields.get("logo"):
+            result["logo"] = _normalize_logo_url(verified_li_fields["logo"], dom) or verified_li_fields["logo"]
+        if verified_li_fields.get("address") and not result.get("address"):
+            result["address"] = verified_li_fields["address"]
+
+    if (not nim_qa_ran or not result.get("address")) and result.get("address") and session is not None and _needs_address_prompt_formatting(result["address"]):
+        fmt_addr, _ = await format_ie_address_and_phone(session, domain=dom, address=result["address"])
+        if fmt_addr:
+            result["address"] = fmt_addr
 
     # 12. Deterministic post-QA enforcement: absolute reachable Logo URL & E.164 Phone
     if result["logo"]:
