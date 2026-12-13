@@ -1,6 +1,19 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-13] Fix Pipeline SS Handoff `pf_for_ie` NameError, Add 5-Min Published Sweep & Backfill
+Files changed:
+- common/pipeline_engine.py
+- common/ie_router.py
+- Temp_Test/test_or_publish_and_ie_sync.py
+Reason:
+1. Added `_flush_and_handoff_published` in `common/pipeline_engine.py` removing the broken undefined `pf_for_ie` reference (which raised `NameError` at the end of every automated pipeline run), flushing buffered Console writes, reading `pf_final`, and pushing `Published` rows via `push_published_domains_to_ss(..., agc=client)` for both `full` and `phase4` modes.
+2. Added a zero-extra-read 5-minute SS Handoff reconciliation sweep inside `dispatch_pending_ie_from_main_sheet` (`common/ie_router.py`) so any `Published` Main `Console` rows missed by a crash or restart are automatically synced into SS Handoff (`gid=1080813081`, deduplicated).
+3. Backfilled all 5 missing auto-published domains (`keydoro.com`, `hamsteraircon.in`, `sharh.ae`, `ismtparts.com`, `goldook.com`) into SS Handoff (`OR`, `gid=1080813081`).
+Related tests:
+Temp_Test/test_or_publish_and_ie_sync.py
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-13] Format IE Address & Phone via NIM Prompt Before Sheet Writeback and Tracxn Lookup
 Files changed:
 - common/cpt_extractor.py

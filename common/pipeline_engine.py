@@ -7532,6 +7532,30 @@ def task():
         logging.error(f"Scheduled task error: {e}")
 
 
+async def _flush_and_handoff_published(
+    client: Any,
+    sheet_id: str,
+    worksheet_name: str,
+    start_row: int,
+    run_ss_handoff: bool = True,
+) -> List[List[Any]]:
+    """Flush pending buffered writes, reload Console rows, and push Published rows to SS Handoff."""
+    await flush_stream_write_buffer(sheet_id, worksheet_name)
+    pf_rows = await read_sheet_data(client, sheet_id, worksheet_name, start_row=start_row)
+    if run_ss_handoff and pf_rows:
+        try:
+            from common.ss_handoff import (
+                extract_published_records_from_main_rows,
+                push_published_domains_to_ss,
+            )
+            pub_recs = extract_published_records_from_main_rows(pf_rows)
+            if pub_recs:
+                await push_published_domains_to_ss(pub_recs, agc=client)
+        except Exception as ss_err:
+            logging.warning(f"SS Handoff push error: {ss_err}")
+    return pf_rows
+
+
 async def _run_pipeline_core(start_row: int = None, mode: str = None, sheet_id: str = None):
     try:
         start_row_arg = start_row if start_row is not None else (int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 3)
@@ -7761,28 +7785,17 @@ async def _run_pipeline_core(start_row: int = None, mode: str = None, sheet_id: 
 
             await asyncio.sleep(5)
 
-        # Flush final buffered sheet writes and push completed rows to SS Handoff
+        # Flush final buffered sheet writes, push Published rows to SS Handoff,
+        # and compute Dynamic Completion Metrics (38-col Console schema)
         # (IE Manual Curation dispatch runs independently every 5m in run_ie_clear_time_monitor)
-        if mode_arg == "full" and not os.path.exists(STOP_FILE):
-            try:
-                await flush_stream_write_buffer(active_sheet_id, CF_EXTRACTING_SHEET_NAME)
-                try:
-                    from common.ss_handoff import (
-                        extract_published_records_from_main_rows,
-                        push_published_domains_to_ss,
-                    )
-                    pub_recs = extract_published_records_from_main_rows(pf_for_ie)
-                    if pub_recs:
-                        await push_published_domains_to_ss(pub_recs)
-                except Exception as ss_err:
-                    logging.warning(f"SS Handoff push error: {ss_err}")
-            except Exception as ie_err:
-                logging.error(f"Error during IE manual curation dispatch: {ie_err}")
-
-        # Dynamic Completion Metric Calculation (38-col Console schema)
         try:
-            await flush_stream_write_buffer(active_sheet_id, CF_EXTRACTING_SHEET_NAME)
-            pf_final = await read_sheet_data(client, active_sheet_id, CF_EXTRACTING_SHEET_NAME, start_row=start_row_arg)
+            pf_final = await _flush_and_handoff_published(
+                client,
+                active_sheet_id,
+                CF_EXTRACTING_SHEET_NAME,
+                start_row_arg,
+                run_ss_handoff=(mode_arg in ("full", "phase4") and not os.path.exists(STOP_FILE)),
+            )
             fin_tc_scraped = sum(1 for r in pf_final if len(r) > 8 and safe_str(r[8]).strip().upper() in ("DONE", "SUCCESS"))
             fin_tc_failed = sum(1 for r in pf_final if len(r) > 8 and safe_str(r[8]).strip().upper() == "FAILED")
             fin_tc = min(len(pf_final), fin_tc_scraped + fin_tc_failed)

@@ -988,6 +988,15 @@ async def dispatch_pending_ie_from_main_sheet(
         ws = await sh.worksheet(MAIN_CONSOLE_TAB_NAME)
         all_rows = await _ws_get_all_values(ws)
 
+        # Self-healing 5-min sweep: push any Published Console rows not yet in Other ODs (deduplicated)
+        try:
+            from common.ss_handoff import extract_published_records_from_main_rows, push_published_domains_to_ss
+            pub_recs = extract_published_records_from_main_rows(all_rows[max(start_row - 1, 0):])
+            if pub_recs:
+                await push_published_domains_to_ss(pub_recs, agc=agc)
+        except Exception as ss_err:
+            logging.warning(f"IE Dispatch Monitor: SS handoff sweep error: {ss_err}")
+
         curation_candidates: List[Dict[str, str]] = []
         rec_by_domain: Dict[str, Dict[str, str]] = {}
         row_meta_by_domain: Dict[str, Dict[str, Any]] = {}
