@@ -950,6 +950,7 @@ async def sync_completed_ie_rows_to_main_sheet(
             if movements_complete and cdp_complete and cpt_publish_verified:
                 updates.append({"range": f"AJ{m_rnum}", "values": [["Published"]]})
                 updates.append({"range": f"AK{m_rnum}:AL{m_rnum}", "values": [["", ""]]})
+                updates.append({"range": f"AM{m_rnum}:AN{m_rnum}", "values": [["", ""]]})
                 if not _clean(m_row[5]):
                     updates.append({"range": f"F{m_rnum}", "values": [[get_ist_now_str()]]})
                 newly_published_records.append({
@@ -1120,6 +1121,7 @@ async def dispatch_pending_ie_from_main_sheet(
                                 pre_updates.append({"range": f"AB{idx}:AI{idx}", "values": [[rec[k] for k in cdp_keys_8]]})
                                 pre_updates.append({"range": f"AJ{idx}", "values": [["Published"]]})
                                 pre_updates.append({"range": f"AK{idx}:AL{idx}", "values": [["", ""]]})
+                                pre_updates.append({"range": f"AM{idx}:AN{idx}", "values": [["", ""]]})
                                 if not _clean(row[5] if len(row) > 5 else ""):
                                     pre_updates.append({"range": f"F{idx}", "values": [[get_ist_now_str()]]})
                                 pre_published_records.append({

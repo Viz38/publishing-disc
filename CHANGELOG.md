@@ -1,6 +1,17 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-13] Clear Main Console AM:AN Upon Published & Clean Unneeded AN Cells
+Files changed:
+- common/ie_router.py
+- Temp_Test/test_or_publish_and_ie_sync.py
+Reason:
+1. Updated `sync_completed_ie_rows_to_main_sheet` and `dispatch_pending_ie_from_main_sheet` (`common/ie_router.py`) to clear `AM:AN` alongside `AK:AL` when a domain transitions to `Published`.
+2. Cleared stale `Col AN` (`Salanki Madhuri (IE)`) on Main Console Rows 5 (`cactuses.in`), 9 (`internslaunch.com`), and 11 (`bountigig.com`) where CDP assignment is no longer needed.
+Related tests:
+Temp_Test/test_or_publish_and_ie_sync.py
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-13] Canonicalize Regional LinkedIn Subdomains & Preserve AK on Publish Failure
 Files changed:
 - common/cpt_extractor.py
