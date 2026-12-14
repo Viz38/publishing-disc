@@ -756,8 +756,8 @@ async def _sync_rejected_ie_rows_to_main_sheet(
     main_sheet_id: str = "",
 ) -> int:
     """
-    Mark manager-rejected domains as Col AJ='Rejected', clear Col AK:AN, stamp Col F,
-    and snooze them in Tracxn for 180 days with any manager Col X comment.
+    Mark manager-rejected domains as Col AJ='Rejected' (preserving Col AK:AN audit
+    history), stamp Col F, and snooze them in Tracxn for 180 days with any manager Col X comment.
     Accepts domain strings or full IE Console row sequences.
     """
     rejected_meta: Dict[str, Dict[str, str]] = {}
@@ -792,7 +792,6 @@ async def _sync_rejected_ie_rows_to_main_sheet(
         if prof_id:
             snooze_targets.append((dk, prof_id, comment_text))
         updates.append({"range": f"AJ{r_i}", "values": [["Rejected"]]})
-        updates.append({"range": f"AK{r_i}:AN{r_i}", "values": [["", "", "", ""]]})
         if not _clean(mr[5] if len(mr) > 5 else ""):
             updates.append({"range": f"F{r_i}", "values": [[now_ist]]})
         cnt += 1
@@ -1098,6 +1097,8 @@ async def sync_completed_ie_rows_to_main_sheet(
                 continue
             m_rnum, raw_m_row = domain_to_row[dom]
             m_row = (list(raw_m_row) + [""] * 41)[:41]
+            if _clean(m_row[35]).lower() == "rejected":
+                continue
             orig_m_row = list(m_row)
             u_val = _clean(ie_row[20] if len(ie_row) > 20 else "").lower()
             v_val = _clean(ie_row[21] if len(ie_row) > 21 else "").lower()
@@ -1347,16 +1348,15 @@ async def sync_completed_ie_rows_to_main_sheet(
                 cdp_gate_ok = cdp_complete and (cpt_write_verified if movements_complete else True)
                 validation_out[dom] = (curation_data_complete, cdp_gate_ok)
 
-            # Direct Publish for Type C; Ready-to-Pub gate for Type A/B
+            # Direct Publish for Type C; Ready-to-Pub gate for Type A/B (preserve AK:AN & never overwrite Rejected)
             if movements_complete and cdp_complete and cpt_write_verified:
-                if is_type_c_direct or _clean(m_row[35]).lower() == "published":
-                    updates.append({"range": f"AJ{m_rnum}", "values": [["Published"]]})
-                    if not _clean(m_row[5]):
-                        updates.append({"range": f"F{m_rnum}", "values": [[get_ist_now_str()]]})
-                else:
-                    updates.append({"range": f"AJ{m_rnum}", "values": [["Ready to Pub"]]})
-                updates.append({"range": f"AK{m_rnum}:AL{m_rnum}", "values": [["", ""]]})
-                updates.append({"range": f"AM{m_rnum}:AN{m_rnum}", "values": [["", ""]]})
+                if _clean(m_row[35]).lower() != "rejected":
+                    if is_type_c_direct or _clean(m_row[35]).lower() == "published":
+                        updates.append({"range": f"AJ{m_rnum}", "values": [["Published"]]})
+                        if not _clean(m_row[5]):
+                            updates.append({"range": f"F{m_rnum}", "values": [[get_ist_now_str()]]})
+                    else:
+                        updates.append({"range": f"AJ{m_rnum}", "values": [["Ready to Pub"]]})
                 newly_published_records.append({
                     "ticket_id": _clean(m_row[0]),
                     "domain": _clean(m_row[1]) or dom,
@@ -1541,8 +1541,6 @@ async def dispatch_pending_ie_from_main_sheet(
                             if cpt_out.get("ok") and cpt_status_note in ("UPDATED", "PUBLISHED", "ALREADY_PUBLISHED"):
                                 pre_updates.append({"range": f"AB{idx}:AI{idx}", "values": [[rec[k] for k in cdp_keys_8]]})
                                 pre_updates.append({"range": f"AJ{idx}", "values": [["Published" if is_tc_rw else "Ready to Pub"]]})
-                                pre_updates.append({"range": f"AK{idx}:AL{idx}", "values": [["", ""]]})
-                                pre_updates.append({"range": f"AM{idx}:AN{idx}", "values": [["", ""]]})
                                 if is_tc_rw and not _clean(row[5] if len(row) > 5 else ""):
                                     pre_updates.append({"range": f"F{idx}", "values": [[get_ist_now_str()]]})
                                 pre_published_records.append({
@@ -1918,8 +1916,8 @@ async def sync_ss_completed_and_publish(
                 )
                 cpt_st = str(cpt_out.get("status") or "")
                 if cpt_out.get("ok") and cpt_st in ("PUBLISHED", "ALREADY_PUBLISHED"):
-                    updates.append({"range": f"AJ{r_idx}", "values": [["Published"]]})
-                    updates.append({"range": f"AK{r_idx}:AN{r_idx}", "values": [["", "", "", ""]]})
+                    if _clean(padded[35]).lower() != "rejected":
+                        updates.append({"range": f"AJ{r_idx}", "values": [["Published"]]})
                     if not _clean(padded[5]):
                         updates.append({"range": f"F{r_idx}", "values": [[now_ist]]})
                     published_count += 1

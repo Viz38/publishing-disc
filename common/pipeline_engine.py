@@ -5345,6 +5345,8 @@ async def Integrated_Process_domain(
 ):
     async with semaphore:
         try:
+            orig_ak = safe_str(rowData[36] if len(rowData) > 36 else "").strip()
+            orig_al = safe_str(rowData[37] if len(rowData) > 37 else "").strip()
             orig_am = safe_str(rowData[38] if len(rowData) > 38 else "").strip()
             orig_an = safe_str(rowData[39] if len(rowData) > 39 else "").strip()
             orig_ao = safe_str(rowData[40] if len(rowData) > 40 else "").strip()
@@ -5871,7 +5873,11 @@ async def Integrated_Process_domain(
             else:
                 curation_type_val = ""
 
-            if manual_needed or cdp_manual_needed:
+            if existing_pub_status.lower() == "rejected":
+                published_status = existing_pub_status
+                curation_type_val = orig_ak
+                manual_work_val = orig_al
+            elif manual_needed or cdp_manual_needed:
                 published_status = existing_pub_status if existing_pub_status.lower() not in ("published", "ready to pub") else ""
                 if (not manual_needed) and cdp_manual_needed and orig_an:
                     manual_work_val = "Assigned"
@@ -5894,16 +5900,20 @@ async def Integrated_Process_domain(
                         if existing_pub_status
                         else ("Completed" if both_movements_done else "")
                     )
-                manual_work_val = ""
+                if published_status in ("Published", "Ready to Pub", "Rejected"):
+                    curation_type_val = orig_ak
+                    manual_work_val = orig_al
+                else:
+                    manual_work_val = ""
 
-            if published_status in ("Published", "Ready to Pub"):
-                am_an_update = ["", ""]
+            if published_status in ("Published", "Ready to Pub", "Rejected"):
+                am_an_update = [orig_am, orig_an]
                 sync_cdp_ie = False
             elif (not manual_needed) and cdp_manual_needed and orig_an:
-                am_an_update = ["", orig_an]
+                am_an_update = [orig_am, orig_an]
                 sync_cdp_ie = True
             elif manual_needed:
-                am_an_update = ["", orig_an]
+                am_an_update = [orig_am, orig_an]
                 sync_cdp_ie = False
             else:
                 am_an_update = [orig_am, orig_an]
@@ -6004,9 +6014,7 @@ async def Integrated_Process_domain(
 
             if write_to_sheet and full_write_row:
                 await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [full_write_row], row, write_start_col)
-                if published_status in ("Published", "Ready to Pub"):
-                    await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [["", ""]], row, 39)
-                elif am_an_update[0] != orig_am:
+                if am_an_update[0] != orig_am:
                     await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [[am_an_update[0]]], row, 39)
 
             updated_row_38 = (list(rowData[:4]) + list(full_write_row))[:38]
@@ -7295,9 +7303,7 @@ async def Integrated_Extract_domains(
                                 am_an_upd = full_res.get("am_an_update")
                                 orig_am_an = [full_res.get("orig_am", ""), full_res.get("orig_an", "")]
                                 if isinstance(am_an_upd, list) and len(am_an_upd) == 2:
-                                    if am_an_upd == ["", ""] and orig_am_an != ["", ""]:
-                                        await sheet_write_queue.put((row_number, 39, ["", ""]))
-                                    elif am_an_upd[0] != orig_am_an[0]:
+                                    if am_an_upd[0] != orig_am_an[0]:
                                         await sheet_write_queue.put((row_number, 39, [am_an_upd[0]]))
                                 if full_res.get("sync_cdp_ie") and full_res.get("cdp_ie_payload"):
                                     cdp_ie_sync_map[domain.strip().lower()] = full_res["cdp_ie_payload"]

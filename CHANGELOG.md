@@ -1,6 +1,24 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-14] Preserve 'Rejected' Status & Keep Col AK:AN Audit History Intact
+Files changed:
+- common/ie_router.py
+- common/pipeline_engine.py
+- Temp_Test/restore_main_ak_an.py
+- Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+- Temp_Test/test_or_publish_and_ie_sync.py
+Reason:
+1. Stopped clearing `Col AK:AN` (`Curation Type`, `Manual Work`, `Curation IE`, `CDP IE`) when domains become `Rejected`, `Ready to Pub`, or `Published` across `common/ie_router.py` (`_sync_rejected_ie_rows_to_main_sheet`, `sync_completed_ie_rows_to_main_sheet`, `dispatch_pending_ie_from_main_sheet` Railway pre-check, `sync_ss_completed_and_publish`) and `common/pipeline_engine.py` (`Integrated_Process_domain`, sheet writeback queue).
+2. Protected `Col AJ == 'Rejected'` rows from ever being overwritten to `Ready to Pub` or `Published` in `sync_completed_ie_rows_to_main_sheet`, `sync_ss_completed_and_publish`, and `Integrated_Process_domain`.
+3. Created and ran `Temp_Test/restore_main_ak_an.py --apply`, applying 257 cell restorations across 86 matched Main Console rows (including all 79 `Rejected` rows) from the 15 live Col O IE/Manager sheets without altering existing hyperlink formulas.
+Related tests:
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+Temp_Test/test_or_publish_and_ie_sync.py
+Temp_Test/test_domain_creator.py
+Temp_Test/test_ie_cell_fill_marker.py
+Temp_Test/test_feed_retry_and_cleanup.py
+
 ## [2026-12-14] Resolve Clean Target Website Domain for `.vdtrxn` Virtual Domains
 Files changed:
 - common/domain_creator.py
