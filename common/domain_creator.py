@@ -607,3 +607,106 @@ async def ensure_domains_on_tracxn_async(
         token=token,
         key_manager=key_manager,
     )
+
+
+def _extract_clean_target_domain(urls: Iterable[Any]) -> str:
+    """Return the first normalized, non-`.vdtrxn` domain stripped of path/query/port."""
+    for raw in urls:
+        cleaned = normalize_domain(raw)
+        if cleaned and not cleaned.endswith(".vdtrxn") and is_valid_domain(cleaned):
+            return cleaned
+    return ""
+
+
+async def resolve_virtual_domain_target_domain_async(
+    domain: str,
+    *,
+    domain_profile_id: str = "",
+    session: Any = None,
+    token: Optional[str] = None,
+    key_manager: Any = None,
+) -> str:
+    """
+    Resolve and clean (host-only, no path/query) the real website domain stored
+    on Tracxn for a `.vdtrxn` virtual domain. Checks `POST /api/4.0/companies`
+    (`website[].url`, prioritizing `isPrimary == 'Yes'`) and falls back to
+    `POST /api/2.2/domains` (`virtualDomainSources.web[].url`).
+    """
+    dom_norm = normalize_domain(domain)
+    dp_clean = str(domain_profile_id or "").strip()
+    if not dom_norm and not dp_clean:
+        return ""
+
+    km, static_tok = _resolve_token_source(token, key_manager)
+    tok = (km.get_next_token() if km else static_tok) or ""
+    if not tok or session is None:
+        return ""
+
+    hdrs = _build_headers(tok)
+
+    async def _post_json(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            async with session.post(url, json=payload, headers=hdrs, timeout=12, ssl=False) as resp:
+                if resp.status != 200:
+                    return {}
+                data = await resp.json()
+                return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    # 1. Check /api/4.0/companies `website` list (prefer isPrimary == 'Yes')
+    c40_filter: Dict[str, Any] = {"id": [dp_clean]} if dp_clean else {"domain": [dom_norm]}
+    c40_data = await _post_json(
+        COMPANIES_V4_API_URL,
+        {"dataset": "internal", "filter": c40_filter, "from": 0, "size": 2},
+    )
+    c40_recs = c40_data.get("result") or []
+    if (not c40_recs) and dp_clean and dom_norm:
+        c40_data = await _post_json(
+            COMPANIES_V4_API_URL,
+            {"dataset": "internal", "filter": {"domain": [dom_norm]}, "from": 0, "size": 2},
+        )
+        c40_recs = c40_data.get("result") or []
+
+    if c40_recs and isinstance(c40_recs[0], dict):
+        sites = c40_recs[0].get("website") or []
+        if isinstance(sites, list):
+            primary_urls = [
+                w.get("url")
+                for w in sites
+                if isinstance(w, dict) and w.get("url") and str(w.get("isPrimary") or "").strip().lower() == "yes"
+            ]
+            other_urls = [
+                w.get("url")
+                for w in sites
+                if isinstance(w, dict) and w.get("url")
+            ]
+            cleaned = _extract_clean_target_domain(primary_urls + other_urls)
+            if cleaned:
+                return cleaned
+
+    # 2. Fall back to /api/2.2/domains `virtualDomainSources.web`
+    d22_filter: Dict[str, Any] = {"domain": [dom_norm]} if dom_norm else {"id": [dp_clean]}
+    d22_data = await _post_json(
+        DOMAINS_API_URL,
+        {"dataset": "internal", "filter": d22_filter, "from": 0, "size": 2},
+    )
+    d22_recs = d22_data.get("result") or []
+    if (not d22_recs) and dp_clean and dom_norm:
+        d22_data = await _post_json(
+            DOMAINS_API_URL,
+            {"dataset": "internal", "filter": {"id": [dp_clean]}, "from": 0, "size": 2},
+        )
+        d22_recs = d22_data.get("result") or []
+
+    if d22_recs and isinstance(d22_recs[0], dict):
+        vd_src = d22_recs[0].get("virtualDomainSources") or {}
+        web_list = vd_src.get("web") if isinstance(vd_src, dict) else []
+        if isinstance(web_list, list):
+            cleaned = _extract_clean_target_domain(
+                w.get("url") for w in web_list if isinstance(w, dict) and w.get("url")
+            )
+            if cleaned:
+                return cleaned
+
+    return ""

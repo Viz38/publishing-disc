@@ -1,6 +1,21 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-14] Resolve Clean Target Website Domain for `.vdtrxn` Virtual Domains
+Files changed:
+- common/domain_creator.py
+- common/pipeline_engine.py
+- Temp_Test/test_domain_creator.py
+Reason:
+1. Added `resolve_virtual_domain_target_domain_async` in `common/domain_creator.py` to fetch a virtual domain's stored URL from `POST /api/4.0/companies` (`website[].url`, prioritizing `isPrimary == 'Yes'`) with fallback to `POST /api/2.2/domains` (`virtualDomainSources.web[].url`), cleaning/normalizing it to host-only domain (stripping paths, query params, protocol, and `www.`).
+2. Added `_resolve_scrape_domain_for_row` in `common/pipeline_engine.py` and wired it into `Integrated_Process_domain` (pre-HTML cleaning, `WaterfallScraper.scrape_domain_with_html`, `extract_company_data_points`, and failed-stage CDP fallback) so `.vdtrxn` rows scrape and curate against their clean target domain instead of failing DNS on `.vdtrxn` (no backfill needed for already processed rows).
+Related tests:
+Temp_Test/test_domain_creator.py
+Temp_Test/test_ie_cell_fill_marker.py
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+Temp_Test/test_feed_retry_and_cleanup.py
+Temp_Test/test_or_publish_and_ie_sync.py
+
 ## [2026-12-14] Auto-Create Missing Single-Dot & Double-Dot (Virtual) Domains on Tracxn
 Files changed:
 - common/domain_creator.py

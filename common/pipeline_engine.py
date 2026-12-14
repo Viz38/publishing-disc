@@ -3266,6 +3266,39 @@ async def _is_virtual_domain_profile(
         return False
 
 
+async def _resolve_scrape_domain_for_row(
+    domain: str,
+    domain_profile_id: str = "",
+    *,
+    session: Optional[aiohttp.ClientSession] = None,
+    token: Optional[str] = None,
+) -> str:
+    """
+    For `.vdtrxn` virtual domains, look up and clean the associated real URL (host-only)
+    from Tracxn so scraping and curation run against that domain instead of `.vdtrxn`.
+    Returns non-`.vdtrxn` domains unchanged.
+    """
+    dom_clean = safe_str(domain).strip()
+    if not dom_clean.lower().endswith(".vdtrxn"):
+        return dom_clean
+    if session is None:
+        return dom_clean
+    try:
+        from common.domain_creator import resolve_virtual_domain_target_domain_async
+        tok = await _resolve_tracxn_async_token(token)
+        km = globals().get("TRACXN_KEY_MANAGER")
+        target = await resolve_virtual_domain_target_domain_async(
+            dom_clean,
+            domain_profile_id=safe_str(domain_profile_id).strip(),
+            session=session,
+            token=tok,
+            key_manager=km,
+        )
+        return target or dom_clean
+    except Exception:
+        return dom_clean
+
+
 async def resolve_missing_domain_profile_ids_before_run(
     client_or_agc: Any,
     sheet_id: str,
@@ -5358,6 +5391,15 @@ async def Integrated_Process_domain(
 
             rec_cache = LOCAL_CACHE.get_record(domain) if "LOCAL_CACHE" in globals() else None
             cached_soup = rec_cache.get("scrappingBeautySoup", "") if isinstance(rec_cache, dict) else ""
+            row_dp_id = safe_str(rowData[2] if len(rowData) > 2 else "").strip()
+            scrape_target_domain = domain
+            if domain.lower().endswith(".vdtrxn"):
+                scrape_target_domain = await _resolve_scrape_domain_for_row(
+                    domain, row_dp_id, session=session
+                )
+                if scrape_target_domain != domain:
+                    logging.info(f"🔗 Virtual domain {domain} mapped to clean target domain '{scrape_target_domain}' for scraping/curation.")
+
             if precomputed_clean_text and len(str(precomputed_clean_text).strip()) >= 50:
                 home_body = str(precomputed_clean_text)
                 scrappingBeautySoup = str(precomputed_clean_text)
@@ -5367,7 +5409,7 @@ async def Integrated_Process_domain(
                 status_code = ""
             elif precomputed_raw_html and len(str(precomputed_raw_html).strip()) >= 50:
                 from common.waterfall_scraper import clean_html_to_text as _clean_pre_html
-                _pre_txt, _ = _clean_pre_html(precomputed_raw_html, f"https://{domain}")
+                _pre_txt, _ = _clean_pre_html(precomputed_raw_html, f"https://{scrape_target_domain}")
                 if _pre_txt and len(_pre_txt.strip()) >= 50:
                     home_body = _pre_txt
                     scrappingBeautySoup = _pre_txt
@@ -5379,13 +5421,13 @@ async def Integrated_Process_domain(
 
             # Waterfall Scraper:
             if not home_body or len(home_body.strip()) < 50:
-                logging.info(f"🌐 Scraping {domain} via Waterfall Scraper...")
+                logging.info(f"🌐 Scraping {scrape_target_domain} via Waterfall Scraper...")
                 scrape_pick_time = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
                 scrape_type = ""
                 waterfall_scraper = WaterfallScraper()
                 wf_sem = get_waterfall_semaphore()
                 async with wf_sem:
-                    wf_body, wf_raw_html, scrape_method = await waterfall_scraper.scrape_domain_with_html(session, domain)
+                    wf_body, wf_raw_html, scrape_method = await waterfall_scraper.scrape_domain_with_html(session, scrape_target_domain)
                 scrape_clear_time = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
                 raw_html_for_cdp = wf_raw_html or raw_html_for_cdp
                 if scrape_method in ("Redirecting", "Parked", "Not working") or str(scrape_method).startswith("DNS"):
@@ -5765,7 +5807,7 @@ async def Integrated_Process_domain(
             )
             cdp_data = await extract_company_data_points(
                 session,
-                domain,
+                scrape_target_domain or domain,
                 cdp_clean_text,
                 raw_html=raw_html_for_cdp,
             )
@@ -7097,9 +7139,13 @@ async def Integrated_Extract_domains(
                                     execute_cpt_write_api,
                                     extract_company_data_points,
                                 )
+                                prof_id = safe_str(base_row_arr[2] if len(base_row_arr) > 2 else "")
+                                cdp_lookup_dom = await _resolve_scrape_domain_for_row(
+                                    domain, prof_id, session=session
+                                )
                                 cdp_res = await extract_company_data_points(
                                     session,
-                                    domain,
+                                    cdp_lookup_dom or domain,
                                     clean_txt_s1,
                                     raw_html=raw_html_s1,
                                 )
@@ -7112,7 +7158,6 @@ async def Integrated_Extract_domains(
                                     merged_f[f_key] = val_f
                                 cdp_needs = compute_cdp_needs_manual(merged_f)
                                 if not cdp_needs:
-                                    prof_id = safe_str(base_row_arr[2] if len(base_row_arr) > 2 else "")
                                     if prof_id:
                                         await execute_cpt_write_api(
                                             session=session,
