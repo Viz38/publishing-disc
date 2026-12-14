@@ -196,11 +196,21 @@ IE_STATUS_STYLE_SPECS: Final[Tuple[Tuple[str, Dict[str, float], Dict[str, float]
     ("Pending", {"red": 0.957, "green": 0.800, "blue": 0.800}, {"red": 0.600, "green": 0.100, "blue": 0.100}),
     ("WIP", {"red": 0.988, "green": 0.898, "blue": 0.804}, {"red": 0.706, "green": 0.373, "blue": 0.024}),
     ("Done", {"red": 0.851, "green": 0.918, "blue": 0.827}, {"red": 0.153, "green": 0.306, "blue": 0.075}),
+    ("Escalated", {"red": 0.918, "green": 0.859, "blue": 0.980}, {"red": 0.357, "green": 0.173, "blue": 0.565}),
+)
+IE_MANAGER_EXTRA_STATUS_SPECS: Final[Tuple[Tuple[str, Dict[str, float], Dict[str, float]], ...]] = (
+    ("Reject", {"red": 0.902, "green": 0.722, "blue": 0.686}, {"red": 0.498, "green": 0.090, "blue": 0.055}),
 )
 
 
-def build_ie_status_col_w_requests(sheet_id: int, row_count: int) -> List[Dict[str, Any]]:
-    """Build Sheets API requests for Col W dropdown ('Pending'/'WIP'/'Done') and colors."""
+def build_ie_status_col_w_requests(
+    sheet_id: int,
+    row_count: int,
+    *,
+    include_reject: bool = False,
+) -> List[Dict[str, Any]]:
+    """Build Sheets API requests for Col W dropdown ('Pending'/'WIP'/'Done'/'Escalated'[/'Reject']) and colors."""
+    specs = IE_STATUS_STYLE_SPECS + (IE_MANAGER_EXTRA_STATUS_SPECS if include_reject else ())
     end_row = max(int(row_count or 0), 3)
     w_range = {
         "sheetId": int(sheet_id),
@@ -269,7 +279,7 @@ def build_ie_status_col_w_requests(sheet_id: int, row_count: int) -> List[Dict[s
                 "rule": {
                     "condition": {
                         "type": "ONE_OF_LIST",
-                        "values": [{"userEnteredValue": val} for val, _, _ in IE_STATUS_STYLE_SPECS],
+                        "values": [{"userEnteredValue": val} for val, _, _ in specs],
                     },
                     "showCustomUi": True,
                     "strict": True,
@@ -277,7 +287,7 @@ def build_ie_status_col_w_requests(sheet_id: int, row_count: int) -> List[Dict[s
             }
         },
     ]
-    for label, bg_rgb, fg_rgb in IE_STATUS_STYLE_SPECS:
+    for label, bg_rgb, fg_rgb in specs:
         reqs.append(
             {
                 "addConditionalFormatRule": {

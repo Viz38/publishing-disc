@@ -75,6 +75,12 @@ def _norm_domain(domain: str) -> str:
     return re.sub(r"^www\.", "", _clean(domain).lower()).rstrip("/")
 
 
+def is_feed_type_c(feed_id: str = "", feed_name: str = "") -> bool:
+    """Return True if the feed maps deterministically to 'Type C' (no SS BM/SF required)."""
+    ftype = _FEED_TYPE_BY_ID.get(_clean(feed_id), "") or _FEED_TYPE_BY_NAME.get(_clean(feed_name).lower(), "")
+    return ftype == "Type C"
+
+
 def _ist_timestamp_now() -> str:
     return datetime.datetime.now(_IST_OFFSET).strftime("%d/%b/%Y %H:%M:%S")
 
@@ -295,6 +301,7 @@ async def fetch_tracxn_curation_types(
     session: Optional[aiohttp.ClientSession],
     domains_with_feeds: List[Tuple[str, str, str]],
     token: str = "",
+    tdp_out: Optional[Dict[str, str]] = None,
 ) -> Dict[str, str]:
     """
     Batch-query Tracxn `/api/2.2/domains` for `curationType` (`Type A/B/C`),
@@ -337,6 +344,13 @@ async def fetch_tracxn_curation_types(
                             ct = extract_curation_type_from_api_record(rec, feed_id=fid, feed_name=fname)
                             if dom and ct:
                                 out[dom] = ct
+                            if tdp_out is not None and dom and dom not in tdp_out:
+                                bm_list = rec.get("businessModelList") or []
+                                if isinstance(bm_list, list):
+                                    for bm in bm_list:
+                                        if isinstance(bm, dict) and _clean(bm.get("tdpId")):
+                                            tdp_out[dom] = _clean(bm.get("tdpId"))
+                                            break
             except Exception as exc:
                 logger.warning(f"SS Handoff: Tracxn API curationType lookup failed: {exc}")
 
@@ -409,6 +423,8 @@ def build_ss_handoff_row(
       O: Curation Type (`Type A`/`Type B`/`Type C`)
       P: SS Status (skip)
     """
+    norm_ctype = _normalize_curation_type(curation_type)
+    is_type_c = norm_ctype.lower() == "type c"
     return [
         shared_ts,                                    # A: Shared to SS Timestamp
         _clean(rec.get("ticket_id")),                 # B: Ticket ID
@@ -419,29 +435,60 @@ def build_ss_handoff_row(
         _clean(ticket_meta.get("client_comments")),   # G: Client Comments
         _clean(ticket_meta.get("od_comments")),       # H: OD Comments
         "",                                           # I: Request Category (skip)
-        "",                                           # J: Closure at (skip)
+        shared_ts if is_type_c else "",               # J: Closure at (immediate for Type C)
         _clean(rec.get("sd")),                        # K: SD
         _clean(rec.get("ld")),                        # L: LD
         _clean(rec.get("feed")),                      # M: Feed
-        _clean(rec.get("feed_id")),                   # N: Feed ID
-        _normalize_curation_type(curation_type),      # O: Curation Type
-        "",                                           # P: SS Status (skip)
+        _clean(rec.get("domain_profile_id")),         # N: Domain Profile ID
+        norm_ctype,                                   # O: Curation Type
+        _clean(rec.get("tdp_id")),                    # P: TDP ID
+        "",                                           # Q: BM (SS)
+        "",                                           # R: SF (SS)
+        "Done" if is_type_c else "",                  # S: SS Status (Done for Type C)
     ]
 
 
+def _is_curation_handoff_ready(row: List[Any]) -> bool:
+    """Return True if Curation (SD, LD, Feed, Feed ID) and Tracxn movements (X, Y, Z, AA) are complete."""
+    if len(row) <= 26:
+        return False
+    sd = _clean(row[12])
+    ld = _clean(row[13])
+    feed = _clean(row[18])
+    feed_id = _clean(row[19])
+    x_mv = _clean(row[23]).lower()
+    y_mv = _clean(row[24]).lower()
+    z_tags = _clean(row[25]).lower()
+    aa_elig = _clean(row[26]).lower()
+    return (
+        bool(sd and ld and feed and feed_id)
+        and x_mv in ("yes", "done")
+        and y_mv in ("yes", "done")
+        and bool(z_tags and z_tags not in ("no", "none", "failed"))
+        and aa_elig == "yes"
+    )
+
+
 def extract_published_records_from_main_rows(main_rows: Iterable[List[Any]]) -> List[Dict[str, str]]:
-    """Extract normalized published records from 38-column Main Console rows (`Col AJ == 'Published'`)."""
+    """
+    Extract normalized handoff records from Main Console rows:
+    includes 'Ready to Pub', 'Published', OR any non-Rejected row whose Curation + Movements
+    (SD, LD, Feed, Feed ID, X, Y, Z, AA) are complete even if CDP is still pending.
+    """
     records: List[Dict[str, str]] = []
     for row in main_rows:
-        if len(row) <= 35:
+        if len(row) <= 1:
             continue
-        status = _clean(row[35]).lower()
+        status = _clean(row[35] if len(row) > 35 else "").lower()
         dom = _clean(row[1])
-        if status != "published" or not dom:
+        if not dom or status == "rejected":
+            continue
+        if status not in ("ready to pub", "published") and not _is_curation_handoff_ready(row):
             continue
         records.append({
             "ticket_id": _clean(row[0]),
             "domain": dom,
+            "domain_profile_id": _clean(row[2]) if len(row) > 2 else "",
             "sd": _clean(row[12]) if len(row) > 12 else "",
             "ld": _clean(row[13]) if len(row) > 13 else "",
             "feed": _clean(row[18]) if len(row) > 18 else "",
@@ -503,9 +550,10 @@ async def push_published_domains_to_ss(
         if session is None:
             session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False))
             close_session = True
+        tdp_ids_by_domain: Dict[str, str] = {}
         try:
             dom_feeds = [(_clean(r.get("domain")), _clean(r.get("feed_id")), _clean(r.get("feed"))) for r in pending]
-            curation_types = await fetch_tracxn_curation_types(session, dom_feeds, token=token)
+            curation_types = await fetch_tracxn_curation_types(session, dom_feeds, token=token, tdp_out=tdp_ids_by_domain)
         finally:
             if close_session:
                 await session.close()
@@ -525,7 +573,10 @@ async def push_published_domains_to_ss(
                         merged_meta[k] = v
                 t_meta = merged_meta
             ctype = curation_types.get(dom_norm, "")
-            rows_to_append.append(build_ss_handoff_row(rec, t_meta, ctype, shared_ts))
+            rec_with_tdp = dict(rec)
+            if not _clean(rec_with_tdp.get("tdp_id")) and tdp_ids_by_domain.get(dom_norm):
+                rec_with_tdp["tdp_id"] = tdp_ids_by_domain[dom_norm]
+            rows_to_append.append(build_ss_handoff_row(rec_with_tdp, t_meta, ctype, shared_ts))
 
         if rows_to_append:
             await ws.append_rows(rows_to_append, value_input_option="USER_ENTERED")

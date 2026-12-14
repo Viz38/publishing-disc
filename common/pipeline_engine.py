@@ -319,7 +319,7 @@ def is_row_tracxn_movement_completed(row: list) -> bool:
     }
 
     pub_status = str(row[35]).strip().upper() if len(row) > 35 else ""
-    if pub_status == "PUBLISHED":
+    if pub_status in ("PUBLISHED", "READY TO PUB", "REJECTED"):
         return True
 
     cf_done = len(row) > 23 and str(row[23]).strip().upper() in valid_statuses
@@ -351,7 +351,7 @@ def is_row_fully_completed(row: list) -> bool:
         return False
 
     pub_status = str(row[35]).strip().upper() if len(row) > 35 else ""
-    if pub_status == "PUBLISHED":
+    if pub_status in ("PUBLISHED", "READY TO PUB", "REJECTED"):
         return True
 
     manual_work = str(row[37]).strip().upper() if len(row) > 37 else ""
@@ -641,7 +641,7 @@ def _is_unexhausted_feed_rejection(row: list, cache_rec: Optional[Dict[str, Any]
     if not row or len(row) <= 1 or not safe_str(row[1]).strip():
         return False
     pub_status = safe_str(row[35] if len(row) > 35 else "").strip().upper()
-    if pub_status == "PUBLISHED":
+    if pub_status in ("PUBLISHED", "READY TO PUB", "REJECTED"):
         return False
     col_u = safe_str(row[20] if len(row) > 20 else "").strip()
     if not col_u.lower().startswith("no"):
@@ -5019,7 +5019,15 @@ async def Extract_AI_Engine_Output(
             cf_if_time = datetime.datetime.now().strftime("%d/%b/%Y  %H:%M:%S")
             if cf_if_status == "TRUE":
                 cf_if_status = "DONE"
+        if safe_str(cf_if_status).strip().upper() == "DONE" and domain_profile_id and final_feed_id and TRACXN_CLIENT is not None and session is not None:
+            try:
+                await TRACXN_CLIENT.associate_feed_to_company(session, domain_profile_id, final_feed_id, token=token)
+            except Exception as _feed_assoc_err:
+                logging.warning(f"Feed association error for {domain}: {_feed_assoc_err}")
         else:
+            if not safe_str(cf_if_status).strip().upper() == "DONE":
+                pass
+        if safe_str(cf_if_status).strip().upper() not in cf_terminal_set:
             # Never snooze or mark irrelevant/escalate automatically: route unresolved/22/23/missing-feed to Manual Curation.
             cf_if_status = "No"
             cf_if_time = ""
@@ -5610,8 +5618,11 @@ async def Integrated_Process_domain(
             cdp_manual_needed = compute_cdp_needs_manual(merged_cdp)
 
             # Write Company Data Points to Tracxn regardless of Curation state;
-            # only transition domain status to PUBLISHED when X, Y, Z, AA are all done.
-            cpt_publish_ok = False
+            # Type C publishes directly; Type A/B defer 'Published' until SS Col S == 'Done'.
+            from common.ss_handoff import is_feed_type_c
+            is_type_c_direct = is_feed_type_c(final_feed_id, final_feed_name)
+            direct_pub_flag = bool(eligible_cpt_val == "Yes" and is_type_c_direct)
+            cpt_write_ok = False
             cpt_status_note = ""
             if not cdp_manual_needed and domain_profile_id:
                 cpt_tags = [
@@ -5624,11 +5635,11 @@ async def Integrated_Process_domain(
                     domain=domain,
                     domain_profile_id=domain_profile_id,
                     cdp_data=merged_cdp,
-                    publish_eligible=(eligible_cpt_val == "Yes"),
+                    publish_eligible=direct_pub_flag,
                     hashtags=cpt_tags or None,
                 )
                 cpt_status_note = str(cpt_res.get("status") or "")
-                cpt_publish_ok = bool(cpt_res.get("ok")) and cpt_status_note in ("PUBLISHED", "ALREADY_PUBLISHED")
+                cpt_write_ok = bool(cpt_res.get("ok")) and cpt_status_note in ("UPDATED", "PUBLISHED", "ALREADY_PUBLISHED")
                 if not cpt_res.get("ok") and cpt_status_note not in ("DISABLED", "MISSING_TOKEN"):
                     logging.warning(f"CPT Write API non-OK for {domain}: {cpt_res}")
 
@@ -5639,29 +5650,36 @@ async def Integrated_Process_domain(
             elif manual_needed:
                 curation_type_val = existing_curation_type if existing_curation_type in ("Both", "Curation") else "Curation"
             elif cdp_manual_needed:
-                curation_type_val = existing_curation_type if existing_curation_type in ("Both", "Company Data Points") else "Company Data Points"
+                curation_type_val = "Company Data Points"
             else:
                 curation_type_val = ""
 
             if manual_needed or cdp_manual_needed:
-                published_status = existing_pub_status if existing_pub_status.lower() != "published" else ""
+                published_status = existing_pub_status if existing_pub_status.lower() not in ("published", "ready to pub") else ""
                 if (not manual_needed) and cdp_manual_needed and orig_an:
                     manual_work_val = "Assigned"
                 else:
                     manual_work_val = "Yes"
-            elif eligible_cpt_val == "Yes" and not cpt_publish_ok:
-                published_status = existing_pub_status if existing_pub_status.lower() != "published" else ""
+            elif eligible_cpt_val == "Yes" and not cpt_write_ok:
+                published_status = existing_pub_status if existing_pub_status.lower() not in ("published", "ready to pub") else ""
                 curation_type_val = "Company Data Points"
                 manual_work_val = "Assigned" if orig_an else "Yes"
             else:
-                published_status = (
-                    "Published"
-                    if cpt_publish_ok
-                    else (existing_pub_status or ("Completed" if both_movements_done else ""))
-                )
+                if eligible_cpt_val == "Yes" and cpt_write_ok:
+                    published_status = (
+                        "Published"
+                        if (existing_pub_status.lower() == "published" or is_type_c_direct)
+                        else "Ready to Pub"
+                    )
+                else:
+                    published_status = (
+                        existing_pub_status
+                        if existing_pub_status
+                        else ("Completed" if both_movements_done else "")
+                    )
                 manual_work_val = ""
 
-            if published_status == "Published":
+            if published_status in ("Published", "Ready to Pub"):
                 am_an_update = ["", ""]
                 sync_cdp_ie = False
             elif (not manual_needed) and cdp_manual_needed and orig_an:
@@ -5769,7 +5787,7 @@ async def Integrated_Process_domain(
 
             if write_to_sheet and full_write_row:
                 await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [full_write_row], row, write_start_col)
-                if published_status == "Published":
+                if published_status in ("Published", "Ready to Pub"):
                     await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [["", ""]], row, 39)
                 elif am_an_update[0] != orig_am:
                     await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [[am_an_update[0]]], row, 39)
@@ -6736,10 +6754,10 @@ async def Integrated_Extract_domains(
                     continue
                 batch_processed_domains.add(domain_str)
 
-                # Pre-scrape Safety Gate: Guard against already published rows (Col AJ / idx 35)
+                # Pre-scrape Safety Gate: Guard against already published, ready-to-pub, or rejected rows (Col AJ / idx 35)
                 pub_status = str(row[35] if len(row) > 35 else "").strip().upper()
-                if pub_status == "PUBLISHED":
-                    logging.warning(f"🚨 [Pre-Scrape Safety Gate] Skipping already PUBLISHED domain '{domain_str}' at Row {row_number}")
+                if pub_status in ("PUBLISHED", "READY TO PUB", "REJECTED"):
+                    logging.warning(f"🚨 [Pre-Scrape Safety Gate] Skipping terminal '{pub_status}' domain '{domain_str}' at Row {row_number}")
                     await summarized_queue.put((idx, row, None, True))
                     domain_queue.task_done()
                     continue

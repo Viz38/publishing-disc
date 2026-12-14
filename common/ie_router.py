@@ -42,6 +42,33 @@ NOT_REQUIRED = "NOT REQUIRED"
 STATUS_PENDING = "Pending"
 STATUS_WIP = "WIP"
 STATUS_DONE = "Done"
+STATUS_ESCALATED = "Escalated"
+STATUS_REJECT = "Reject"
+
+
+def extract_manager_emails_from_roster_rows(roster_rows: List[List[Any]]) -> set:
+    """Dynamically collect unique manager emails from Roster Col Q (Manager Mail)."""
+    managers = set()
+    for row in roster_rows[1:]:
+        raw_q = _clean(row[16] if len(row) > 16 else "")
+        if not raw_q or raw_q == "-" or "@" not in raw_q:
+            continue
+        for token in re.split(r"[,;\s]+", raw_q):
+            em = token.strip().lower()
+            if em and "@" in em:
+                managers.add(em)
+    return managers
+
+
+def _parse_first_manager_email(raw_q: Any) -> str:
+    s = _clean(raw_q)
+    if not s or s == "-" or "@" not in s:
+        return ""
+    for token in re.split(r"[,;\s]+", s):
+        em = token.strip().lower()
+        if em and "@" in em:
+            return em
+    return ""
 
 
 def _extract_sheet_id(url: str) -> str:
@@ -177,12 +204,14 @@ async def _load_roster_entries(
     roster_sheet_id: str = IE_ROSTER_SHEET_ID,
     *,
     include_out: bool = False,
+    require_capability: bool = True,
 ) -> Tuple[Any, Any, List[Dict[str, Any]]]:
-    """Load IE Roster rows with parsed hyperlinks, capabilities, and current L:M counts."""
+    """Load IE Roster rows with parsed hyperlinks, capabilities, manager mapping, and L:M counts."""
     agc = await _ensure_agc(agc)
     sh = await _open_by_key_with_failover(agc, roster_sheet_id)
     ws = await sh.worksheet(IE_ROSTER_TAB_NAME)
     rows = await _ws_get_all_values(ws)
+    manager_emails = extract_manager_emails_from_roster_rows(rows)
     meta = await _fetch_sheet_metadata(
         sh,
         {
@@ -202,6 +231,7 @@ async def _load_roster_entries(
         availability = _clean(row[2]).lower()
         can_curation = _clean(row[3]).lower() == "yes"
         can_company = _clean(row[4]).lower() == "yes"
+        mgr_email = _parse_first_manager_email(row[16] if len(row) > 16 else "")
         o_cell = o_cells[i].get("values", [{}])[0] if i < len(o_cells) else {}
         sheet_link = _clean(o_cell.get("hyperlink")) or (_clean(row[14]) if len(row) > 14 else "")
         sheet_id = _extract_sheet_id(sheet_link)
@@ -209,7 +239,7 @@ async def _load_roster_entries(
             continue
         if not include_out and availability != "in":
             continue
-        if not (can_curation or can_company):
+        if require_capability and not (can_curation or can_company):
             continue
         entries.append({
             "row_number": idx,
@@ -218,6 +248,8 @@ async def _load_roster_entries(
             "availability": availability,
             "can_curation": can_curation,
             "can_company": can_company,
+            "manager_email": mgr_email,
+            "is_manager": email.lower() in manager_emails,
             "assigned_count": _to_int_safe(row[11] if len(row) > 11 else 0),
             "completed_count": _to_int_safe(row[12] if len(row) > 12 else 0),
             "sheet_id": sheet_id,
@@ -278,7 +310,7 @@ def _count_pending_from_rows(rows: List[List[Any]], status_col_idx: int) -> int:
         if not domain:
             continue
         col_w = _clean(row[22]).lower() if len(row) > 22 else ""
-        if col_w == "done":
+        if col_w in ("done", "escalated", "reject"):
             continue
         status = _clean(row[status_col_idx]).lower() if len(row) > status_col_idx else ""
         if status and status not in ("done", "not required"):
@@ -411,6 +443,10 @@ def _record_needs_curation(rec: Dict[str, Any]) -> bool:
     curation_type = _clean(rec.get("curation_type")).lower()
     if "both" in curation_type or "curation" in curation_type:
         return True
+    cf_ok = _clean(rec.get("cf_if")).lower() in ("yes", "done")
+    pf_ok = _clean(rec.get("if_pf")).lower() in ("yes", "done")
+    if _clean(rec.get("feed_verification")).lower().startswith("no") and not (cf_ok and pf_ok):
+        return True
     if "company" in curation_type:
         return False
     return any(not _clean(rec.get(k)) for k in ("sd", "ld", "industry_name", "industry_funnel_id", "feed_name", "feed_id"))
@@ -509,7 +545,9 @@ async def dispatch_manual_curation_batches(
     ]
     company_domains = [
         d for d in pending_domains
-        if _record_needs_company(d) and not _clean(d.get("existing_company_sheet"))
+        if not _record_needs_curation(d)
+        and _record_needs_company(d)
+        and not _clean(d.get("existing_company_sheet"))
     ]
 
     curation_plan = distribute_domains_to_ies(curation_domains, eligible_curation, category="curation", max_batch=max_batch)
@@ -600,51 +638,164 @@ async def dispatch_manual_curation_batches(
     }
 
 
+def _build_sheet_hyperlink(sheet_id: str, display_name: str) -> str:
+    safe_name = str(display_name or sheet_id).replace('"', "'")
+    return f'=HYPERLINK("https://docs.google.com/spreadsheets/d/{sheet_id}/edit", "{safe_name}")'
+
+
+async def _apply_escalations_to_managers(
+    agc: Any,
+    ws_by_sid: Dict[str, Any],
+    pending_escalations: List[Tuple[int, str, Any, int, List[Any], Dict[str, Any]]],
+    now_ist: str,
+    main_sheet_id: str = "",
+) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[int, int], Dict[int, int], int]:
+    """Forward 'Escalated' IE rows to their 'In' manager sheets (uncapped) and update Main AM/AN links."""
+    updates_by_sid: Dict[str, List[Dict[str, Any]]] = {}
+    assigned_delta_by_row: Dict[int, int] = {}
+    completed_delta_by_row: Dict[int, int] = {}
+    cleared_count = 0
+    if not pending_escalations:
+        return updates_by_sid, assigned_delta_by_row, completed_delta_by_row, cleared_count
+
+    mgr_rows_cache: Dict[str, List[List[Any]]] = {}
+    main_link_updates: Dict[str, Dict[str, str]] = {}
+
+    for ie_idx, ie_sid, _ws_ie, ie_rnum, ie_row, mgr_entry in pending_escalations:
+        mgr_sid = mgr_entry["sheet_id"]
+        mgr_row_num = mgr_entry["row_number"]
+        mgr_name = mgr_entry["name"]
+        try:
+            if mgr_sid not in ws_by_sid:
+                sh_mgr = await _open_by_key_with_failover(agc, mgr_sid)
+                ws_by_sid[mgr_sid] = await sh_mgr.worksheet(IE_CONSOLE_TAB_NAME)
+            ws_mgr = ws_by_sid[mgr_sid]
+            if mgr_sid not in mgr_rows_cache:
+                mgr_rows_cache[mgr_sid] = await _ws_get_all_values(ws_mgr)
+        except Exception as err:
+            logging.warning(f"IE Escalation: Could not open manager sheet {mgr_name} ({mgr_sid}): {err}")
+            continue
+
+        padded_ie = (["" if v is None else str(v) for v in ie_row] + [""] * 23)[:23]
+        dom = _clean(padded_ie[1])
+        dkey = dom.lower()
+        if not dkey:
+            continue
+
+        active_doms = {
+            _clean(r[1]).lower()
+            for r in mgr_rows_cache[mgr_sid][2:]
+            if len(r) > 1 and _clean(r[1]) and not _clean(r[5] if len(r) > 5 else "")
+        }
+        mgr_new_row = list(padded_ie)
+        mgr_new_row[4] = now_ist
+        mgr_new_row[5] = ""
+        mgr_new_row[22] = STATUS_PENDING
+
+        if dkey not in active_doms:
+            await ws_mgr.append_rows([mgr_new_row], value_input_option="USER_ENTERED")
+            mgr_rows_cache[mgr_sid].append(mgr_new_row)
+            assigned_delta_by_row[mgr_row_num] = assigned_delta_by_row.get(mgr_row_num, 0) + 1
+
+        updates_by_sid.setdefault(ie_sid, []).append({"range": f"F{ie_rnum}", "values": [[now_ist]]})
+        completed_delta_by_row[ie_idx] = completed_delta_by_row.get(ie_idx, 0) + 1
+        cleared_count += 1
+
+        mgr_link = _build_sheet_hyperlink(mgr_sid, mgr_name)
+        u_own = _clean(padded_ie[20]).lower() != "not required"
+        v_own = _clean(padded_ie[21]).lower() != "not required"
+        link_det = main_link_updates.setdefault(dkey, {"am": "", "an": ""})
+        if u_own:
+            link_det["am"] = mgr_link
+        if v_own or not u_own:
+            link_det["an"] = mgr_link if v_own else link_det["an"]
+
+    if main_link_updates:
+        target_main = main_sheet_id or os.getenv("SHEET_ID_1", "").strip() or os.getenv("SHEET1_ID", "").strip() or "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA"
+        if target_main:
+            sh_main = await _open_by_key_with_failover(agc, target_main)
+            ws_main = await sh_main.worksheet(MAIN_CONSOLE_TAB_NAME)
+            main_rows = await _ws_get_all_values(ws_main)
+            m_batch: List[Dict[str, Any]] = []
+            for r_i, mr in enumerate(main_rows[2:], start=3):
+                dk = _clean(mr[1] if len(mr) > 1 else "").lower()
+                det = main_link_updates.get(dk)
+                if not det:
+                    continue
+                if det["am"]:
+                    m_batch.append({"range": f"AM{r_i}", "values": [[det["am"]]]})
+                if det["an"]:
+                    m_batch.append({"range": f"AN{r_i}", "values": [[det["an"]]]})
+            if m_batch:
+                await ws_main.batch_update(m_batch, value_input_option="USER_ENTERED")
+
+    return updates_by_sid, assigned_delta_by_row, completed_delta_by_row, cleared_count
+
+
+async def _sync_rejected_ie_rows_to_main_sheet(
+    agc: Any,
+    rejected_domains: Iterable[str],
+    now_ist: str,
+    main_sheet_id: str = "",
+) -> int:
+    """Mark manager-rejected domains as Col AJ='Rejected', clear Col AK:AN, and stamp Col F."""
+    dom_set = {_clean(d).lower() for d in (rejected_domains or []) if _clean(d)}
+    target_main = main_sheet_id or os.getenv("SHEET_ID_1", "").strip() or os.getenv("SHEET1_ID", "").strip() or "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA"
+    if not dom_set or not target_main:
+        return 0
+    sh_main = await _open_by_key_with_failover(agc, target_main)
+    ws_main = await sh_main.worksheet(MAIN_CONSOLE_TAB_NAME)
+    main_rows = await _ws_get_all_values(ws_main)
+    updates: List[Dict[str, Any]] = []
+    cnt = 0
+    for r_i, mr in enumerate(main_rows[2:], start=3):
+        dk = _clean(mr[1] if len(mr) > 1 else "").lower()
+        if not dk or dk not in dom_set:
+            continue
+        updates.append({"range": f"AJ{r_i}", "values": [["Rejected"]]})
+        updates.append({"range": f"AK{r_i}:AN{r_i}", "values": [["", "", "", ""]]})
+        if not _clean(mr[5] if len(mr) > 5 else ""):
+            updates.append({"range": f"F{r_i}", "values": [[now_ist]]})
+        cnt += 1
+    if updates:
+        await ws_main.batch_update(updates, value_input_option="USER_ENTERED")
+    return cnt
+
+
 async def sync_ie_clear_times(
     agc: Any,
     roster_sheet_id: str = IE_ROSTER_SHEET_ID,
 ) -> int:
     """
-    Check all IE Console sheets: if Col U & Col V are both 'done' or 'not required'
-    (with at least one 'done') and Col F (Clear Time) is empty, write current IST time to Col F
-    and increment Col M (#Domains - Completed) in the IE Roster.
+    Sync completed ('Done'), escalated ('Escalated'), and rejected ('Reject') IE rows:
+    - 'Done': validate & sync to Main Console, then stamp Col F (IST) and increment Col M.
+    - 'Escalated': forward to direct manager (Col Q -> Col B) only when manager Col C is 'In'
+      (bypassing 20 cap), update Main AM/AN, stamp IE Col F, increment IE Col M & manager Col L.
+    - 'Reject' (manager sheets only): mark Main AJ='Rejected', clear AK:AN, stamp Col F & Col M.
     """
     agc = await _ensure_agc(agc)
-    sh = await agc.open_by_key(roster_sheet_id)
-    ws_roster = await sh.worksheet(IE_ROSTER_TAB_NAME)
-    roster_rows = await _ws_get_all_values(ws_roster)
-    last_roster_row = max(len(roster_rows), 2)
-    data = await _fetch_sheet_metadata(
-        sh,
-        {
-            "ranges": f"{IE_ROSTER_TAB_NAME}!O2:O{last_roster_row}",
-            "includeGridData": True,
-            "fields": "sheets.data.rowData.values(formattedValue,hyperlink)",
-        },
+    _, _, all_roster = await _load_roster_entries(
+        agc, roster_sheet_id=roster_sheet_id, include_out=True, require_capability=False
     )
-    row_data = data["sheets"][0]["data"][0]["rowData"]
+    roster_by_email: Dict[str, Dict[str, Any]] = {
+        e["email"].lower(): e for e in all_roster if e.get("email")
+    }
     now_ist = get_ist_now_str()
     cleared_total = 0
+    assigned_delta_by_row: Dict[int, int] = {}
     completed_delta_by_row: Dict[int, int] = {}
-    # Collect (roster_idx, sid, ws, r_num, row, cur_done, comp_done) before writing Clear Time / Roster count
     pending_done_items: List[Tuple[int, str, Any, int, List[Any], bool, bool]] = []
+    pending_escalations: List[Tuple[int, str, Any, int, List[Any], Dict[str, Any]]] = []
+    pending_rejections: List[Tuple[int, str, Any, int, str]] = []
     ws_by_sid: Dict[str, Any] = {}
+    updates_by_sid: Dict[str, List[Dict[str, Any]]] = {}
 
-    for idx, rd in enumerate(row_data, 2):
-        r_meta = roster_rows[idx - 1] if (idx - 1) < len(roster_rows) else []
-        avail = _clean(r_meta[2]).lower() if len(r_meta) > 2 else ""
-        # Skip inactive 'Out' IE sheets that have no outstanding assigned count to eliminate PermissionError noise
-        if avail and avail != "in":
-            try:
-                cur_a = int(_clean(r_meta[11]) or 0) if len(r_meta) > 11 else 0
-                cur_c = int(_clean(r_meta[12]) or 0) if len(r_meta) > 12 else 0
-            except ValueError:
-                cur_a, cur_c = 0, 0
-            if cur_a <= cur_c:
-                continue
-        cell = rd.get("values", [{}])[0]
-        link = cell.get("hyperlink", "") or cell.get("formattedValue", "")
-        sid = _extract_sheet_id(link)
+    for entry in all_roster:
+        idx = entry["row_number"]
+        avail = entry["availability"]
+        if avail and avail != "in" and entry["assigned_count"] <= entry["completed_count"]:
+            continue
+        sid = entry["sheet_id"]
         if not sid:
             continue
         try:
@@ -660,6 +811,21 @@ async def sync_ie_clear_times(
                 col_w = _clean(row[22]).lower() if len(row) > 22 else ""
                 if not domain or clear_time:
                     continue
+
+                if col_w == "escalated":
+                    mgr_email = entry.get("manager_email", "")
+                    mgr_entry = roster_by_email.get(mgr_email) if mgr_email else None
+                    if mgr_entry and mgr_entry.get("sheet_id") and mgr_entry.get("availability") == "in":
+                        pending_escalations.append((idx, sid, ws, r_num, row, mgr_entry))
+                    continue
+
+                if col_w == "reject":
+                    if entry.get("is_manager"):
+                        pending_rejections.append((idx, sid, ws, r_num, domain))
+                    else:
+                        logging.warning(f"IE Sync: Ignoring unauthorized 'Reject' on non-manager sheet {entry['name']} ({sid}) row {r_num}.")
+                    continue
+
                 is_done = (col_w == "done") or (
                     not col_w
                     and col_u in ("done", "not required")
@@ -682,8 +848,7 @@ async def sync_ie_clear_times(
             [item[4] for item in pending_done_items],
             validation_out=validation_out,
         )
-        updates_by_sid: Dict[str, List[Dict[str, Any]]] = {}
-        for idx, sid, ws, r_num, row, cur_done, comp_done in pending_done_items:
+        for idx, sid, _ws, r_num, row, cur_done, comp_done in pending_done_items:
             dkey = _clean(row[1]).lower()
             cur_ok, comp_ok = validation_out.get(dkey, (True, True))
             row_passed = (not cur_done or cur_ok) and (not comp_done or comp_ok)
@@ -697,12 +862,38 @@ async def sync_ie_clear_times(
                     f"IE Sync: Resetting Col W to '{STATUS_PENDING}' for {dkey} (row {r_num}, sheet {sid}) due to missing required data."
                 )
 
-        for sid, upd_list in updates_by_sid.items():
-            if upd_list and sid in ws_by_sid:
-                await ws_by_sid[sid].batch_update(upd_list, value_input_option="USER_ENTERED")
+    if pending_escalations:
+        esc_upd, esc_assigned, esc_completed, esc_cleared = await _apply_escalations_to_managers(
+            agc, ws_by_sid, pending_escalations, now_ist
+        )
+        for esid, upds in esc_upd.items():
+            updates_by_sid.setdefault(esid, []).extend(upds)
+        for rn, dv in esc_assigned.items():
+            assigned_delta_by_row[rn] = assigned_delta_by_row.get(rn, 0) + dv
+        for rn, dv in esc_completed.items():
+            completed_delta_by_row[rn] = completed_delta_by_row.get(rn, 0) + dv
+        cleared_total += esc_cleared
 
-    if completed_delta_by_row:
-        await increment_ie_roster_counts(agc, {}, completed_delta_by_row=completed_delta_by_row, roster_sheet_id=roster_sheet_id)
+    if pending_rejections:
+        await _sync_rejected_ie_rows_to_main_sheet(
+            agc, [item[4] for item in pending_rejections], now_ist
+        )
+        for idx, sid, _ws, r_num, _dom in pending_rejections:
+            updates_by_sid.setdefault(sid, []).append({"range": f"F{r_num}", "values": [[now_ist]]})
+            completed_delta_by_row[idx] = completed_delta_by_row.get(idx, 0) + 1
+            cleared_total += 1
+
+    for sid, upd_list in updates_by_sid.items():
+        if upd_list and sid in ws_by_sid:
+            await ws_by_sid[sid].batch_update(upd_list, value_input_option="USER_ENTERED")
+
+    if assigned_delta_by_row or completed_delta_by_row:
+        await increment_ie_roster_counts(
+            agc,
+            assigned_delta_by_row,
+            completed_delta_by_row=completed_delta_by_row,
+            roster_sheet_id=roster_sheet_id,
+        )
 
     return cleared_total
 
@@ -801,6 +992,14 @@ async def sync_completed_ie_rows_to_main_sheet(
                     m_row[18] = feed_name or m_row[18]
                     m_row[19] = feed_id or m_row[19]
                     updates.append({"range": f"S{m_rnum}:T{m_rnum}", "values": [[m_row[18], m_row[19]]]})
+                if (
+                    _clean(m_row[12])
+                    and _clean(m_row[13])
+                    and (_clean(m_row[15]) or _clean(m_row[16]))
+                    and (_clean(m_row[18]) or _clean(m_row[19]))
+                ) and (_clean(m_row[20]).lower().startswith("no") or not _clean(m_row[20])):
+                    m_row[20] = "Yes (Manual)"
+                    updates.append({"range": f"U{m_rnum}", "values": [["Yes (Manual)"]]})
 
                 if if_name and not if_id:
                     try:
@@ -863,6 +1062,11 @@ async def sync_completed_ie_rows_to_main_sheet(
                         if _clean(m_row[23]).lower() != "yes" and ind_fid:
                             cf_res = await WriteAPI_Domain_Funnel_async(prof_id, cf_fid, "", "", ind_fid, "MOVED_OUT", "IE Curation Sync", tok, session=http_sess)
                             m_row[23] = "Yes" if cf_res in ("TRUE", "DONE") else "No"
+                        if _clean(m_row[23]).lower() == "yes" and prof_id and _clean(m_row[19]) and TRACXN_CLIENT is not None and hasattr(TRACXN_CLIENT, "associate_feed_to_company"):
+                            try:
+                                await TRACXN_CLIENT.associate_feed_to_company(http_sess, prof_id, _clean(m_row[19]), token=tok)
+                            except Exception as _fa_err:
+                                logging.warning(f"IE Sync: feed association error for {dom}: {_fa_err}")
                         if _clean(m_row[24]).lower() != "yes" and ind_fid and pf_id:
                             pf_res = await WriteAPI_Domain_Funnel_async(prof_id, ind_fid, None, None, pf_id, "MOVED_OUT", "IE Curation Sync", tok, session=http_sess, is_pf_move=True)
                             m_row[24] = "Yes" if pf_res in ("TRUE", "DONE") else "No"
@@ -949,8 +1153,11 @@ async def sync_completed_ie_rows_to_main_sheet(
                 and (_clean(m_row[18]) or _clean(m_row[19]))
             )
 
-            cpt_publish_verified = False
+            cpt_write_verified = False
             cpt_status_note = ""
+            from common.ss_handoff import is_feed_type_c
+            is_type_c_direct = is_feed_type_c(_clean(m_row[19]), _clean(m_row[18]))
+            direct_pub_flag = bool(movements_complete and cdp_complete and is_type_c_direct)
             if write_apis_enabled and http_sess is not None and _clean(m_row[2]) and (comp_done or (movements_complete and cdp_complete)):
                 try:
                     tags_list = [t.strip() for t in m_row[25].split(",") if t.strip()]
@@ -959,45 +1166,62 @@ async def sync_completed_ie_rows_to_main_sheet(
                         domain=dom,
                         domain_profile_id=_clean(m_row[2]),
                         cdp_data=merged_cdp,
-                        publish_eligible=(movements_complete and cdp_complete),
+                        publish_eligible=direct_pub_flag,
                         hashtags=tags_list or None,
                     )
                     cpt_status_note = str(cpt_out.get("status") or "")
-                    cpt_publish_verified = bool(cpt_out.get("ok")) and cpt_status_note in ("PUBLISHED", "ALREADY_PUBLISHED")
-                    if cpt_publish_verified:
-                        m_row[35] = "Published"
-                    else:
-                        logging.warning(f"IE Sync: CPT publish non-OK for {dom}: {cpt_out}")
+                    cpt_write_verified = bool(cpt_out.get("ok")) and cpt_status_note in ("UPDATED", "PUBLISHED", "ALREADY_PUBLISHED")
+                    if cpt_write_verified and movements_complete and cdp_complete:
+                        if is_type_c_direct or _clean(m_row[35]).lower() == "published":
+                            m_row[35] = "Published"
+                        else:
+                            m_row[35] = "Ready to Pub"
+                    elif not cpt_write_verified:
+                        logging.warning(f"IE Sync: CPT write non-OK for {dom}: {cpt_out}")
                 except Exception as cpt_err:
                     cpt_status_note = f"ERROR: {cpt_err}"
                     logging.warning(f"IE Sync: CPT write error for {dom}: {cpt_err}")
 
             if validation_out is not None:
-                cdp_gate_ok = cdp_complete and (cpt_publish_verified if movements_complete else True)
+                cdp_gate_ok = cdp_complete and (cpt_write_verified if movements_complete else True)
                 validation_out[dom] = (curation_data_complete, cdp_gate_ok)
 
-            # Publish gate & Manual-work status cleanup
-            if movements_complete and cdp_complete and cpt_publish_verified:
-                updates.append({"range": f"AJ{m_rnum}", "values": [["Published"]]})
+            # Direct Publish for Type C; Ready-to-Pub gate for Type A/B
+            if movements_complete and cdp_complete and cpt_write_verified:
+                if is_type_c_direct or _clean(m_row[35]).lower() == "published":
+                    updates.append({"range": f"AJ{m_rnum}", "values": [["Published"]]})
+                    if not _clean(m_row[5]):
+                        updates.append({"range": f"F{m_rnum}", "values": [[get_ist_now_str()]]})
+                else:
+                    updates.append({"range": f"AJ{m_rnum}", "values": [["Ready to Pub"]]})
                 updates.append({"range": f"AK{m_rnum}:AL{m_rnum}", "values": [["", ""]]})
                 updates.append({"range": f"AM{m_rnum}:AN{m_rnum}", "values": [["", ""]]})
-                if not _clean(m_row[5]):
-                    updates.append({"range": f"F{m_rnum}", "values": [[get_ist_now_str()]]})
                 newly_published_records.append({
                     "ticket_id": _clean(m_row[0]),
                     "domain": _clean(m_row[1]) or dom,
+                    "domain_profile_id": _clean(m_row[2]),
                     "sd": _clean(m_row[12]),
                     "ld": _clean(m_row[13]),
                     "feed": _clean(m_row[18]),
                     "feed_id": _clean(m_row[19]),
                 })
-            elif movements_complete and cdp_complete and not cpt_publish_verified:
+            elif movements_complete and cdp_complete and not cpt_write_verified:
                 if cpt_status_note:
                     updates.append({"range": f"AJ{m_rnum}", "values": [[cpt_status_note[:80]]]})
             elif cur_done and not cdp_complete:
                 updates.append({"range": f"AK{m_rnum}", "values": [["Company Data Points"]]})
                 if not _clean(m_row[39]):
                     updates.append({"range": f"AL{m_rnum}", "values": [["Yes"]]})
+                if movements_complete:
+                    newly_published_records.append({
+                        "ticket_id": _clean(m_row[0]),
+                        "domain": _clean(m_row[1]) or dom,
+                        "domain_profile_id": _clean(m_row[2]),
+                        "sd": _clean(m_row[12]),
+                        "ld": _clean(m_row[13]),
+                        "feed": _clean(m_row[18]),
+                        "feed_id": _clean(m_row[19]),
+                    })
             elif comp_done and not movements_complete:
                 updates.append({"range": f"AK{m_rnum}", "values": [["Curation"]]})
                 if not _clean(m_row[38]):
@@ -1080,7 +1304,8 @@ async def dispatch_pending_ie_from_main_sheet(
                 if not row or len(row) <= 1 or not _clean(row[1]):
                     continue
                 manual_flag = _clean(row[37] if len(row) > 37 else "").upper()
-                if manual_flag != "YES":
+                pub_st = _clean(row[35] if len(row) > 35 else "").lower()
+                if manual_flag != "YES" or pub_st in ("published", "ready to pub", "rejected"):
                     continue
                 dom = _clean(row[1])
                 dkey = dom.lower()
@@ -1098,6 +1323,9 @@ async def dispatch_pending_ie_from_main_sheet(
                     "feed_name": _clean(row[18] if len(row) > 18 else ""),
                     "feed_id": _clean(row[19] if len(row) > 19 else ""),
                     "feed_verification": _clean(row[20] if len(row) > 20 else ""),
+                    "cf_if": _clean(row[23] if len(row) > 23 else ""),
+                    "if_pf": _clean(row[24] if len(row) > 24 else ""),
+                    "eligible_for_cpt": _clean(row[26] if len(row) > 26 else ""),
                     "company_name": _clean(row[27] if len(row) > 27 else ""),
                     "fy": _clean(row[28] if len(row) > 28 else ""),
                     "logo": _clean(row[29] if len(row) > 29 else ""),
@@ -1137,26 +1365,29 @@ async def dispatch_pending_ie_from_main_sheet(
                         )
 
                         if rw_st == "MATCH" and cdp_complete_now and movements_ok and write_apis_enabled and rw_http_sess is not None and rec["domain_profile_id"]:
+                            from common.ss_handoff import is_feed_type_c
+                            is_tc_rw = is_feed_type_c(rec.get("feed_id", ""), rec.get("feed_name", ""))
                             tags_list = [t.strip() for t in z_str.split(",") if t.strip()]
                             cpt_out = await _cpt_mod.execute_cpt_write_api(
                                 session=rw_http_sess,
                                 domain=dom,
                                 domain_profile_id=rec["domain_profile_id"],
                                 cdp_data=rec,
-                                publish_eligible=True,
+                                publish_eligible=is_tc_rw,
                                 hashtags=tags_list or None,
                             )
                             cpt_status_note = str(cpt_out.get("status") or "")
-                            if cpt_out.get("ok") and cpt_status_note in ("PUBLISHED", "ALREADY_PUBLISHED"):
+                            if cpt_out.get("ok") and cpt_status_note in ("UPDATED", "PUBLISHED", "ALREADY_PUBLISHED"):
                                 pre_updates.append({"range": f"AB{idx}:AI{idx}", "values": [[rec[k] for k in cdp_keys_8]]})
-                                pre_updates.append({"range": f"AJ{idx}", "values": [["Published"]]})
+                                pre_updates.append({"range": f"AJ{idx}", "values": [["Published" if is_tc_rw else "Ready to Pub"]]})
                                 pre_updates.append({"range": f"AK{idx}:AL{idx}", "values": [["", ""]]})
                                 pre_updates.append({"range": f"AM{idx}:AN{idx}", "values": [["", ""]]})
-                                if not _clean(row[5] if len(row) > 5 else ""):
+                                if is_tc_rw and not _clean(row[5] if len(row) > 5 else ""):
                                     pre_updates.append({"range": f"F{idx}", "values": [[get_ist_now_str()]]})
                                 pre_published_records.append({
                                     "ticket_id": rec["ticket_id"],
                                     "domain": dom,
+                                    "domain_profile_id": rec["domain_profile_id"],
                                     "sd": rec["sd"],
                                     "ld": rec["ld"],
                                     "feed": rec["feed_name"],
@@ -1428,15 +1659,134 @@ async def sync_cdp_ie_rows_after_curation(
     return total_updated
 
 
+async def sync_ss_completed_and_publish(
+    agc: Any,
+    main_sheet_id: str = "",
+    start_row: int = 3,
+) -> int:
+    """
+    Poll the SS Handoff sheet (OR, gid=1080813081) every 5 minutes.
+    For Main Console rows marked Col AJ == 'Ready to Pub' whose domain has
+    Col S ('SS Status') == 'Done' on the SS sheet, execute Tracxn Publish API
+    (publish_eligible=True), update Col AJ -> 'Published', and stamp Main Col F.
+    """
+    target_main = (
+        main_sheet_id
+        or os.getenv("SHEET_ID_1", "").strip()
+        or os.getenv("SHEET1_ID", "").strip()
+        or "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA"
+    )
+    if not target_main:
+        return 0
+    if os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() != "true":
+        return 0
+
+    from common.ss_handoff import (
+        SS_HANDOFF_GID,
+        SS_HANDOFF_SHEET_ID,
+        SS_HANDOFF_TAB_NAME,
+        _get_ws_by_gid_or_name,
+        _norm_domain,
+    )
+    if not SS_HANDOFF_SHEET_ID:
+        return 0
+
+    agc = await _ensure_agc(agc)
+    sh_ss = await _open_by_key_with_failover(agc, SS_HANDOFF_SHEET_ID)
+    ws_ss = await _get_ws_by_gid_or_name(sh_ss, SS_HANDOFF_GID, SS_HANDOFF_TAB_NAME)
+    ss_rows = await _ws_get_all_values(ws_ss)
+
+    ss_done_domains = {
+        _norm_domain(r[4])
+        for r in ss_rows[1:]
+        if len(r) > 18 and _clean(r[18]).lower() == "done" and _clean(r[4])
+    }
+    if not ss_done_domains:
+        return 0
+
+    sh_main = await _open_by_key_with_failover(agc, target_main)
+    ws_main = await sh_main.worksheet(MAIN_CONSOLE_TAB_NAME)
+    main_rows = await _ws_get_all_values(ws_main)
+
+    candidates: List[Tuple[int, List[Any]]] = []
+    for r_idx, row in enumerate(main_rows[max(start_row - 1, 0):], start=start_row):
+        dom = _clean(row[1] if len(row) > 1 else "")
+        pub_st = _clean(row[35] if len(row) > 35 else "").lower()
+        prof_id = _clean(row[2] if len(row) > 2 else "")
+        if not dom or not prof_id or pub_st != "ready to pub":
+            continue
+        if _norm_domain(dom) in ss_done_domains:
+            candidates.append((r_idx, row))
+
+    if not candidates:
+        return 0
+
+    import aiohttp
+    import common.cpt_extractor as _cpt_mod
+
+    now_ist = get_ist_now_str()
+    updates: List[Dict[str, Any]] = []
+    published_count = 0
+
+    async with aiohttp.ClientSession() as http_sess:
+        for r_idx, row in candidates:
+            padded = (list(row) + [""] * 41)[:41]
+            dom = _clean(padded[1])
+            prof_id = _clean(padded[2])
+            cdp_data = {
+                "company_name": _clean(padded[27]),
+                "fy": _clean(padded[28]),
+                "logo": _clean(padded[29]),
+                "address": _clean(padded[30]),
+                "linkedin": _clean(padded[31]),
+                "social_media": _clean(padded[32]),
+                "email": _clean(padded[33]),
+                "phone": _clean(padded[34]),
+                "sd": _clean(padded[12]),
+                "ld": _clean(padded[13]),
+            }
+            tags_list = [t.strip() for t in _clean(padded[25]).split(",") if t.strip()]
+            try:
+                cpt_out = await _cpt_mod.execute_cpt_write_api(
+                    session=http_sess,
+                    domain=dom,
+                    domain_profile_id=prof_id,
+                    cdp_data=cdp_data,
+                    publish_eligible=True,
+                    hashtags=tags_list or None,
+                )
+                cpt_st = str(cpt_out.get("status") or "")
+                if cpt_out.get("ok") and cpt_st in ("PUBLISHED", "ALREADY_PUBLISHED"):
+                    updates.append({"range": f"AJ{r_idx}", "values": [["Published"]]})
+                    updates.append({"range": f"AK{r_idx}:AN{r_idx}", "values": [["", "", "", ""]]})
+                    if not _clean(padded[5]):
+                        updates.append({"range": f"F{r_idx}", "values": [[now_ist]]})
+                    published_count += 1
+                else:
+                    logging.warning(f"SS Publish Gate: CPT publish non-OK for {dom} (row {r_idx}): {cpt_out}")
+            except Exception as pub_err:
+                logging.warning(f"SS Publish Gate: error publishing {dom} (row {r_idx}): {pub_err}")
+
+    if updates:
+        await ws_main.batch_update(updates, value_input_option="USER_ENTERED")
+    return published_count
+
+
 async def run_ie_clear_time_monitor(agc: Any, interval_seconds: int = 300) -> None:
-    """Every 5 minutes (300s), sync completed IE rows (freeing slots) and dispatch pending Console rows."""
+    """Every 5 minutes (300s), sync completed IE rows, dispatch pending rows, and publish SS-Done domains."""
     while True:
         try:
             cleared = await sync_ie_clear_times(agc)
             if cleared:
-                logging.info(f"IE Clear Time Monitor: Stamped Col F (IST) for {cleared} completed rows.")
+                logging.info(f"IE Clear Time Monitor: Stamped Col F (IST) for {cleared} completed/escalated/rejected rows.")
         except Exception as err:
             logging.error(f"IE Clear Time Monitor error: {err}")
+        try:
+            ss_pub = await sync_ss_completed_and_publish(agc)
+            if ss_pub:
+                logging.info(f"SS Publish Gate Monitor: Published {ss_pub} domain(s) after SS Col S == 'Done'.")
+        except Exception as serr:
+            logging.error(f"SS Publish Gate Monitor error: {serr}")
         try:
             dispatch_res = await dispatch_pending_ie_from_main_sheet(agc)
             assigned = len(dispatch_res.get("assigned_domains", []) if isinstance(dispatch_res, dict) else [])
