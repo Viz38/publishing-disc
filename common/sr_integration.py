@@ -13,58 +13,64 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger("SRIntegration")
 
-# --- Operations 64-Column Schema Indices (0-based) ---
-OP_SCHEMA_COL_COUNT = 64  # Cols A (0) through BL (63)
+# --- Operations 67-Column Schema Indices (0-based, Cols A..BO) ---
+OP_SCHEMA_COL_COUNT = 67  # Cols A (0) through BO (66)
 
 OP_IDX_DOMAIN = 0
+OP_IDX_FILTER_GROUP_NAME = 3
+OP_IDX_FILTER_NAME = 5
+OP_IDX_PAYLOAD = 7
+OP_IDX_PLATFORM_LINK = 8
 OP_IDX_PROFILE_ID = 10
 OP_IDX_HASHTAG_INPUT = 13
 OP_IDX_RAW_DATA = 29
-OP_IDX_NIM_STATUS = 34          # AI
-OP_IDX_NIM_SUMMARY = 35         # AJ
-OP_IDX_SUMMARY_INPUT = 36       # AK: Industry Prediction Summary Input
-OP_IDX_SD = 37                  # AL: SD
-OP_IDX_LD = 38                  # AM: LD
-OP_IDX_IF_NUM = 39              # AN: Industry Prediction (Industry Funnel Number)
-OP_IDX_IF_NAME = 40             # AO: Industry Prediction (Industry Funnel Name)
-OP_IDX_IF_ID = 41               # AP: Industry Funnel ID
-OP_IDX_IF_NAME_2 = 42           # AQ: Industry Funnel Name
-OP_IDX_IF_VALIDATION = 43       # AR: Flag - IF Verification
-OP_IDX_FEED_NUM = 44            # AS: Feed Prediction
-OP_IDX_FEED_NAME = 45           # AT: Feed Name
-OP_IDX_FEED_ID = 46             # AU: Feed ID
-OP_IDX_FEED_VERIFICATION = 47   # AV: Feed Verification (SR Prompts)
-OP_IDX_PUB_FUNNEL_NAME = 48     # AW: Publish Funnel Name
-OP_IDX_PUB_FUNNEL_ID = 49       # AX: Publish Funnel ID
-OP_IDX_FUNNEL_RECHECK = 50      # AY: Funnel Recheck
-OP_IDX_CF_IF_STATUS = 51        # AZ: CF->IF Movement
-OP_IDX_IF_PF_STATUS = 52        # BA: IF->PF Movement
-OP_IDX_HASHTAGS_ADDED = 53      # BB: Hashtags Added
-OP_IDX_ELIGIBLE_CPT = 54        # BC: Eligible for CPT?
-OP_IDX_COMPANY_NAME = 55        # BD: Company Name
-OP_IDX_FY = 56                  # BE: FY
-OP_IDX_LOGO = 57                # BF: Logo
-OP_IDX_ADDRESS = 58             # BG: Address
-OP_IDX_SOCIAL_MEDIA = 59        # BH: Social Media
-OP_IDX_CONTACT_DETAILS = 60     # BI: Contact Details
-OP_IDX_PUBLISHED_STATUS = 61    # BJ: Published Status
-OP_IDX_MANUAL_TEAM = 62         # BK: Manual Team Routing
-OP_IDX_MANUAL_REASON = 63       # BL: Manual Failure Reason
+OP_IDX_ERROR_CODE = 32          # AG: Error - Code
+OP_IDX_ERROR_REASON = 33        # AH: Error - Reason
+OP_IDX_SD = 34                  # AI: SD
+OP_IDX_LD = 35                  # AJ: LD
+OP_IDX_NIM_STATUS = 34          # Alias for backward compatibility
+OP_IDX_NIM_SUMMARY = 35         # Alias for backward compatibility
+OP_IDX_SUMMARY_INPUT = 35       # LD is used directly as prediction input
+OP_IDX_IF_NUM = 36              # AK: Industry Prediction (Industry Funnel Number)
+OP_IDX_IF_NAME = 37             # AL: Industry Prediction (Industry Funnel Name)
+OP_IDX_IF_ID = 38               # AM: Industry Funnel ID
+OP_IDX_IF_NAME_2 = 39           # AN: Industry Funnel Name
+OP_IDX_IF_VALIDATION = 40       # AO: Flag - IF Verification
+OP_IDX_FEED_NUM = 41            # AP: Feed Prediction
+OP_IDX_FEED_NAME = 42           # AQ: Feed Name
+OP_IDX_FEED_ID = 43             # AR: Feed ID
+OP_IDX_FEED_VERIFICATION = 44   # AS: Feed Verification (SR Prompts)
+OP_IDX_PUB_FUNNEL_NAME = 45     # AT: Publish Funnel Name
+OP_IDX_PUB_FUNNEL_ID = 46       # AU: Publish Funnel ID
+OP_IDX_FUNNEL_RECHECK = 47      # AV: Funnel Recheck
+OP_IDX_CF_IF_STATUS = 48        # AW: CF->IF Movement
+OP_IDX_IF_PF_STATUS = 49        # AX: IF->PF Movement
+OP_IDX_HASHTAGS_ADDED = 50      # AY: Hashtags Added
+OP_IDX_ELIGIBLE_CPT = 51        # AZ: Eligible for CPT?
+OP_IDX_COMPANY_NAME = 52        # BA: Company Name
+OP_IDX_FY = 53                  # BB: FY
+OP_IDX_LOGO = 54                # BC: Logo
+OP_IDX_ADDRESS = 55             # BD: Address
+OP_IDX_LINKEDIN = 56            # BE: Linkedin
+OP_IDX_SOCIAL_MEDIA = 57        # BF: Social Media
+OP_IDX_EMAIL = 58               # BG: Email
+OP_IDX_PHONE = 59               # BH: Phone
+OP_IDX_CONTACT_DETAILS = 58     # Alias
+OP_IDX_PUBLISHED_STATUS = 60    # BI: Published Status
+OP_IDX_TDP_ID = 61              # BJ: TDP ID
+OP_IDX_SS_HANDOFF = 62          # BK: SS Handoff
+OP_IDX_IE_ASSIGNED = 63         # BL: IE Assigned
+OP_IDX_MANUAL_STATUS = 64       # BM: Manual Curation Status
+OP_IDX_CURATION_TYPE = 65       # BN: Curation Type
+OP_IDX_MANUAL_WORK = 66         # BO: Manual Work to be done
+OP_IDX_MANUAL_TEAM = 63         # Alias
+OP_IDX_MANUAL_REASON = 66       # Alias
 
 DEFAULT_SR_PROMPTS_SHEET_ID = os.getenv(
     "CONSOLIDATED_PROMPTS_SHEET_ID",
     os.getenv("SR_PROMPTS_SHEET_ID", "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k"),
 )
 CONSOLIDATED_PROMPTS_SHEET_ID = DEFAULT_SR_PROMPTS_SHEET_ID
-
-_FALLBACK_SD_LD_PROMPT = (
-    "You are a professional company profile writer for a business intelligence database.\n"
-    "Using ONLY the provided Company Description / Website Extraction, generate:\n"
-    "Short Description: <concise 8-12 word one-line summary of what the company does, no trailing period>\n"
-    "Long Description: <clear 2-4 sentence factual paragraph describing the company's products, services, and target market>\n\n"
-    "If the provided text lacks enough information, output strictly: Content insufficient for generating SD or LD.\n\n"
-    "Input:\nXX"
-)
 
 _CACHED_SD_LD_PROMPT: Optional[str] = None
 _CACHED_CONSOLIDATED_PROMPTS: Optional[Dict[str, Any]] = None
@@ -286,7 +292,60 @@ def load_sr_sd_ld_prompt(gc: Any = None, prompts_sheet_id: Optional[str] = None)
             _CACHED_SD_LD_PROMPT = sd_ld
             return _CACHED_SD_LD_PROMPT
 
-    return _FALLBACK_SD_LD_PROMPT
+    return ""
+
+
+_CACHED_FEED_CHECK_PROMPTS: Optional[Dict[str, Any]] = None
+
+
+def parse_feed_check_prompts(rows: Sequence[Sequence[str]]) -> Dict[str, Any]:
+    """
+    Parses 'Feed Check - Prompts' tab:
+    - Row 2 (index 1, Col D): generalized fallback prompt for all non-listed feeds.
+    - Row 3+ (index 2+, Col C -> Col D): feed-specific prompts keyed by lowercased Feed Name.
+    """
+    fallback = ""
+    by_feed: Dict[str, str] = {}
+    if rows and len(rows) > 1:
+        r2 = rows[1]
+        if len(r2) > 3:
+            fallback = str(r2[3] or "").strip()
+    for r in (rows[2:] if rows and len(rows) > 2 else []):
+        if len(r) < 4:
+            continue
+        feed_name = str(r[2] or "").strip().lower()
+        prompt = str(r[3] or "").strip()
+        if feed_name and prompt:
+            by_feed[feed_name] = prompt
+    return {"fallback": fallback, "by_feed": by_feed}
+
+
+def load_feed_check_prompts(gc: Any = None, sheet_id: Optional[str] = None) -> Dict[str, Any]:
+    """Loads and caches 'Feed Check - Prompts' from the consolidated prompt sheet."""
+    global _CACHED_FEED_CHECK_PROMPTS
+    if _CACHED_FEED_CHECK_PROMPTS is not None:
+        return _CACHED_FEED_CHECK_PROMPTS
+
+    sid = sheet_id or os.getenv("CONFIG_SHEET_ID", "").strip() or CONSOLIDATED_PROMPTS_SHEET_ID
+    if gc is None or not sid:
+        return {"fallback": "", "by_feed": {}}
+    try:
+        sh = gc.open_by_key(sid)
+        rows = sh.worksheet("Feed Check - Prompts").get_all_values()
+        _CACHED_FEED_CHECK_PROMPTS = parse_feed_check_prompts(rows)
+        return _CACHED_FEED_CHECK_PROMPTS
+    except Exception as e:
+        logger.warning(f"Could not load 'Feed Check - Prompts' from {sid}: {e}")
+        return {"fallback": "", "by_feed": {}}
+
+
+def get_feed_check_prompt(feed_name: str, gc: Any = None, sheet_id: Optional[str] = None) -> str:
+    """Returns feed-specific prompt (Row 3+) if present, else Row 2 generalized prompt."""
+    data = load_feed_check_prompts(gc, sheet_id=sheet_id)
+    key = str(feed_name or "").strip().lower()
+    if key and key in data.get("by_feed", {}):
+        return data["by_feed"][key]
+    return data.get("fallback", "")
 
 
 async def generate_sr_sd_ld_async(
@@ -305,7 +364,10 @@ async def generate_sr_sd_ld_async(
     if not content:
         return "", ""
 
-    tpl = prompt_template or _CACHED_SD_LD_PROMPT or _FALLBACK_SD_LD_PROMPT
+    tpl = prompt_template or _CACHED_SD_LD_PROMPT
+    if not tpl:
+        logger.error(f"SR SD/LD prompt not loaded from consolidated sheet for {domain}.")
+        return "", ""
     if "XX" in tpl:
         prompt_msg = tpl.replace("XX", content)
     else:

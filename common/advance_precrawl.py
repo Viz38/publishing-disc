@@ -215,12 +215,11 @@ def initialize_fleet_exclusion_pool(gc=None) -> Set[str]:
             except Exception as pe:
                 logger.warning(f"Could not read local precrawl for {s_target['folder']}: {pe}")
 
-    fleet_domain = os.getenv("FLEET_DOMAIN", "rajath.world").strip() or "rajath.world"
     fleet_staged_endpoints = [
-        f"https://{os.getenv('SHEET1_HOST', f'5080-sheet1.{fleet_domain}')}/fleet/staged-domains",
-        f"https://{os.getenv('SHEET2_HOST', f'5080-sheet2.{fleet_domain}')}/fleet/staged-domains",
-        f"https://{os.getenv('SHEET3_HOST', f'5321-sheet3.{fleet_domain}')}/fleet/staged-domains",
-        f"https://{os.getenv('SHEET4_HOST', f'5321-sheet4.{fleet_domain}')}/fleet/staged-domains",
+        "https://5080-sheet1.rajath.world/fleet/staged-domains",
+        "https://5080-sheet2.rajath.world/fleet/staged-domains",
+        "https://5321-sheet3.rajath.world/fleet/staged-domains",
+        "https://5321-sheet4.rajath.world/fleet/staged-domains",
     ]
     auth_header = _get_fleet_auth_headers()
     for ep in fleet_staged_endpoints:
@@ -653,13 +652,13 @@ async def run_precrawl_for_sheet(target: Dict[str, Any], budget: Optional[int] =
     # =========================================================================
     fleet_role = os.getenv("FLEET_ROLE", "main").strip().lower()
     sheet_num = target.get("num")
-    if fleet_role in ("main", "operations") and sheet_num and sheet_num in (1, 2, 3):
+    if fleet_role == "main" and sheet_num and sheet_num in (1, 2, 3):
         next_num = sheet_num + 1
         fleet_domain = os.getenv("FLEET_DOMAIN", "rajath.world").strip() or "rajath.world"
         next_urls = {
-            2: f"https://{os.getenv('SHEET2_HOST', f'5080-sheet2.{fleet_domain}')}/discovery/advance-precrawl",
-            3: f"https://{os.getenv('SHEET3_HOST', f'5321-sheet3.{fleet_domain}')}/discovery/advance-precrawl",
-            4: f"https://{os.getenv('SHEET4_HOST', f'5321-sheet4.{fleet_domain}')}/discovery/advance-precrawl",
+            2: f"https://5080-sheet2.{fleet_domain}/discovery/advance-precrawl",
+            3: f"https://5321-sheet3.{fleet_domain}/discovery/advance-precrawl",
+            4: f"https://5321-sheet4.{fleet_domain}/discovery/advance-precrawl",
         }
         next_url = next_urls.get(next_num)
         if next_url:

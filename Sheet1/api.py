@@ -334,9 +334,41 @@ async def _delayed_smart_resume(req: RunRequest, delay_sec: int):
     logger.info(f"🚀 Autonomously resuming pipeline: start_row={req.start_row}, mode={req.mode}, sheet_id={req.sheet_id}")
     await run_pipeline_task(req)
 
+async def _ie_clear_time_monitor_task():
+    """
+    Runs the 5-minute IE Clear Time + P0 Dispatch + SS FWD Handoff monitor on Sheet1.
+    Guarded by ENABLE_IE_MONITOR (defaults to 'true' on Sheet1).
+    """
+    enabled = os.getenv("ENABLE_IE_MONITOR", "true").strip().lower() in ("1", "true", "yes")
+    if not enabled:
+        logger.info("IE Clear Time Monitor disabled via ENABLE_IE_MONITOR.")
+        return
+
+    interval = int(os.getenv("IE_MONITOR_INTERVAL_SECONDS", "300"))
+    await asyncio.sleep(15)
+    logger.info(f"🧭 Starting IE Clear Time & P0 Dispatch Monitor (interval={interval}s)...")
+
+    while True:
+        try:
+            try:
+                from common.pipeline_engine import get_gspread_client
+            except ImportError:
+                from main import get_gspread_client
+            from common.ie_router import run_ie_clear_time_monitor
+
+            agc_mgr = await get_gspread_client()
+            await run_ie_clear_time_monitor(agc_mgr, interval_seconds=interval)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            logger.error(f"IE Monitor loop crashed, retrying in 60s: {err}")
+            await asyncio.sleep(60)
+
+
 @app.on_event("startup")
 async def startup_event():
     asyncio.create_task(_daily_5am_ist_watchdog())
+    asyncio.create_task(_ie_clear_time_monitor_task())
 
     # Check if previous execution died due to desktop shutdown / power cut / reboot
     should_resume, saved_state = EXEC_TRACKER.should_auto_resume()

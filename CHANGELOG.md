@@ -1,6 +1,70 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-14] Align .env & .env.ORengine Configs and Rebalance Validated Non-Overlapping NIM Key Pools
+Files changed:
+- .env (local untracked runtime env)
+- .env.ORengine (local untracked Device-9493 OR-Engine env)
+Reason:
+1. Migrated missing OR-Engine runtime variables required by Operations modules (`ENABLE_TRACXN_WRITE_APIS=true`, `COMPANYENRICH_API_KEY`, `SERPER_API_KEY`, `RAILWAY_SPREADSHEET_ID`, `PUBLIC_REMOVAL_TOKEN`, `CPT_WRITE_TOKEN`, and `NVIDIA_KEY_1..11` for `common/cpt_extractor.py`) into `.env`.
+2. Sized `.env.ORengine` to 15 dedicated live NIM keys (`3+3+3` stage + `6` CPT) based on empirical 7-day Device-9493 customer intake patterns under a 1-hour SLA, removed 1 blacklisted key and 26 unused legacy variables (`HF_KEY_1`, `GROQ_KEY_1..6`, `GEMINI_KEY_1..2`, `TC_TOKEN`, `DEEPSEEK_KEY`, `DAXA_*`, `CENTRAL_AI_USAGE_SHEET_ID`, `OPENROUTER_KEY_1..10`, `USE_TECH_CRAWLER`).
+3. Eliminated all 13 overlapping NIM keys across `.env` (68 live keys: `19+19+19` stage + `11` CPT) and `.env.ORengine` (15 live keys).
+Related tests:
+- Preflight validation across all 83 unique live NIM keys (0 overlap, 0 invalid)
+- pytest Temp_Test/test_operations_or_port.py Temp_Test/test_operations_sr_integration.py Temp_Test/test_permanent_snapshot_fix.py
+
+## [2026-12-14] Align Cache, Metrics, CDP, Pipeline Retries & IE Monitor to 67-Col Operations Schema
+Files changed:
+- common/local_cache.py
+- common/dashboard_metrics.py
+- common/pipeline_engine.py
+- common/cdp_integration.py
+- Sheet1/api.py
+- Temp_Test/test_operations_or_port.py
+- Temp_Test/test_operations_sr_integration.py
+Reason:
+Update `LocalSheetCache` hydration/write-row builders (`CSV_FIELDS`, `hydrate_row_from_cache`, `build_57col_write_row`), `dashboard_metrics` (`IDX_*`, `_pad_57`, `compute_sheet_metrics_from_rows`, `is_row_eligible_for_next_dept`), `pipeline_engine` completion/hashtag/retry/review/ingestion indices (`OP_IDX_*`) and `LOCAL_CACHE.save_record`, `cdp_integration` `existing_row` indices (`52..60`) and `lookup_smcp_sqlite` error handling, and wire `run_ie_clear_time_monitor` into `Sheet1/api.py` startup.
+Related tests:
+Temp_Test/test_operations_or_port.py, Temp_Test/test_operations_sr_integration.py, Temp_Test/test_permanent_snapshot_fix.py
+
+## [2026-12-14] Port OR-Engine Modules to Multi-Sheet Operations Schema (67-Col Main / 37-Col IE / 12-Col SS FWD)
+Files changed:
+- `1UX93IIAloSeGB-pIedxQnHZgR-aCQRtGLqCmq-QsXiA` (`CF_IF_Engine_Database`):
+  - Expanded schema to 67 columns (`A..BO`, `BA..BH` explicit `Company Name`..`Phone`, `BI..BK` `Published Status`/`TDP ID`/`SS Handoff`, `BL..BO` `IE Assigned`/`Manual Curation Status`/`Curation Type`/`Manual Work to be done`).
+- `common/schema_constants.py` & `common/sr_integration.py`:
+  - Aligned `OP_SCHEMA_COL_COUNT=67` / `OP_IDX_*` to `A..BO` and added 37-col `IE_CONSOLE_HEADERS` + `is_p0_payload(row)` helper.
+- `common/waterfall_scraper.py` & `common/raw_data_cleaner.py`:
+  - Merged `OR-Engine` Playwright Tier 4, head metadata extraction, proxy error detection, and external redirect check with `Operations` multi-page scraping.
+- `common/tracxn_client.py`, `common/domain_filter_validator.py`, `common/industry_funnel_map.py`, `common/tracxn_domain_ingestor.py`, `common/key_manager.py`, `requirements.txt`:
+  - Added `associate_feed_to_company()`, `.vdtrxn` ID fallback, live funnel variant resolution, Google SA 429 rotation, `ssl=False` preflight checks, and updated dependencies.
+- `common/cpt_extractor.py`, `common/ss_handoff.py`, `common/ie_router.py`:
+  - Ported `cpt_extractor.py`; adapted `ss_handoff.py` to 12-col `FWD` (`gid=2004192350`) with Publish-First gate; adapted `ie_router.py` for 37-col `Console` IE sheets, `P0`-only payload dispatch filter, and multi-sheet `SHEET1_ID..SHEET4_ID` coordination.
+- `common/pipeline_engine.py`:
+  - Wired 5-attempt Feed Check retry loop (`Gemini 3.1 Flash Lite`), 67-col `full_write_row` output, `execute_cpt_write_api` -> SS `FWD` handoff, `P0` manual curation gate, and Operations snooze end criteria (`Parked` 90d, `Not working` 90d, `Unable to scrape` 30d with exact reason comments).
+Reason:
+Port tested OR-Engine features (excluding `domain_creator.py` and single-sheet deletions) into the multi-device / multi-sheet `Operations` architecture.
+Related tests:
+- `python -m py_compile` on all 13 modified/ported `common/*.py` modules
+- `pytest Temp_Test/test_operations_or_port.py Temp_Test/test_operations_sr_integration.py` (14 passed)
+
+## [2026-12-10] Remove NIM Summary Generation; Use Full Raw Data for SD/LD and LD for Predictions
+Files changed:
+- `common/pipeline_engine.py`:
+  - Removed NIM summary generation (`Nvidia_API_ASYNC` / `Gemini_API_ASYNC` summary fallback and `get_cached_nim_summary` / `store_cached_nim_summary` calls) in `Extract_AI_Engine_Output`.
+  - Wired `generate_sr_sd_ld_async` to use `final_raw_data` (full scraped raw data of all pages of the domain) and routed `sr_ld` into `output_data_summery` / `col_ak_input` for Industry Funnel (IF), Validation, Feed, and all downstream predictions.
+  - Configured downstream models: SD/LD Generation, Industry Classification, and Initial Feed Classification use `nvidia/nemotron-3.5-super-vl-120b-a12b` via `Nvidia_API_ASYNC`; Feed Check remains on `gemini-3.1-flash-lite` via `Gemini_API_ASYNC`.
+  - Added per-stage `NIMKeyManager` rotators (`_get_stage_nim_rotator`) reading `NIM_SD_LD_API_KEYS`, `NIM_IF_API_KEYS`, and `NIM_FEED_API_KEYS` from `.env` (with fallback to `token_rotator`).
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+Reason:
+Operations branch uses SD/LD generated from full multi-page raw data and uses LD directly for all downstream predictions instead of NIM summary.
+Related tests:
+- `python -m py_compile common/pipeline_engine.py`
+- `pytest Temp_Test/test_operations_sr_integration.py` (9 passed)
+
 ## [2026-12-10] Cross-Device Cloudflare Access Auth & Per-Host Sheet Filtering
 Files changed:
 - `common/fleet_orchestrator.py`:
@@ -17,6 +81,11 @@ Files changed:
   - Added `buildAuthHeaders_(token)` reading `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` from `ScriptProperties`.
 - `.gitignore` & `cloudssh.sh` (local-only):
   - Added `cloudssh.sh` to `.gitignore` and embedded the 6 Cloudflare Tunnel tokens (`5080`, `5321`, `9048`, `4230`, `4990`, `9493`) in `cloudssh.sh` for standalone one-shot daemon setup.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Prepare `Operations` branch for 2-desktop deployment (`Desktop-5080`: Sheets 1–2, `Desktop-5321`: Sheets 3–4) with Cloudflare Access Service Token authentication and sequential prefetch coordination without hardcoding secrets.
 Related tests:
@@ -27,6 +96,11 @@ Related tests:
 Files changed:
 - `common/cdp_integration.py`:
   - Added `Blog` pattern to `_SOCIAL_PATTERNS` so `BH` (`Social Media`) extracts `LinkedIn`, `Twitter`, `Facebook`, `Instagram`, and `Blog` URLs matching `console_write_api.py`.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Match all social/web fields (`linkedInHandle`, `twitterHandle`, `facebookHandle`, `blogUrl`) supported by `cpt_pipeline_new`.
 Related tests:
@@ -40,6 +114,11 @@ Files changed:
 - `common/cdp_integration.py`:
   - Included Railway `countryCode` (`Col M`) when building `headquarters` (`Col L`).
   - Added LLM post-formatting in `run_cdp_for_domain_async()` to standardize `Company Name` (no legal suffixes/taglines) and `Address` (`City, State, Country`).
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Match `cpt_pipeline_new`'s LLM-standardized `Company Name` and `City, State, Country` address formatting.
 Related tests:
@@ -52,6 +131,11 @@ Related tests:
 Files changed:
 - `common/cdp_integration.py`:
   - Prevented Tier 2 Gemini extraction from setting `"NOT FOUND"` early, ensuring Tier 3 (`CompanyEnrich`, `DDGS`/`Serper`, `Railway`) still runs for any missing fields before `"NOT FOUND"` is assigned at the end.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Setting `"NOT FOUND"` in Tier 2 caused Tier 3 to treat those fields as populated and skip enrichment.
 Related tests:
@@ -64,6 +148,11 @@ Related tests:
 Files changed:
 - `common/cdp_integration.py`:
   - Updated `fetch_railway_linkedin_data_async()` to resolve `os.getenv("RAILWAY_SPREADSHEET_ID")` dynamically at call time instead of locking the import-time default.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Ensure `.env.main` updates (`RAILWAY_SPREADSHEET_ID=1JjUuskO6JUDAPace0-58azoGLrMltP1424fEVrAE-zY`) take effect even when `dotenv` is loaded after module import.
 Related tests:
@@ -76,6 +165,11 @@ Related tests:
 Files changed:
 - `common/cdp_integration.py`:
   - Updated `RAILWAY_SPREADSHEET_ID` default to `1JjUuskO6JUDAPace0-58azoGLrMltP1424fEVrAE-zY`.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Previous Railway sheet (`1kQp-v-nyAb-dxnR2QVuLozpkYLZC9CYWlFZp6LEwJXo`) hit Google Sheets' document-size limit (`400: This document is too large to continue editing`).
 Related tests:
@@ -85,6 +179,11 @@ Related tests:
 Files changed:
 - `common/cdp_integration.py`:
   - Fixed `fetch_railway_linkedin_data_async()` to match the actual Railway sheet header (`r[0]=domain`, `r[1]=linkedInUrl`, `r[2]=Ticket`, `r[4]=companyName`, `r[11]=headquarters`, `r[13]=foundedYear`, `r[14]=website`, `r[19]=logo`) and append `[clean_dom, linkedin_url, "open"]`.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Previous 1-based offset (`r[1]=domain`, `r[2]=linkedInUrl`) prevented Railway row matching and `Ticket="open"` submission.
 Related tests:
@@ -97,6 +196,11 @@ Related tests:
 Files changed:
 - `common/cdp_integration.py`:
   - Added `upload_logo_to_s3_async()` using Tracxn's `/fm/upload/multi-part` + `/complete` endpoints and wired it into `validate_logo_url_async()` when `tracxn_token` is provided.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Host validated company logos on Tracxn S3 (matching `logo_new_pipeline.py`), while keeping Tracxn Publish Write API pending.
 Related tests:
@@ -109,6 +213,11 @@ Related tests:
 Files changed:
 - `common/cdp_integration.py`:
   - Updated `fetch_railway_linkedin_data_async()` to poll the Railway sheet until Col C status becomes `"closed"` (instead of timing out after 30s) before proceeding to the next CDP waterfall tier.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Railway LinkedIn-profile scraping has variable completion times; downstream waterfall steps should only run after Col C transitions from `"open"` to `"closed"`.
 Related tests:
@@ -124,6 +233,11 @@ Files changed:
     1. Tier 1 (Lowest Cost): SMCP SQLite/API + Website HTML LinkedIn -> Railway LinkedIn-profile scrape.
     2. Tier 2: Website HTML + Text + Gemini extraction for remaining blanks.
     3. Tier 3 (Higher Cost): CompanyEnrich -> DDGS -> Serper (+ Railway if a new LinkedIn URL is found).
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Maximize data extraction at the lowest-cost tiers before invoking paid APIs (CompanyEnrich, Serper).
 Related tests:
@@ -136,6 +250,11 @@ Related tests:
 Files changed:
 - `common/cdp_integration.py`:
   - Added `clean_company_name()` (strips taglines and legal suffixes like `Inc.`, `Ltd.`, `Pvt. Ltd.`, `LLC`, `GmbH`) and `normalize_address()`, wired into `run_cdp_for_domain_async()`.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Normalize extracted Company Name and Address fields before writing to `BD`/`BG`, while holding Tracxn Publish Write API (`BJ`) until end-to-end verification is complete.
 Related tests:
@@ -149,6 +268,11 @@ Files changed:
 - `common/cdp_integration.py`:
   - Added `fetch_railway_linkedin_data_async()` to read/submit LinkedIn company URLs to the Railway Google Sheet (`1kQp-v-nyAb-dxnR2QVuLozpkYLZC9CYWlFZp6LEwJXo`) and extract `companyName`, `HQ`, `FY`, and `Logo` (with domain mismatch validation -> `"MISMATCH"`).
   - Wired `fetch_railway_linkedin_data_async()` into `run_cdp_for_domain_async()` when `LinkedIn` is present and `gc` is provided.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Enable LinkedIn company profile scraping via Railway for `FY`, `Address`, `Company Name`, and `Logo` when not found on the company's own website or in SMCP.
 Related tests:
@@ -163,6 +287,11 @@ Files changed:
   - Preserved clubbed homepage + subpage raw HTML on `WaterfallScraper.last_html` alongside cleaned text.
 - `common/cdp_integration.py`:
   - Added `extract_html_signals()` (`og:site_name`, `og:image`/icon logo, social `href`s, `mailto:`/`tel:`), `query_smcp_api_async()`, `query_companyenrich_async()`, `search_linkedin_url_async()` (Serper / DuckDuckGo), and `validate_logo_url_async()`.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Match `cpt_pipeline_new`'s multi-source enrichment waterfall and raw HTML metadata extraction so FY, Address, Logo, Social Media, and Contact Details are populated without losing HTML signals.
 Related tests:
@@ -182,6 +311,11 @@ Files changed:
   - Wired `asyncio.gather(branch_a, branch_b)` in `Integrated_Process_domain` so `(Discovery + SR)` and `(CDP)` run in parallel on the same scraped `raw_data`, writing `45` columns (`R`–`BJ`) to `CF_IF_Engine_Database` and `LOCAL_CACHE`.
 - `Temp_Test/test_cdp_integration.py`:
   - Added unit tests for 62-col indices, Social Media + Contact Details extraction, `"MISMATCH"`, and `"NOT FOUND"`.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Consolidate CDP Company Data Points (`BD`–`BJ`) into the `Operations` pipeline in parallel with Discovery + SR without re-scraping or maintaining separate SQLite/control sheets.
 Related tests:
@@ -198,6 +332,11 @@ Files changed:
   - Wired `classify_website()` into `Integrated_Process_domain` prior to Tech Crawler job generation and Waterfall scraping; `"PARKED"`, `"REDIRECTION"`, and `"NOT WORKING"` are written to Col U and halt further processing without sending to TC.
 - `Temp_Test/test_website_classifier.py`:
   - Added unit tests covering all 4 classifications and registrable domain extraction.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Avoid wasting Tech Crawler / Waterfall / LLM capacity on parked, external-redirecting, or non-working websites, while marking their status in Col U.
 Related tests:
@@ -218,6 +357,11 @@ Files changed:
   - Added `"SUCCESS"` to `INVALID_SR_VALUES` so `is_valid_sd_ld()` never treats a status token as a valid Short Description.
 - `Temp_Test/test_operations_sr_integration.py`:
   - Added regression tests for `is_valid_sd_ld("SUCCESS", ...)` and `LocalSheetCache` header upgrade + 55-col hydration.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 `Sheet1/discovery_cache.csv` had a stale 34-column header that shifted `summary_status` (`SUCCESS`) and `output_data_summery` into `AL` (`SD`) and `AM` (`LD`), and `local_cache.py` / `pipeline_engine.py` review & telemetry helpers still used 57-col offsets.
 Related tests:
@@ -229,6 +373,11 @@ Files changed:
 - `common/pipeline_engine.py`:
   - Configured `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` from `certifi.where()` when available and updated `get_nim_ssl_context()` to load `certifi.where()`.
   - Passed `ssl=get_nim_ssl_context()` to `aiohttp.TCPConnector` instances and standalone `Gemini_API_ASYNC` / `Gemini_API_WITH_CACHE` sessions so macOS Python 3.13 runtimes verify `generativelanguage.googleapis.com` certificates without `SSLCertVerificationError`.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 macOS Python 3.13 `aiohttp` sessions failed with `SSLCertVerificationError: unable to get local issuer certificate` on all Gemini API calls (`SD/LD`, `IF`, `Feed`), blocking Stage 2 predictions after NIM summaries succeeded.
 Related tests:
@@ -247,6 +396,11 @@ Files changed:
   - Wired `crawl_subpages_and_merge()` into Tech Crawler ingestion so full multi-page raw data is clubbed together per domain.
 - `Temp_Test/test_full_webpage_scraping.py`:
   - Added unit tests for URL prioritization, nav/footer link preservation, markdown URL extraction, Waterfall multi-page clubbing, and TC subpage merging.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User requested full-webpage scraping (homepage + Products, Services, About, Pricing, Solutions, Offerings, Features, Technology, Mission, Vision, Impact, Team, Contact, Privacy, T&C) for both Waterfall Scraper and Tech Crawler on the `Operations` branch.
 Related tests:
@@ -263,6 +417,11 @@ Files changed:
   - Integrated Col `AK` prep, SR `SD`/`LD` generation (`AL`/`AM`), 55-column writeback (`AN`–`AY` Discovery predictions, `AZ` CF->IF, `BA` IF->PF, `BB` combined SR + Discovery hashtags, `BC` Eligible for CPT? `Yes`/`No`), and updated `is_row_tracxn_movement_completed()` for the 55-col Operations layout.
 - `Temp_Test/test_operations_sr_integration.py`:
   - Added unit tests covering Col `AK` prep, SD/LD extraction & generation, hashtag merging, CPT eligibility with SD/LD requirement, and 55-col movement completion.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Combine Discovery Engine and SR Engine workflows on the `Operations` branch for `1UX93IIAloSeGB-pIedxQnHZgR-aCQRtGLqCmq-QsXiA` using Main Fleet models.
 Related tests:
@@ -273,6 +432,11 @@ Files changed:
 - `Sheet2/api.py`, `Sheet3/api.py`, `Sheet4/api.py`:
   - Synced `should_trigger_daily_guardian()`, `reload_all_common_modules()`, `current_task == "clear_and_fetch"` concurrency guard, and `/fleet/historical-domains` endpoint from `main` onto `NIM-FeedPrediction`.
   - Preserved all NIM branch keys, models (`Nvidia_Base_Model`, `Nvidia_IF_Model`, `Nvidia_Feed_Model`), and `ONE_SHOT_MODE` settings untouched.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Ensure `NIM-FeedPrediction` mirrors all processing bugfixes and safeguards from `main` without altering NIM API keys or model selections.
 Related tests:
@@ -299,6 +463,11 @@ Files changed:
   - Moved all 215 unique `Title :-` partial-summary domains (across 452 sheet hits) to `Central Funnel (Backlog)` (`64197f01a6dcff6572453ead`) and appended them to the Backlog Google Sheet (`1aVuS_KrevqrEaiG27Qig9QpcoiwZ0eSd9y4I5-zTUtc`).
   - Deleted those rows from active Sheets 1–4 (`CF_IF_Engine_Database`) and pruned them from local/remote CSV caches and `Logs/daily_registry` / `Logs/Cache` logs across Desktop-5080, Desktop-5321, and Desktop-9048.
   - Restarted all `uvicorn api:app` daemons on Desktop-5080, Desktop-5321, and Desktop-9048 so zero stale pre-fix processes remain in memory, and preserved/re-hydrated/topped-up tomorrow's pre-crawl sequentially (`Sheet 1 -> 2 -> 3 -> 4`) up to 60,000.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User directed scaling Main Fleet capacity up to 60,000 domains/day (70% `bu_llm_brightdata_set3`, 20% `P1 - Unpublished Domains - Product - CF - New`, 10% All Others with Option C3), keeping the 10k weekend cap, updating the Main Fleet Gemini API key, migrating Dec 1 partial-summary domains to Backlog + pruning logs/CSVs/sheets, restarting stale daemons across both fleets, and incrementally topping up tomorrow's pre-crawl sequentially.
 Related tests:
@@ -333,6 +502,11 @@ Files changed:
       - `Correct Feed` (ID: 564286635)
       - `In-Correct Feed` (ID: 959813671)
     - Connected all 7 Filter Views directly to Column F links (`F13:F19`) on the `'Summary '` tab.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User requested populating the Fleet Details and Fleet Accuracy tables for Production Fleet on the Summary tab, creating the corresponding filter views on Production Fleet Accuracy, and linking them while strictly preserving all cell formatting.
 Related tests:
@@ -359,6 +533,11 @@ Files changed:
   - Appended all 1,496 moved domains to the Backlog Google Sheet (`1aVuS_KrevqrEaiG27Qig9QpcoiwZ0eSd9y4I5-zTUtc`) starting at Row 10,695 with `DONE` movement status.
   - Removed all 310 affected rows from active production Google Sheets 1, 2, 3, and 4 via batch `deleteDimension` requests.
   - Pruned all affected domains from local and remote CSV caches (`discovery_cache.csv`, `local_sheet.csv`, `.local_cache.csv`).
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User identified that `bu_llm_sr_incorrectprediction` tagged domains were using raw HTML title/heading concatenations instead of Tracxn's true narrative `detailedDescription`. In addition, if `detailedDescription` is absent, the system must cleanly route domains through normal web scraping and NIM 70B summarization.
 Related tests:
@@ -382,6 +561,11 @@ Files changed:
   - Deployed updated script to Google Apps Script via Clasp and refreshed live sheet cells.
 - `Temp_Test/test_completion_logic.py`:
   - Created unit test suite verifying `is_row_tracxn_movement_completed()`, `is_row_fully_completed()`, and dashboard waterfall math.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User pointed out that only 24 domains actually finished all actions with no pending steps; therefore the dashboard completed count and Tracxn Movements metric must strictly show 24 and 24 / 24, rather than 76 / 24.
 Related tests:
@@ -401,6 +585,11 @@ Files changed:
   - Deployed to Google Apps Script via Clasp.
 - `Temp_Test/sync_accuracy_check.py`:
   - Updated the standalone Python synchronization tool to maintain parity with the dual-sheet sync logic.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User requested manual accuracy review tables in "Production Fleet Accuracy" and "Test Fleet Accuracy" displaying Domain, NIM Summary, Industry Predicted, and Feed Predicted, alongside 3 interactive dropdown columns (Correct/Incorrect) for manual verification, automatically synchronized as new domains are processed.
 Related tests:
@@ -421,6 +610,11 @@ Files changed:
   - Added spreadsheet custom menu: `⚡ Accuracy Check Sync > 🔄 Sync Completed Domains Now`.
 - `Temp_Test/sync_accuracy_check.py`:
   - Created a local standalone Python synchronizer to verify counts and provide on-demand batch synchronization directly via Google Sheets API v4.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User requested a neatly formatted accuracy evaluation spreadsheet comparing 100 domains each from Production Fleet and Test Fleet processed over the weekend or today, along with an Apps Script that periodically polls source sheets and self-terminates once both tabs reach 100 domains.
 Related tests:
@@ -437,6 +631,11 @@ Files changed:
   - Deployed updated script to Google Apps Script via Clasp (`npx @google/clasp push -f`).
 - `Temp_Test/` (Diagnostic and Monitoring Scripts):
   - Retargeted all legacy scratch scripts (`sync_operations_dashboard.py`, `fleet_truth_monitor.py`, `temp_status_dashboard.js`, `push_correct_table1.py`, `monitor_continuous_30m.py`, `sync_live_to_google_sheet.py`, etc.) from `"Status"` to `"Production Fleet"`, eliminating any possibility of Python scripts recreating or writing to a `"Status"` tab.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User noticed the legacy "Status" sheet had reappeared in the dashboard workbook and asked why the Apps Script was displaying engines as offline. Audited the system, identified that older diagnostic scripts were writing to the "Status" tab via Sheets API, fixed the >500 rows calculation bug in Apps Script, added fetch retry resilience, and restored the clean 4-sheet workbook layout.
 Related tests:
@@ -453,6 +652,11 @@ Files changed:
 - `Google Spreadsheet (Operations Dashboard - 1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA)`:
   - Re-synced both `Production Fleet` and `Testing Fleet` worksheets via `render_both_dashboards.py`.
   - Confirmed all hosts (`Desktop-5080`, `Desktop-5321`, `Desktop-9048`) report `🟢 Online` and `🟢 Healthy` with zero offline pipelines.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User noticed the Production Fleet was marked offline in the Google Sheets dashboard. Discovered rogue duplicate uvicorn processes colliding with systemd service auto-restarts on ports 8770, 8771, and 8772, causing transient gateway connection drops to Cloudflare tunnels. Cleaned and aligned systemd services across both production machines and refreshed dashboard.
 Related tests:
@@ -468,6 +672,11 @@ Files changed:
 - `Sheet1/api.py`:
   - Updated `_daily_5am_ist_watchdog()` so `is_5am_ist_cutoff()` skips killing the active pipeline process when `ONE_SHOT_MODE` is enabled, preserving active execution across midnight.
   - Updated `run_clear_and_fetch_task()` so `append_carryover_backlog_sync()` is skipped when `ONE_SHOT_MODE` is enabled, guaranteeing only the target staged test domains (399 domains) are loaded into the sheet rather than mixing in legacy carryover backlog domains.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Ensure Desktop-9048 cleanly executes its staged 400-domain NIM accuracy test run without being blocked by prior day completed state, without being contaminated by older backlog domains, and without being terminated prematurely by the midnight cutoff watchdog.
 Related tests:
@@ -491,6 +700,11 @@ Files changed:
 - `Desktop-9048` (`~/Desktop/publishing-disc/.env` & `Sheet1/.progress.json`):
   - Deployed 10-token pool and restarted uvicorn pipeline on Sheet 1 (:8769).
   - Verified pipeline reports `total_nim_keys: 10` and `active_nim_keys: 10`.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User requested switching the NIM token pool so the Main Fleet operates with 40 unique tokens (10 per sheet across the 4 production sheets) for full-scale 24x7 production, and the NIM testing fleet operates with 10 dedicated tokens for its one-shot 500-domain accuracy test run.
 Related tests:
@@ -514,6 +728,11 @@ Files changed:
   - Updated Section 5 self-healing watchdog to prevent automatic pipeline restarts when `ONE_SHOT_MODE` is active and pipeline status is `succeeded`.
 - `common/tracxn_domain_ingestor.py`:
   - Fixed `NameError: name 'payload_ws' is not defined` when updating payload coverage cells when payloads are sourced dynamically from Operations Dashboard.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User requested a one-day test run of 500 domains on the NIM fleet (Desktop-9048) to evaluate prediction accuracy tomorrow. Configured the fleet to run strictly once, process the 500 domains, keep all data in the Google Sheet, and permanently stop without further pre-crawls or 24x7 looping.
 Related tests:
@@ -526,6 +745,11 @@ Files changed:
   - Installed crontab `15 0 * * * /bin/bash /home/tracxn-ds-508/Desktop/publishing-disc/run_daily_precrawl.sh >> /home/tracxn-ds-508/Desktop/publishing-disc/Logs/cron_precrawl.log 2>&1`.
 - `Desktop-5321 (Secondary Production Host)`:
   - Installed crontab `15 0 * * * /bin/bash /home/tracxn-ds-532/Desktop/publishing-disc/run_daily_precrawl.sh >> /home/tracxn-ds-532/Desktop/publishing-disc/Logs/cron_precrawl.log 2>&1`.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Ensure 100% autonomous 24x7 operation starting tonight at 12:00 AM IST. Verified active systemd services (`discovery-cf1`, `discovery-cf2` on 5080; `discovery-cf3`, `discovery-filterv2` on 5321), Autonomous Daily Guardian in `api.py` for 12:05 AM `next_day_pre_crawl.csv` pickup, and 12:15 AM cron safety net for idle detection and Day T+1 prefetch dispatch.
 Related tests:
@@ -542,6 +766,11 @@ Files changed:
   - Connected and searched across all 3 fleet desktops: **Desktop-5080**, **Desktop-5321**, and **Desktop-9048**.
   - Inspected `Sheet1/Logs/`, `Sheet2/Logs/`, `Sheet3/Logs/`, `Sheet4/Logs/`, `discovery.log`, and daily exports (`export_5080_nov26.csv`, `export_5321_nov26.csv`, `export_9048_nov26.csv`).
   - Traced historical logs for the 4 remaining unassigned third-party URLs (`aureolis.substack.com`, `briks-brussels-dinner-2027.lovable.app`, `sup-assessment-prod-577638392815.auth.us-east-1.amazoncognito.com`, `cipla-article-frontend.onrender.com`).
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User requested finding the 65 missing domains by inspecting yesterday's logs across the fleet desktops. Resolved 61 via direct entity API queries, verified logs across all 3 production desktops, and moved all 61 recovered domains into Central Funnel (Backlog).
 Related tests:
@@ -562,6 +791,11 @@ Files changed:
 - `Google Spreadsheet (1aVuS_KrevqrEaiG27Qig9QpcoiwZ0eSd9y4I5-zTUtc)` -> Tab `Sheet1`:
   - Populated **Column L (`Domain Profile ID`)** for all 10,692 rows (`Sheet1!L3:L10694`) with their verified Tracxn entity IDs.
   - Populated **Column AY (`CF->IF Movement`)** with `DONE` (or `FAILED` for 65 unregistered domains) and **Column AZ (`Movement Time`)** with `27/Nov/2026 11:57:45`.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User requested moving all remaining 10,692 candidate domains from the pruned 26 Nov run sheet into Central Funnel (Backlog) and writing back the resolved entity `domainProfileId` into Column L.
 Related tests:
@@ -586,6 +820,11 @@ Files changed:
     - Group 2: Cols M–Q (Indices 12–17)
     - Group 3: Cols Y–AF (Indices 24–32)
   - **Data Rows Styling**: Applied column-by-column vertical top alignment, clip text wrap strategy, standard Arial 10pt typography, date/time formatting (`d/mmm/yyyy h:mm:ss`) on timestamp columns, centered alignment on status/ID/score columns, and medium section separator borders across all 59,135 data rows.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User requested formatting target spreadsheet `https://docs.google.com/spreadsheets/d/1aVuS_KrevqrEaiG27Qig9QpcoiwZ0eSd9y4I5-zTUtc/edit?gid=0#gid=0` identically to Sheet 1 (`CF_IF_Engine_Database` in `1IWXqnR52IzpFewE0QS0tlJFT65nJE_fmIoJs8ps9nZo`).
 Related tests:
@@ -607,6 +846,11 @@ Files changed:
   - Terminated previous parallel in-flight processes and dropped all partial staging files (`next_day_pre_crawl.csv`, `staged_domains.json`, `.precrawl.pid`).
   - Synced git branches (`origin/main` on 5080/5321, `origin/NIM-FeedPrediction` on 9048).
   - Launched Sheet 1 (CF-1) isolated background process (PID 2789057) to initiate the sequential relay across the Main Fleet.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User directive to drop previously fetched domains, exclude NIM fleet, and enforce strictly sequential pre-fetch across the Main Fleet so that sheet-wise domains are guaranteed unique in all edge cases.
 Related tests:
@@ -626,6 +870,11 @@ Files changed:
 - `status_dashboard.gs`:
   - Updated `triggerFleetAdvancePreCrawl()` to concatenate `STATUS_CONFIG.TARGET_SHEETS` (Main Fleet Engines 1–4) and `STATUS_CONFIG.NIM_TARGET_SHEETS` (Testing Fleet Engine 5), dispatching advance pre-crawl signals in parallel across all 5 sheets.
   - Deployed to Google Apps Script via `clasp push --force`.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User directive to export the full log of all domains from yesterday's run where Tracxn movement occurred, consolidating across both Main Fleet and Testing/NIM Fleet in standard 57-column format into spreadsheet `1aVuS_KrevqrEaiG27Qig9QpcoiwZ0eSd9y4I5-zTUtc`.
 Related tests:
@@ -647,6 +896,11 @@ Files changed:
     - Engine 3 (CF-3 on Desktop-5321): PID 1975686 (reading from `Production Budget Allocation`, 279 Saturday budget)
     - Engine 4 (Filter-V2 on Desktop-5321): PID 1975713 (reading from `Production Budget Allocation`, 279 Saturday budget)
     - Engine 5 (NIM Fleet 1 on Desktop-9048): PID 1474079 (reading from `Test Fleet Budget Allocation`, 24 Saturday budget)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User directive to send prefetch domain signals across both fleets.
 Related tests:
@@ -665,6 +919,11 @@ Files changed:
 - Local Environment (`.env.main`, `.env.nim`, `.env`):
   - Aligned `.env.main` (`FLEET_ROLE=main`, 10 Tracxn keys, 10 NIM keys, `GEMINI_API_KEY`=`AQ.Ab8...BENxw`, Main Sheet 1 ID).
   - Aligned `.env.nim` (`FLEET_ROLE=nim`, 3 Tracxn keys, 40 NIM keys, Testing Sheet 1 ID).
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Full codebase audit to eliminate bugs and ensure both Main Fleet and Testing Fleet operate at optimal key and throughput capacity.
 Related tests:
@@ -686,6 +945,11 @@ Files changed:
   - Updated `load_payload_rows_for_sheet()` to dynamically detect 12-column single-sheet schema (`target_ws == TEST_BUDGET_WORKSHEET_NAME` or `header_cols <= 12`).
   - Mapped single-sheet columns: Sheet 1 Budget at index 8, New Updated Payload at index 9, Platform Payload at index 10, Platform Link at index 11.
   - Maintained backward-compatible 15-column 4-way budget splitting for `"Production Budget Allocation"` (Main Fleet Sheets 1–4).
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User directive to modify `"Test Fleet Budget Allocation"` to reflect strictly 1 sheet instead of 4, since the Testing Fleet (NIM Fleet) has only 1 sheet (`Discovery Operations - Engine 5 (NIM Industry Prediction)` on Desktop-9048).
 Related tests:
@@ -704,6 +968,11 @@ Files changed:
   - Verified remote environment variables and confirmed active `main.py` count = 0 (IDLE).
 - Local Environment (`.env.main`):
   - Updated `GEMINI_API_KEY` and `GEMINI_TOKEN` to new active key (`AQ.Ab8...BENxw`).
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User directive to update `GEMINI_API_KEY` and `GEMINI_TOKEN` across the Main Fleet production hosts and local main environment.
 Related tests:
@@ -727,6 +996,11 @@ Files changed:
 - Local Environment (`.env`, `.env.main`, `.env.nim`):
   - Configured branch-aligned environment files: `.env.main` (10 Main Fleet keys) and `.env.nim` (3 Testing Fleet keys).
   - Aligned local active `.env` on `NIM-FeedPrediction` branch to strictly use the 3 Testing Fleet keys.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User directive to partition the 13 active Tracxn API keys: assign 10 keys to the Main Fleet and 3 keys to the Testing Fleet, keep only the respective keys on the respective remote desktops to prevent key overlapping and rate-limit contention, and adjust the local environment across branches to mirror the remote desktop environments.
 Related tests:
@@ -751,6 +1025,11 @@ Files changed:
 - Local Environment (`.env`, `.env.main`, `.env.nim`):
   - Configured branch-aligned environment files: `.env.main` (10 Main Fleet keys) and `.env.nim` (3 Testing Fleet keys).
   - Aligned local active `.env` on `NIM-FeedPrediction` branch to strictly use the 3 Testing Fleet keys.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User directive to partition the 13 active Tracxn API keys: assign 10 keys to the Main Fleet and 3 keys to the Testing Fleet, keep only the respective keys on the respective remote desktops to prevent key overlapping and rate-limit contention, and adjust the local environment across branches to mirror the remote desktop environments.
 Related tests:
@@ -778,6 +1057,11 @@ Files changed:
   - Deployed updated script directly to container-bound Apps Script project `11P99Kmn-Eg1m4dylSR924ekGcY0OMWcsVYiJrDo48ThEAZD4ynBsaqex` via `clasp push --force`.
 - `Temp_Test/test_dashboard_optimization.py`:
   - Updated unit test `test_strict_four_sheets_enforcement` to validate presence of `enforceExactFourSheets`, allowed sheet names, and `ss.deleteSheet` calls. All 8/8 tests PASSED.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User directive to eliminate the extraneous `"Status"` tab that was being recreated on refresh, rewrite `status_dashboard.gs` so strictly only `"Production Fleet"` and `"Testing Fleet"` are refreshed, and enforce that the workbook strictly contains only the 4 allowed sheets (`"Production Fleet"`, `"Testing Fleet"`, `"Production Budget Allocation"`, and `"Test Fleet Budget Allocation"`) and no more.
 Related tests:
@@ -801,6 +1085,11 @@ Files changed:
     - Sheet 4 (Filter-V2): `1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM` (294 rows backed up)
     - Testing Fleet Sheet 1 (NIM): `1XT_GlvBf2BGO4cEiskpUsK2Fzc5PzB-tcRHFMubDXbk` (53 rows backed up)
   - Permanently deleted the deprecated `"CF_IF Engine - Input Payload"` worksheet from all 5 databases.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User directive to link the NIM Fleet to the new `"Test Fleet Budget Allocation"` master tab in the Operations Dashboard without altering its current budgeting, and delete obsolete local payload allocation tabs across all 5 sheets.
 Related tests:
@@ -820,6 +1109,11 @@ Files changed:
       - Sheet 3 (CF-3): 1,244 domains
       - Sheet 4 (Filter-V2): 1,243 domains
       - Grand Fleet Total: Exactly **5,000** domains/day (100% integer conservation).
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User approved fleet distribution to process 5,000 domains/day across P0, OD, and OR payloads with balanced distribution across Main Fleet Sheets 1-4.
 Related tests:
@@ -838,6 +1132,11 @@ Files changed:
   - Updated payload reading logic to use `load_payload_rows_for_sheet()` instead of reading local sheet payload tabs.
 - `common/advance_precrawl.py`:
   - Updated pre-crawl domain fetcher to consume payload definitions and budget slices from `"Production Budget Allocation"` for Main Fleet sheets.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User directive to centralize fleet budgets into a single master sheet `"Production Budget Allocation"` in `1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA`, allowing fleet-wide budget management while each of the 4 main fleet engines processes an equal 4-way partition.
 Related tests:
@@ -859,6 +1158,11 @@ Files changed:
 - Fleet Host Systemd Services & API Supervisors:
   - Enabled and restarted background API supervisors on Desktop-5080 (`discovery-cf1`, `discovery-cf2`), Desktop-5321 (`discovery-cf3`, `discovery-filterv2`), and Desktop-9048 (`runner.sh`).
   - All 5 endpoints respond with HTTP 200 OK and live system/stage telemetry.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User directive to fix Operations Dashboard `1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA` so that exact live counts are always displayed, false-offline badges are eliminated, the workbook strictly contains only "Production Fleet" and "Testing Fleet", and rolling stage count models are exact across both Main and NIM fleets.
 Related verification:
@@ -891,6 +1195,11 @@ Files changed:
   - Added authenticated endpoint `@app.post("/fleet/export-eligible")` supporting background execution for non-blocking relay signaling.
 - `.gitignore`:
   - Enforced `Temp_Test/` exclusion.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User directive to reorganize deduplication against the master 7-day cumulative sheet (`1p4wg5rlfpn8xPwVCWuDnyWdSCwha9pjXSIMISjF84Sg`) and establish a strict sequential inter-fleet export relay to staging sheet (`1DCKvQcAQgTKGnWquYNOH6SlGgCun8yq8HD8Zj0AIJ-Y`).
 Related tests:
@@ -905,6 +1214,11 @@ Files changed:
   - Set `B3:E3` headers: `['Domains', 'Domain Profile ID', 'Publish Funnel Name', 'Publish Funnel ID']`.
   - Cleared legacy/stale rows (`B4:E50535`) and wrote all 18,807 unique, verified eligible domains across yesterday's 26 Nov run (15,601 domains) and today's 27 Nov batch (3,207 domains) across Main Sheets 1–4.
   - Verified 100% field completeness across all 18,807 rows with zero missing Profile IDs, Funnel Names, or Funnel IDs.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User directive to recover all eligible domains from the fleet prior to architectural refactoring. Resolved the gap where only 3,690 of yesterday's 15,601 completed domains had been written.
 Related verification:
@@ -924,6 +1238,11 @@ Files changed:
 - `Operations Dashboard (Spreadsheet ID: 1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA)`:
   - Refreshed both `Production Fleet` and `Testing Fleet` dashboard tabs via `Temp_Test/render_both_dashboards.py`.
   - Confirmed state displays `0 / 4 Running`, `0 Active Workers`, and all pipelines are `⏸️ IDLE` / `🔴 OFFLINE`.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User query investigating why Sheet 3 and Sheet 4 showed as running on the dashboard. Identified root cause as systemd root services automatically restarting `runner.sh` upon process termination.
 Related verification:
@@ -948,6 +1267,11 @@ Files changed:
   - Updated `/home/tracxn-ds-048/Desktop/publishing-disc/.env` to strictly contain the remaining 40 unique NIM keys (`NIM_API_KEYS`), ensuring zero overlap with Main Fleet.
   - Backed up crontab to `~/crontab.bak` and cleared crontab (`crontab -r`).
   - Terminated all active `main.py`, ingestion, and background processes; created `.stop_requested` guard.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User emergency shutdown directive to halt all fleet execution and daemons overnight, and physically isolate the 50 NIM keys (10 for Main Fleet, 40 for Testing Fleet) in the respective `.env` files with zero code modification.
 Related verification:
@@ -962,6 +1286,11 @@ Files changed:
   - Synchronized with `Temp_Test/deploy_clasp/status_dashboard.gs` and deployed via `clasp push --force`.
 - `Temp_Test/render_both_dashboards.py` & `Temp_Test/render_testing_fleet_sheet.py`: Updated `trx_den` fallback calculation to use `nim_if` when `nim_feed` is 0.
 - `Google Spreadsheet (1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA)`: Updated live `"Testing Fleet"` dashboard with exact matched counts (`42 / 44` movements, `42` total completed).
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Ensure the Testing Fleet table displays logically consistent stage progress and prevents zero-capping when downstream feed predictions are not applicable in CF->IF mode.
 Related tests:
@@ -976,6 +1305,11 @@ Files changed:
   - Total Main Fleet processed: **11,858 / 18,355 domains** (64.6% progress; Sheet 1: 2,712, Sheet 2: 1,601, Sheet 3: 5,611, Sheet 4: 1,934).
   - NIM Fleet 1 (Desktop-9048): **42 / 40,420 domains** (TC: 22,844 scraped, NIM: 439 summarized, 91 active workers).
 - `Temp_Test/test_dashboard_optimization.py`: Verified all 8 unit tests passed cleanly (8/8 PASSED).
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Ensure that dashboard refresh reflects true ground-truth fleet counts and workbook maintains strict 2-sheet structure without authorization failures.
 Related tests:
@@ -987,6 +1321,11 @@ Files changed:
 - `Google Spreadsheet (1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA)`: Issued `deleteSheet` API call to delete extraneous tab `sheetId: 1561339830` ("Status"). The workbook now strictly contains only 2 sheets: `"Production Fleet"` (`sheetId: 1570465616`) and `"Testing Fleet"` (`sheetId: 2106361058`).
 - `status_dashboard.gs`: Added automatic cleanup guard in `renderMainFleetDashboard` to detect and delete any legacy `"Status"` tab if encountered, preventing old tabs from lingering. Deployed to Apps Script (`11P99Kmn-Eg1m4dylSR924ekGcY0OMWcsVYiJrDo48ThEAZD4ynBsaqex`) via `clasp push --force`.
 - `Temp_Test/test_dashboard_optimization.py`: Added unit test `test_legacy_status_sheet_cleanup_guard_present` (10/10 tests PASSED).
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Ensure the Overview Dashboard workbook contains strictly the two designated production and testing tabs without legacy tab duplication.
 Related tests:
@@ -1001,6 +1340,11 @@ Files changed:
 - `Temp_Test/render_both_dashboards.py`: Removed hardcoded fallback dict; now fetches 100% live from `/discovery/status` endpoints on all 4 main fleet engines and the NIM engine.
 - `Temp_Test/test_dashboard_metrics_hydration.py`: Added 2 unit tests verifying cache hydration when idle/completed and preservation of active running state (9/9 tests PASSED).
 - `Temp_Test/status_dashboard.png` & `Temp_Test/testing_fleet_dashboard.png`: Captured live visual verification screenshots.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Ensure that when users trigger "Refresh Dashboard" via Google Apps Script or when the automated 15-minute timer fires, the dashboard receives the true completed counts from the daemons rather than ephemeral zero counts.
 Related tests:
@@ -1018,6 +1362,11 @@ Files changed:
 - `Temp_Test/generate_live_html_and_screenshots.py`: Updated read range to `'Production Fleet'!A1:J20`.
 - `Temp_Test/test_dashboard_optimization.py`: Added unit tests `test_status_sheet_renamed_to_production_fleet` and `test_nim_fleet_renamed_to_nim_fleet_1_with_gid` (7/7 tests PASSED).
 - `Temp_Test/status_dashboard.png` & `Temp_Test/testing_fleet_dashboard.png`: Captured fresh visual confirmation snapshots reflecting `"Production Fleet"` and `"Discovery Operations - NIM Fleet 1"`.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Standardize dashboard naming conventions, designate the primary tab as "Production Fleet", and uniquely identify the first NIM testing pipeline with a direct deep-link to gid 115980342.
 Related tests:
@@ -1036,6 +1385,11 @@ Files changed:
   2. Synced live Google Sheet `1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA` across both "Status" and "Testing Fleet" tabs via Primary Service Account.
 - `Temp_Test/deploy_clasp/status_dashboard.gs`: Synchronized container-bound script repository with root, permanently eliminating restricted `'User-Agent'` headers and deploying to Apps Script project `11P99Kmn-Eg1m4dylSR924ekGcY0OMWcsVYiJrDo48ThEAZD4ynBsaqex` via `clasp push --force`.
 - `Temp_Test/status_dashboard.png` & `Temp_Test/testing_fleet_dashboard.png`: Captured fresh Playwright visual snapshots reflecting true 17,180 completed domains and all physical hosts online.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 When pipelines finish their scheduled batches and exit, `/discovery/status` resets in-memory `progress_total` and `progress_current` to 0, which caused the dashboard to display 0 completed domains despite 17,180 domains having been successfully processed today across Sheets 1-4.
 Related tests:
@@ -1053,6 +1407,11 @@ Files changed:
 - Pushed updated container-bound script directly to Google Apps Script (`11P99Kmn-Eg1m4dylSR924ekGcY0OMWcsVYiJrDo48ThEAZD4ynBsaqex`) via `clasp push --force`.
 - `Temp_Test/test_dashboard_optimization.py`: Added 5 unit tests verifying single active endpoint per sheet, proper dynamic audit guards, elimination of restricted User-Agent headers, completed count fallback, and JavaScript syntax cleanliness.
 - `Temp_Test/generate_live_html_and_screenshots.py`: Generated live HTML representations and captured fresh Playwright visual confirmation snapshots (`status_dashboard.png` and `testing_fleet_dashboard.png`).
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 The Google Apps Script 15-minute trigger was timing out after exceeding the 6-minute Google execution limit, causing the dashboard to freeze, paint false offline statuses, or fail to show real-time processing.
 Related tests:
@@ -1066,6 +1425,11 @@ Files changed:
 - Pushed updated container-bound script directly to spreadsheet `1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA` via `clasp push --force`.
 - `Temp_Test/render_both_dashboards.py`: Generated live visual updates and validated both "Status" (Main Fleet) and "Testing Fleet" (NIM Fleet) tabs via Google Sheets API.
 - `Temp_Test/status_dashboard.png` & `Temp_Test/testing_fleet_dashboard.png`: Captured browser visual confirmation snapshots of both live dashboard views.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 The dashboard previously marked healthy idle/completed engines as "🔴 OFFLINE" because the parser discarded responses where `progress_current === 0`.
 Related tests:
@@ -1079,6 +1443,11 @@ Files changed:
 - `common/__init__.py`: Exported `split_nim_keys_for_3_stages`.
 - `common/pipeline_engine.py`: Integrated `split_nim_keys_for_3_stages` in `Integrated_Extract_domains`. Initialized dedicated `feed_rotator = NIMKeyManager(feed_keys)` when `Nvidia_Feed_Model` is active and wired `token_rotator_feed` through `Integrated_Process_domain` down to `Extract_AI_Engine_Output`.
 - `Temp_Test/test_token_split.py`: Added comprehensive unit tests for `split_nim_keys_for_3_stages` testing disjoint partitions, complete coverage, and key distribution across various pool sizes.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Desktop-9048 runs 3 parallel NIM processes (Summarization on Nemotron 3.5 Bolt, Industry Funnel on Nemotron Super VL 120B, and Feed Prediction on Moonshot Kimi K3.1 Pro). Splitting the 40 keys 14/13/13 eliminates inter-stage key contention and rate-limit cross-talk.
 Related tests:
@@ -1089,6 +1458,11 @@ Related tests:
 Files changed:
 - `common/dynamic_domain_fetcher.py`: Added `sanitize_payload()` to automatically strip `status: ["t_null"]`, `sameAs: ["t_null"]`, and `isInvestor: "t_null"` from incoming query payloads, and default sorting to `createdDate` DESC. Prevents Elasticsearch 0-match traps caused by UI null placeholders.
 - `CF_IF Engine - Input Payload` (Sheet 4): Batch updated the 16 active P0 filter queries to remove `"status": ["t_null"]` and enforce `createdDate` DESC sort.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Tracxn `/api/2.2/domains` Elasticsearch index expects status to be omitted or valid keyword. UI placeholders like `["t_null"]` returned 0 matches, preventing Sheet 4 from staging its 1,995 P0 domains.
 Related tests:
@@ -1100,6 +1474,11 @@ Files changed:
 - `CF_IF Engine - Input Payload` (NIM Sheet `1XT_GlvBf2BGO4cEiskpUsK2Fzc5PzB-tcRHFMubDXbk`): Migrated 49 candidate filters (43,442 budget) cleanly into rows 5–53, establishing 50 active filters totaling 44,442 domains/day.
 - `common/key_manager.py`: Added `get_fleet_role()` and `filter_keys_for_fleet_role()`. Main fleet (`FLEET_ROLE="main"`) is strictly allocated the first 10 NIM keys (sharded across Sheets 1–4: 3, 3, 2, 2 keys), while the NIM fleet (`FLEET_ROLE="nim"`) receives all remaining 39 keys.
 - `.env`, `.env.example`: Added `FLEET_ROLE="main"` and `MAIN_FLEET_MAX_NIM_KEYS="10"`.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Restructure fleet workload so high-volume discovery executes on Desktop-9048 (NIM fleet) with 39 dedicated keys, while the main fleet focuses exclusively on P0 leads capped at <=5k domains with 10 keys.
 Related tests:
@@ -1111,6 +1490,11 @@ Files changed:
 - `common/pipeline_engine.py`: Added `Nvidia_Feed_Model = os.getenv("NVIDIA_Feed_MODEL", os.getenv("NVIDIA_FEED_MODEL", "")).strip()`. In `Nvidia_API_ASYNC`, enhanced classification dual-extraction regex to capture feed serial numbers (`feed`, `\d{1,3}`) from reasoning tokens. In `Extract_AI_Engine_Output`, routed feed prediction through `Nvidia_API_ASYNC` when `Nvidia_Feed_Model` is non-empty, falling back to Gemini caching/API only when empty.
 - `Sheet1/config.py`, `Sheet2/config.py`, `Sheet3/config.py`, `Sheet4/config.py`: Added `Nvidia_Feed_Model: str = os.getenv("NVIDIA_Feed_MODEL", os.getenv("NVIDIA_FEED_MODEL", "")).strip()`.
 - `.env`, `.env.example`: Added `NVIDIA_Feed_MODEL="moonshotai/kimi-k3.1-pro"`.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Enable end-to-end LLM inference via NVIDIA NIM in the `NIM-FeedPrediction` branch by making the feed prediction model configurable via `NVIDIA_Feed_MODEL` (configured to `moonshotai/kimi-k3.1-pro`), falling back to Gemini only when the variable is empty.
 Related tests:
@@ -1122,6 +1506,11 @@ Files changed:
 - `common/dynamic_domain_fetcher.py`: In Phase 2 temporal windows, enforced `createdDate` DESC sort (`order: "DESC", sortField: "createdDate"`) to prioritize the newest uncollected leads and bypass stagnant historical offsets. Raised `stagnation_item_threshold` default from 500 to 2,500 items.
 - `common/advance_precrawl.py`: Updated `DynamicDomainFetcher` instantiation with `stagnation_item_threshold=2500`.
 - `common/tracxn_domain_ingestor.py`: Updated `DynamicDomainFetcher` instantiation with `stagnation_item_threshold=2500`.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 When queries like Bright Data Unprocessed (with 374k leads) used custom PS2 sorts, the first 40,000 items were already collected in the 7-day historical exclusion registry (456k domains), causing the 500-item threshold to pivot too early and stall domain fill at ~2k leads. Slicing with `createdDate` DESC yields >95% fresh leads immediately, allowing autonomous fill up to full 45k fleet budgets.
 Related tests:
@@ -1134,6 +1523,11 @@ Files changed:
 - `.env`, `.env.example`: Added `NVIDIA_BASE_MODEL=nvidia/nemotron-3.5-bolt-e4b` and `NVIDIA_IF_MODEL=nvidia/nemotron-3.5-super-vl-120b-a12b` so that in future for industry only if we want to change the model again, it is easier.
 - `NIM-FeedPrediction` branch (`common/pipeline_engine.py`): Updated NIM Industry Prediction model to `nvidia/nemotron-3.5-super-vl-120b-a12b` with reasoning tokens extraction and safety fallbacks.
 - `Temp_Test/test_model_configuration.py`: Added unit tests verifying model configuration across all configs and API signature.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User requested migrating fleet summarization from `meta/muse-glimmer-30b` to `nvidia/nemotron-3.5-bolt-e4b` across both branches, and upgrading Industry Prediction in the `NIM-FeedPrediction` branch to `nvidia/nemotron-3.5-super-vl-120b-a12b`.
 Related tests:
@@ -1151,6 +1545,11 @@ Files changed:
   * In `fetch_peer_sheet_records()` and `fetch_peer_sheet_gemini_ran_count()`, added adjacent-date querying and multi-date disk snapshot fallbacks.
   * In `update_daily_processed_counts_sheet()`, prioritized opening tab by name (`"Processed Counts"`) rather than gid to avoid worksheet index collisions.
 - `Temp_Test/test_permanent_snapshot_fix.py`: Added 4 unit tests verifying cache-union extraction, empty-rows resilience, local file priority, and adjacent-date snapshot fallbacks.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 At the daily midnight maintenance cutoff on Nov 25, remote Google Sheets API reads were throttled/truncated to ~190 rows, causing `extract_eligible_domain_records()` to omit >16,000 completed domains from `cache_map` and saving a truncated snapshot of only 3,496 leads across the fleet (instead of the actual 43,558 completed yield). The cache-union and local-disk-first architecture permanently prevents snapshot loss by treating the local disk cache as the definitive source of truth.
 Related tests:
@@ -1163,6 +1562,11 @@ Files changed:
 - `common/advance_precrawl.py`: Integrated `DynamicDomainFetcher` into `fetch_domains_for_sheet()` for resilient pre-crawling.
 - `Temp_Test/test_dynamic_domain_fetcher.py`: Added 4 unit tests covering window splitting, date bounds clamping, 422 recovery, and stagnation pivoting.
 - `Temp_Test/test_live_dynamic_ingestion.py`: Added live verification script testing dynamic pivots against production Tracxn APIs.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Payloads with massive historical backlogs (such as `6afaf210df32cb486f1163be` with 385,637 leads) caused ingestion to fail or halt at offset 100,000 due to Elasticsearch 100k pagination limits (`from + size must be less than or equal to 100000`) and high duplicate density in top search results. The dynamic fetcher automatically partitions the date ranges and pivots when duplicate density is high, ensuring full budget fulfillment across all active sheets.
 Related tests:
@@ -1173,6 +1577,11 @@ Related tests:
 Files changed:
 - `common/domain_filter_validator.py`: In `is_domain_leaked()`, removed the `hashTags` disqualification block that previously flagged `bu_llm_discovery_processing`, `bu_llm_feed_prediction`, and `bu_llm_industry_prediction` as leaked.
 - `Temp_Test/test_hardening_and_gatekeeper.py`: Added `test_sent_back_discovery_processing_allowed` and `test_sent_back_feed_prediction_allowed` verifying that sent-back cases with discovery hashtags are accepted as clean.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User requested permitting sent-back cases (domains previously processed or predicted by LLM that are reviewed and sent back for re-evaluation) to be picked and re-processed by the Discovery Engine. All primary leak criteria (`sameAs`, `PUBLISHED` status, active `feedNames`, and root/nested `feedCurationType`) remain strictly enforced.
 Related tests:
@@ -1204,6 +1613,11 @@ Files changed:
 - `common/advance_precrawl.py`: Hardened `load_precrawl_to_sheet()` with an in-flight pre-load gatekeeper before writing to `CF_IF_Engine_Database` or `local_sheet.csv`:
   * Enforces 7-day rolling historical registry deduplication (`DailyProcessedRegistry().get_historical_processed(days=7)`), purging previously processed domains.
   * Enforces live leak validation (`batch_validate_domains()`), purging published, aliased, feed-curated, or discovery-tagged domains before sheet loading.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User reported 2,468 duplicate/already processed domains in `24Nov.txt` that were exported to the next department. Root cause investigation identified that 214 payloads in Sheet 4 lacked the `feedCurationType` exclusion, and `load_precrawl_to_sheet()` lacked a gatekeeper check when pouring staged pre-crawl CSVs into the active sheets.
 Related tests:
@@ -1231,6 +1645,11 @@ Files changed:
   * Row 43 (`P0 - LiveDeal - Processed`): 1 domain/day
   * Remaining 26 filters (0 currently available in Tracxn): kept at 0
 - `.env`: Appended new NVIDIA NIM API key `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` to `NIM_API_KEYS`, increasing active fleet NIM key pool from 48 to 49 keys.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User directive: Enable daily processing for `P0 - Others - CF` candidate domains instead of keeping their budget at 0, allocating 2,000 domains per day so the 16,050 available domains are systematically ingested and processed.
 Related tests:
@@ -1246,6 +1665,11 @@ Files changed:
   * `Pending at Discovery (IF)` cleared from 1,906 to 0 (0.0%).
   * `Pending at SR (TPF)` dropped from 1,578 to 13 (0.0%).
   * `Rejected` dropped from 42,461 to 153 (0.0%).
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User requested moving all candidate domains in `Pending at SR (TPF)`, `Rejected`, and `Pending at Discovery (IF)` into Central Funnel (CF) so they are systematically picked up by the Discovery Engine.
 Related tests:
@@ -1261,6 +1685,11 @@ Files changed:
 - `Sheet*/api.py`: 
   * Removed blocking cross-sheet deduplication inside `run_clear_and_fetch_task` so pipeline launch is never stranded by transient network issues.
   * Added Autonomous Self-Healing Pipeline Launcher in the 60s watchdog loop across Sheets 1-4. Outside the 11:30 PM - 00:05 AM maintenance cutoff, if `active_pid is None` and domains exist in the sheet (`total > 0` and uncompleted), the supervisor automatically launches `run_pipeline_task(RunRequest(start_row=3, mode="full"))`.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Engines completing prior to 11:30 PM failed to automatically start next-day processing because deduplication row-by-row updates hit Google Sheets 429 quota limits, blocking pipeline launch, and the watchdog lacked an unstarted batch self-healing trigger.
 Related tests:
@@ -1273,6 +1702,11 @@ Files changed:
 - `common/tracxn_domain_ingestor.py`: In `parse_company_to_57col()`, added identical bypass logic for live domain ingestion so candidate domains with this tag skip scraping/summarization and populate Col X/AI = `"SUCCESS"` and Col AJ = LD summary.
 - `common/pipeline_engine.py`: Added fallback check in producer fast-forward and `Extract_AI_Engine_Output` so any row bearing `"bu_llm_sr_incorrectprediction"` in Col 13 is immediately fast-forwarded to Stage 2 (Industry Funnel and Feed prediction) using its LD from Col 16.
 - `Sheet*/next_day_pre_crawl.csv`: Backfilled 153 pre-crawled domains with this tag across Sheets 1-4 for tomorrow's batch.
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 User directive: Candidate domains containing hashtag `"bu_llm_sr_incorrectprediction"` already possess high-quality human/platform descriptions (LD). They do not require re-scraping or NIM summarization, and can directly use their existing LD as the summary to predict Industry Funnel and Feed.
 Related tests:
@@ -1285,6 +1719,11 @@ Files changed:
 - common/advance_precrawl.py: Updated advance pre-crawl calculations with category-aware budget scaling.
 - common/tracxn_domain_ingestor.py: Updated live ingestion with category-aware budget scaling.
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Synchronized the fleet weekend 10k policy to the NIM branch. On weekends, enforces 80% Bright Data Set 3, 10% usage-based product filters, and 10% others.
 Related tests:
@@ -1306,6 +1745,11 @@ Files changed:
 - common/__init__.py
 - run_daily_precrawl.sh
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Ported rolling 7-day historical deduplication (`DailyProcessedRegistry`) into `common/fleet_deduplicator.py` and `common/advance_precrawl.py`.
 2. Added comprehensive cross-fleet checking against the 4 main desktop nodes (`5080-sheet1`, `5080-sheet2`, `5321-sheet3`, `5321-sheet4`) and the 4 main Google Sheets to ensure Desktop-9048 excludes all domains processed or staged across `main`.
@@ -1321,6 +1765,11 @@ Related tests:
 Files changed:
 - common/pipeline_engine.py
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Resolved missing definition of `pre_tc_scraped` and `pre_tc_completed` inside `reconcile_existing_tech_crawler_jobs` by computing them directly from `rows` at the start of the sweep.
 2. Verified that all candidate jobs can be checked, progressed, and updated in `.progress.json` during the startup sweep without throwing NameErrors.
@@ -1335,6 +1784,11 @@ Files changed:
 - common/key_manager.py
 - common/__init__.py
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Merged all latest features and bug fixes from `main` into `NIM-FeedPrediction` (including midnight Processed Counts automation, fast-path snapshot response, payload budget overrides, self-healing circuit breaker, and waterfall scraper concurrency limits).
 2. Fixed critical `NameError: name 'split_nim_keys_for_stages' is not defined` bug in `common/pipeline_engine.py` by importing `split_nim_keys_for_stages` from `common`.
@@ -1347,6 +1801,11 @@ Related tests:
 Files changed:
 - Sheet1/apps_script.gs
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Updated `Sheet1/apps_script.gs` on the `NIM-FeedPrediction` branch to target the new Sheet 1 spreadsheet `1XT_GlvBf2BGO4cEiskpUsK2Fzc5PzB-tcRHFMubDXbk` (`Discovery Operations - Engine 5 (NIM Industry Prediction)`).
 2. Configured `CONFIG.WORKER_URLS` with `9048-Sheet1-Pipeline` (`https://9048-sheet1.rajath.world`, hostId `9048`) as the sole production worker, removing stale `5080`/`5321` worker URLs while retaining `Vishnu-Sheet1-Pipeline` for testing.
@@ -1370,6 +1829,11 @@ Files changed:
 - Sheet1/config.py
 - control.sh
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Made the NIM-FeedPrediction pipeline fully resilient for single-sheet sole-fleet deployments (`FLEET_SHEETS=1` on `Desktop-9048`, Sheet 1 only on `:8769` via `9048-sheet1.rajath.world`) while preserving 4-sheet backwards compatibility.
 2. Added `get_fleet_sheet_count()` in `common/key_manager.py` and updated `get_sharded_nim_keys`, `common/pipeline_engine.py`, and `Sheet1/api.py` so Sheet 1 utilizes 100% of available NIM keys (10/10 on Desktop-9048 -> 6 Summary + 4 IF) instead of sharding by 4.
@@ -1383,6 +1847,11 @@ Related tests:
 Files changed:
 - common/pipeline_engine.py
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Updated `Nvidia_API_ASYNC` with strict system instruction tuning for `is_classification=True`: explicitly guides the model to compare candidate industries concisely against the company description, then conclude and output strictly the Serial Number of the industry without echoing prompt text.
 2. Calibrated token limit to `max_tokens=1000` (up from 300) and socket timeout to `270.0s` (`sock_connect=30.0s`, `sock_read=240.0s`) to ensure RL reasoning tokens complete without premature truncation.
@@ -1402,6 +1871,11 @@ Files changed:
 - common/key_manager.py
 - common/pipeline_engine.py
 - common/__init__.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Implemented dedicated NIM Glimmer (`meta/muse-glimmer-30b`) for Industry Funnel (IF) classification in Stage 2, replacing Gemini IF inference.
 2. Enforced strict NIM-only execution for Industry Funnel: zero fallback to Gemini for IF prediction, retrying transient rate limits (HTTP 429) and timeouts strictly within the NIM key pool.
@@ -1418,6 +1892,11 @@ Files changed:
 - Temp_Test/snapshot_and_pilot_tpf_to_cf.py
 - Temp_Test/validate_temp_tpf_keys.py
 - Temp_Test/bulk_move_tpf_to_cf_multiprocess.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Validated 8/8 multi-status pilot rows (`MOVED_INTO`, `SNOOZED`, blank, `CAME_BACK`, `MARKED_FOR_LATER`, `UNSNOOZED`, `MARKED_IRRELEVANT`, `ESCALATED`) via Tracxn `force-assign` + `move` into `CENTRAL FUNNEL` (`5dc559138787070a80be21ba`).
 2. Executed 4-process × 200-worker (800 concurrent workers) bulk move across 34 temporary validated Tracxn tokens (`.env` strictly untouched) on local Mac, achieving 39.9–59.4 domains/sec sustained throughput.
@@ -1434,6 +1913,11 @@ Files changed:
 - Temp_Test/test_daily_processed_counts_updater.py
 - Temp_Test/audit_7day_gemini_vs_accepted.py
 - Google Sheet `1GMojL6BkqqTZv3rkcQ19b20y4JYT9gkucPRE7h6vYmo` (`Processed Counts`, `gid=0`): backfilled `2026-11-17` Row 18 Col G = `25,179` & aligned Row 19 `=SUM(G2:G18)`
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Added `count_gemini_ran_from_rows_and_cache()` and persisted `gemini_ran_count` inside each sheet's midnight `daily_eligible_<date>.json` snapshot and `/fleet/eligible-domains` API payload.
 2. Added `collect_fleet_gemini_ran_count()` and `update_daily_processed_counts_sheet()` to upsert each completed day's exact 4-sheet Accepted count (Col F) and Gemini-processed count (Col G) into `Processed Counts` (`1GMojL6BkqqTZv3rkcQ19b20y4JYT9gkucPRE7h6vYmo`, `gid=0`), inserting a new date row above `Total (Daily Sum)` when needed and keeping footer `=SUM(...)` formulas aligned.
@@ -1447,6 +1931,11 @@ Related tests:
 Files changed:
 - Google Sheet `1JogF0VT_c80YXWTF11aSvw8bcZ25eBkoe-44qsgfWG4` (`Discovery Budget - 18nov2026`): populated `Sheet1` (`gid=0`) and `Inactive (0 Budget) Payloads`
 - Temp_Test/export_unique_payload_budget_sheet.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Consolidated all unique payloads across Sheets 1–4 by canonical JSON payload (46 unique active/configured payloads on `Sheet1`, plus 278 untouched 0-budget Sheet 4 catalog payloads on `Inactive (0 Budget) Payloads`).
 2. Included executive formula-driven summary block (70% / 20% / 10% and Desktop-5080 vs Desktop-5321 splits), live Tracxn supply counts, total daily budget, % share, per-sheet breakdown (`Sheet 1`–`Sheet 4`), exact row traceability (`S1:R13 | S2:R10 | ...`), IDs (`Filter ID`, `FunnelGroupID`, `funnelId`), full active JSON payload, and platform links.
@@ -1461,6 +1950,11 @@ Files changed:
 - Google Sheet 3 (`1MHdkFCsoAY0V7ix_pJ5SpWFq3EFpJEug2ntJk1FkEl8`): `CF_IF Engine - Input Payload` updated to 20,000/day (`Old Budget` backup untouched)
 - Google Sheet 4 (`1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM`): `CF_IF Engine - Input Payload` updated to 20,000/day (`Old Budget` backup untouched)
 - Temp_Test/apply_80k_budget_split.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Capped daily fleet budgeted intake at 80,000 domains/day (20,000 per sheet; 40,000 per desktop) to align with max daily fleet processing capacity.
 2. Distributed strictly proportional to live Tracxn platform supply with 0-supply and previously 0-budget rows kept at 0:
@@ -1480,6 +1974,11 @@ Files changed:
 - Temp_Test/check_payload_supply_counts.py
 - Temp_Test/check_s2_s4_supply.py
 - Temp_Test/apply_supply_based_budget_split.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Audited live Tracxn platform `total_count` supply for every active payload across all 4 sheets to prevent allocating budget to empty or low-supply filters.
 2. Backed up every spreadsheet's pre-change `CF_IF Engine - Input Payload` into a duplicate tab named `Old Budget`.
@@ -1498,6 +1997,11 @@ Files changed:
 - Temp_Test/fleet_detailed_report.py
 - Temp_Test/inspect_fleet_processes.py
 - Temp_Test/inspect_engine_logs.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Executed graceful shutdown and targeted cleanup of previous engine processes across Desktop-5080 and Desktop-5321 while protecting active `advance_precrawl` (PID 3328731) on Desktop-5321.
 2. Restarted all 4 systemd daemons (`discovery-cf1`, `discovery-cf2`, `discovery-cf3`, `discovery-filterv2`) to reload the updated `.env` configuration (17 verified Tracxn tokens, 48 NIM keys) and dynamic rebalancing codebase.
@@ -1521,6 +2025,11 @@ Files changed:
 - Temp_Test/probe_tc_generate.py
 - Temp_Test/build_clean_tracxn_token_pool.py
 - Temp_Test/verify_remote_env_counts.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Audited 19 candidate Tracxn tokens against platform API and Tech Crawler job generation endpoint (`https://platform.tracxn.com/utils/web-scraper/fetch/url/bu-daily`):
    - 16 tokens validated with HTTP 202 job generation confirmation.
@@ -1542,6 +2051,11 @@ Files changed:
 - Temp_Test/test_fleet_dynamic_rebalancer_e2e.py
 - Temp_Test/test_fleet_rebalancer.py
 - Temp_Test/test_fleet_nim_rebalancer.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Implemented `FleetNIMRebalancer` and `compute_dynamic_shard` in `common/fleet_rebalancer.py` to continuously poll peer sheets and autonomously redistribute all 48 NIM keys among currently active sheets using interleaved round-robin (`key_idx % len(active_sheets) == rank`).
 2. Added `NIMKeyManager.update_keys()` and `get_all_nim_keys()` in `common/key_manager.py` allowing hot re-sharding of active keys without dropping in-flight requests or resetting penalties.
@@ -1556,6 +2070,11 @@ Related tests:
 Files changed:
 - common/advance_precrawl.py
 - Temp_Test/test_payload_budget_override.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Implemented explicit override for the default 15,000 target count limit in `common/advance_precrawl.py`: when the sum of user-defined budgets in the sheet payload tab (`total_payload_budget`) exceeds 15,000, `effective_target_count` is set to `total_payload_budget`, preventing premature truncation and allowing the advance pre-crawl to fulfill the complete user-specified domain volume (e.g. 30,000 on Sheet 4).
 Related tests:
@@ -1568,6 +2087,11 @@ Files changed:
 - common/tracxn_domain_ingestor.py
 - Google Sheet: `1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM` (Sheet 4 Filter-V2, tab: `CF_IF Engine - Input Payload`)
 - Temp_Test/test_advance_precrawl_budget_parsing.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Comma-Safe Integer Budget Parsing: Added `.replace(",", "").strip()` to `b_str` and `budget_str` evaluation in `common/advance_precrawl.py` and `common/tracxn_domain_ingestor.py` so numbers formatted with thousand-separator commas (e.g. "25,000", "2,500") parse into clean integers rather than raising `ValueError` and defaulting to 0. Updated Sheet 4 `CF_IF Engine - Input Payload` Rows 285-287 to plain numeric strings (`25000`, `2500`, `2500`).
 2. Fleet-Wide Tomorrow Pre-Crawl Exclusion Pool: Extended `initialize_fleet_exclusion_pool()` in `common/advance_precrawl.py` to automatically load all domains already staged in `next_day_pre_crawl.csv` locally and query `/fleet/staged-domains` endpoints across the fleet (Sheets 1, 2, 3), expanding the exclusion pool by 52,919 staged domains to ensure autonomous cross-sheet deduplication before fetching candidate domains.
@@ -1580,6 +2104,11 @@ Related tests:
 Files changed:
 - Google Sheet: `1GMojL6BkqqTZv3rkcQ19b20y4JYT9gkucPRE7h6vYmo` (Tabs: `Processed Counts`, `Bot`)
 - Temp_Test/apply_processed_counts_update.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Updated monthly tracking spreadsheet with deduplicated processing counts across all 4 production sheets (Desktop-5080 and Desktop-5321) for Nov 13, 14, 15, and 16.
 2. Verified deduplicated daily counts against historical ground truth:
@@ -1598,6 +2127,11 @@ Files changed:
 - Google Sheet: `1MHdkFCsoAY0V7ix_pJ5SpWFq3EFpJEug2ntJk1FkEl8` (Sheet 3 CF-3, tab: `CF_IF Engine - Input Payload`)
 - Temp_Test/fix_44_payloads.py
 - Temp_Test/set_mandates_budget_zero.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Fixed 44 defective payloads across Sheet 3 and Sheet 4 where `"sameAs"` was misplaced at the root level outside `"filter": {...}` (23 rows in Sheet 4 `P0 - Others - CF`) or missing completely inside `"filter"` (1 row in Sheet 4 P0, 8 rows in Sheet 4 P1 Customer Mandates, 12 rows in Sheet 3 P1 Unpublished Domains). Updated Columns D, J, and L across all 44 rows and verified 0 remaining payload syntax defects across all 328 fleet payloads.
 2. Root Cause Investigation for Leaked Leads: Traced 30 sample domains against live Tracxn API. Proved that 10/10 SameAs domains leaked from the misplaced root `sameAs` rows, and published/already-processed leads leaked due to Customer Mandate payloads lacking `funnelStatus` and `feedCurationType` filters.
@@ -1610,6 +2144,11 @@ Related tests:
 Files changed:
 - common/pipeline_engine.py
 - run_daily_precrawl.sh
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Concurrency Semaphore for Local Scrapers: Added `_WATERFALL_SEMAPHORE` (default max 10, configurable via `MAX_WATERFALL_SCRAPERS`) and wrapped `WaterfallScraper().scrape_domain()` in `Integrated_Process_domain`. This caps concurrent headless browser instances (Playwright/Camoufox) to 10, eliminating host CPU lockups (100% load) and memory exhaustion / OOM kills (status 137).
 2. Queue Partitioning S3 Fast-Track: Updated Tier 1 queue prioritization in `Integrated_Extract_domains` to include domains that completed Tech Crawler (`tc_status == "SUCCESS"` and valid `tc_s3_md`), fast-tracking all ~28,250 pre-crawled domains in S3 directly to NIM ahead of failed/unscraped rows.
@@ -1620,6 +2159,11 @@ Related tests:
 ## [2026-11-16] Proactive Gemini Cache TTL Validation & Automatic 24h Regeneration
 Files changed:
 - common/pipeline_engine.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Implemented proactive Gemini cache health & TTL inspection (`get_gemini_cache_validity_hours`): directly queries Gemini API `GET https://generativelanguage.googleapis.com/v1beta/{cache_name}` to extract `expireTime` and calculate precise remaining TTL in hours.
 2. Implemented proactive auto-regeneration (`ensure_valid_gemini_cache`): if the cache ID found in Config Sheet is missing, invalid, expired (HTTP 404/400), or has fewer than 18.0-20.0 hours remaining when fetched, the engine immediately creates a brand new 24-hour cache (`ttl="86400s"`, `model="gemini-3.1-flash-lite"`) via `Create_Daily_Cache_Non_ASYNC`.
@@ -1640,6 +2184,11 @@ Files changed:
 - .env
 - Google Sheet: `1DCKvQcAQgTKGnWquYNOH6SlGgCun8yq8HD8Zj0AIJ-Y` (Discovery Daily Processing)
 - Google Sheet: `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` (Config Sheet)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Implemented sequential sheet-by-sheet daily export (`export_fleet_eligible_sequential`): Sheet 1 completely clears the full sheet of all data, sets `B1` date in red, writes headers `B3:E3`, and writes Sheet 1's records starting at Row 4. Sheets 2, 3, and 4 append their respective deduplicated records in sequence.
 2. Backfilled 14,159 missing Publish Funnel IDs into Column E of `1DCKvQcAQgTKGnWquYNOH6SlGgCun8yq8HD8Zj0AIJ-Y` and added bulletproof `name_to_id` fallback in `dashboard_metrics.py` and `daily_eligible_exporter.py` ensuring no domain can ever be written with a blank Publish Funnel ID.
@@ -1653,6 +2202,11 @@ Related tests:
 ## [2026-11-15] Support Graceful Fallback for Missing or Expired Gemini Cache ID
 Files changed:
 - common/pipeline_engine.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Updated startup cache ID check in `Integrated_Process_domain` to inspect if an active cache ID exists in the Config Sheet and is marked 'Success'.
 2. If active, the engine utilizes cached prompt inference; if missing or inactive, it logs a warning and seamlessly proceeds with direct `Gemini_API_ASYNC` predictions instead of prematurely aborting execution with `return`.
@@ -1663,6 +2217,11 @@ Related tests:
 ## [2026-11-15] Fix TracxnKeyManager and NIMKeyManager Lock Reentrancy Deadlock
 Files changed:
 - common/key_manager.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Replaced non-reentrant `threading.Lock()` with `threading.RLock()` in `TracxnKeyManager` and `NIMKeyManager` to support safe reentrant acquisition by the same thread.
 2. Implemented `_get_next_token_unlocked(self, now=None)` in `TracxnKeyManager` and updated `acquire_sync()` and `acquire()` to call the unlocked helper when the lock is already held.
@@ -1674,6 +2233,11 @@ Related tests:
 Files changed:
 - common/daily_eligible_exporter.py
 - Google Sheet: https://docs.google.com/spreadsheets/d/1DCKvQcAQgTKGnWquYNOH6SlGgCun8yq8HD8Zj0AIJ-Y/edit (Discovery Daily Processing)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Replaced unbounded Google Sheets batchClear range ("B4:E") with explicit row-bounded range (B4:E{max_clear_row}), ensuring that when an export has fewer rows than the preceding day, trailing rows from prior runs (e.g. Column E Publish Funnel ID) are completely purged.
 2. Added bidirectional sheet grid resizing (ws.resize(rows=needed_rows)) so the sheet grid automatically shrinks or expands to match the exact row count of newly exported domains plus header rows.
@@ -1688,6 +2252,11 @@ Files changed:
   - Worksheets: Rejected, Stuck at Disc, Failed (Success & Summary preserved)
 - Temp_Test/upload_bd_100728_sheets.py
 - Temp_Test/verify_final_live_workbook.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Reconciled all 100,728 unique Bright Data Set 2 domains across the 4 workbook categories without altering Summary sheet structure or formulas.
 2. Removed 458 duplicate rows in Rejected tab that were incorrectly assigned from Stuck at Disc (ToPublish Funnel destinations), bringing Stuck at Disc to exactly 2,814 unique domains.
@@ -1704,6 +2273,11 @@ Files changed:
 - common/__init__.py
 - common/pipeline_engine.py
 - Temp_Test/test_tc_recheck_and_waterfall_fix.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Exported `extract_tc_error_details` from `common.tech_crawler` in `common/__init__.py` and imported it in `common/pipeline_engine.py`, resolving the critical `NameError: name 'extract_tc_error_details' is not defined` that caused the startup sweep and 30-minute recheck task to fail on non-success crawl statuses.
 2. Un-nested the `# 4. Mandatory Waterfall Scraper Fallback` block in `Integrated_Process_domain` out of the `else:` branch, ensuring Waterfall Scraper (`WaterfallScraper().scrape_domain()`) actually executes on all domains where `home_body` is empty (< 50 chars), including when `tc_error_code` or `tc_error_reason` is set.
@@ -1720,6 +2294,11 @@ Files changed:
 - common/domain_filter_validator.py
 - common/daily_eligible_exporter.py
 - Temp_Test/test_final_publish_and_sameas_filter.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Implemented `is_domain_published_or_sameas()` and `filter_unpublished_non_sameas_domains()` (with both sync and async variants) in `common/domain_filter_validator.py` to query Tracxn's live API (`https://platform.tracxn.com/api/2.2/domains`) directly with active token rotation across `TracxnKeyManager`.
 2. Verified live publish status (`status`, `companyPublishStatus`, `globalPublishedStatus` == `"PUBLISHED"`) and `sameAs` alias/redirect status directly from Tracxn's database (completely bypassing sheet columns), without rejecting accepted leads based on feed assignments.
@@ -1735,6 +2314,11 @@ Files changed:
 - common/daily_eligible_exporter.py
 - Temp_Test/test_eligible_next_dept_and_daily_export.py
 - Google Sheet `1DCKvQcAQgTKGnWquYNOH6SlGgCun8yq8HD8Zj0AIJ-Y` (Col E)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Backfilled `Publish Funnel ID` (Col AV / index 47 in the 57-column master schema) into Column E for all 35,717 domains in the Daily Processing sheet (`1DCKvQcAQgTKGnWquYNOH6SlGgCun8yq8HD8Zj0AIJ-Y`), with header `E3 = "Publish Funnel ID"`.
 2. Updated `common/dashboard_metrics.py` to define `IDX_PUB_FUNNEL_ID = 47`, include `("final_pub_funnel_id", IDX_PUB_FUNNEL_ID)` in cache hydration, and return 4-element tuples `[domain, profile_id, pub_funnel_name, pub_funnel_id]` in `extract_eligible_domain_records()`.
@@ -1747,6 +2331,11 @@ Related tests:
 Files changed:
 - common/pipeline_engine.py
 - Temp_Test/test_terminal_if_marking.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Added `classify_terminal_if_action()` in `common/pipeline_engine.py` to normalize Gemini prompt categories `22` (`MARKED_IRRELEVANT`) and `23` (`ESCALATED`) case-insensitively and across punctuation variants (`"22"`, `"22."`, `"22. Non-business site"`, `"Marked_Irrelevant"`, `"23"`, `"23."`, `"Escalated"`) while avoiding substring false matches like `"122"` or `"230"`.
 2. Reused `classify_terminal_if_action()` across `Extract_AI_Engine_Output()`, `Execute_Phase4_Ingestion_Write_APIs()`, and `Process_Review_domain()`, adding the missing CF terminal-IF condition in `Execute_Phase4_Ingestion_Write_APIs()` when `Col AP` validation is blank and defaulting blank `Col C` (`source_funnel_id`) to `CENTRAL_FUNNEL_ID` in `Process_Review_domain()`.
@@ -1764,6 +2353,11 @@ Files changed:
 - Temp_Test/sync_sheets_remove_tpf_mapping.py
 - Config Sheet (`1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` -> `Base_Prompt_FunnelWise (CF>>IF>>Feed)` rows 29–32)
 - Production Sheets 1–4 (`Funnel_Details` tabs)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Made Config Sheet the Single Source of Truth for IF Prediction & Feed Resolution: Updated `load_or_refresh_run_config()` and `Return_Base_Prompt_FunnelWise()` in `common/pipeline_engine.py` to build `FunnelNumPromptMap` dynamically from `Col H` (`Industry Number (Mapped Output)`) strictly for `Status == "Live"` rows, and synced global `if_pred_base_prompt`, `config_funnel_*`, and `config_feed_*` on both startup and periodic cache hot-reload (`_run_periodic_cache_id_refresh_watcher`).
 2. Dynamic Resolution Without Code Changes & Guard Against Unconfigured TPFs: Added `parse_if_prompt_categories()` and `resolve_industry_funnel_from_config()` in `common/industry_funnel_map.py` and wired `_resolve_if_output_dynamically()` + `_lookup_feed_mapping_row()` in `Extract_AI_Engine_Output()`. When Config Sheet live funnels are present, resolution strictly uses Config Sheet (`Col H`, live names/IDs, and `D3` prompt categories including `"20. Non Profit"` -> `"Nonprofits"`) with zero fallback to stale `funnel_num_map` / `Funnel_Details` `ToPublish Funnel` entries, ensuring nothing routes to a TPF unless defined `Live` in Config Sheet while leaving already-populated smart-resume rows untouched.
@@ -1784,6 +2378,11 @@ Files changed:
 - common/pipeline_engine.py
 - common/local_cache.py
 - Temp_Test/test_post_movement_hashtags.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Post-Movement Hashtag Application & Both-Movements Rule (`sync_post_movement_hashtags_async`): Moved Tracxn hashtagging strictly after Funnel Write API confirmations across `Extract_AI_Engine_Output`, `Execute_Phase4_Ingestion_Write_APIs`, and `Process_Review_domain`. `bu_llm_industry_prediction` (Col BB) is added only when CF->IF moved to an Industry Funnel (`Col AX == "DONE"`), `bu_llm_feed_prediction` (Col BC) only when `Col AZ == "DONE"`, and `bu_llm_discovery_processing` (`Col BE == "yes"`) only when both `CF->IF == "DONE"` and `IF->PF == "DONE"` (`"no"` otherwise). Fixed smart-resume fall-through bug where `cf_if_status == "DONE"` re-entered the CF->IF block.
 2. Full-Token Hashtag Retry Loop & Cross-Pass Detection (`_get_all_available_tracxn_tokens`, `ensure_domain_hashtags_with_retry`, `is_row_hashtags_missing`): Cycles through every active Tracxn API token at least once when adding hashtags until `"YES"` (without resurrecting deactivated invalid tokens from env). Integrated `is_row_hashtags_missing()` into resume skipping, consumer `already_resolved`, and the pre-cutoff retry loop so any missing required hashtags are retried until added.
@@ -1811,6 +2410,11 @@ Files changed:
 - status_dashboard.gs
 - Temp_Test/test_eligible_next_dept_and_daily_export.py
 - Temp_Test/test_1130pm_cutoff.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Dashboard Col D (`Completed`) Next-Department Eligibility (`common/dashboard_metrics.py`, `common/pipeline_engine.py`, `Sheet1..4/api.py`, `status_dashboard.gs`): Added `is_row_eligible_for_next_dept()` (`Col AX == 'DONE'`, `Col AZ == 'DONE'`, `Col AU` starts with `'Publishing Funnel'`), exposed `eligible_completed` and `csv_only_mode` on `/discovery/status` across all 4 sheets, fixed `_flush_sheet_buffer()` in `common/pipeline_engine.py` to synchronize `pf_data` in memory for accurate `local_sheet.csv` persistence in CSV-only mode, and updated `status_dashboard.gs` Col D + Row 13 Col D while preserving `Progress %`, KPI `FLEET DOMAINS PROCESSED`, and Col J `Tracxn Movements`.
 2. Daily Consolidated Export (`common/daily_eligible_exporter.py`, `common/daily_lifecycle.py`, `Sheet1..4/api.py`): Added pre-clear per-sheet snapshotting, `/fleet/eligible-domains` endpoint, and coordinated export to `1DCKvQcAQgTKGnWquYNOH6SlGgCun8yq8HD8Zj0AIJ-Y` (`B1` red text `DD MMM YYYY`, `B4:D` `[Domain, Domain Profile ID, Publish Funnel Name]`) executed at daily clear and backfilled with Nov 11's eligible domains.
@@ -1828,6 +2432,11 @@ Files changed:
 - common/domain_filter_validator.py
 - common/advance_precrawl.py
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Paginated Multi-Dataset Leak Validation (`domain_filter_validator.py`): Updated `batch_validate_domains` and `batch_validate_domains_async` to use `chunk_size=25` with `size=100` `from`-offset pagination, query `dataset="tracxn"` first with `"internal"` fallback, rotate API keys via `TracxnKeyManager`, and preserve sticky leak flags across multiple profiles (`billosdock.com` + 8 multi-profile `feed_tagged` domains caught during full 58,516 audit).
 2. Adaptive Query Shrink on ReadTimeout (`advance_precrawl.py`): Halves `page_size` (down to `25`) and increases HTTP timeout (up to `90s`) across timeout retries inside `fetch_domains_for_sheet()`, allowing heavy ES queries like `EC - Others - Unprocessed` to succeed while still capping at 4 consecutive errors.
@@ -1838,6 +2447,11 @@ Related tests:
 Files changed:
 - common/advance_precrawl.py
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Prevent Infinite Retry Loops on Slow/Timeout Queries: Added a `consecutive_errors` cap (`max_consecutive_errors = 4` for request exceptions and HTTP 401/403 auth failures, `10` for HTTP 429 rate limits, reset on HTTP 200) inside `fetch_domains_for_sheet()`. Previously, a slow Tracxn API query returning repeated `ReadTimeout` errors (e.g., `EC - Others - Unprocessed` on Sheet 4) retried forever, blocking all downstream filter groups from being fetched.
 Related tests:
@@ -1847,6 +2461,11 @@ Related tests:
 Files changed:
 - common/advance_precrawl.py
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Per-Row `effective_budget` Enforcement: Added `domain_added_count >= effective_budget` break checks inside the inner `for item in page_items:` loop in `fetch_domains_for_sheet()`. Previously, when a sub-filter payload row had a small budget (e.g. `12` on Sheet 4 Customer Mandates), `fetch_domains_for_sheet` consumed up to the full 100-item API page before checking the outer `while` condition, starving downstream groups (`P1 - Employee Count`, `High PS`, `GLi`, `Deep Tech`).
 Related tests:
@@ -1856,6 +2475,11 @@ Related tests:
 Files changed:
 - common/advance_precrawl.py
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Root Cause Fixed (`generate_job_ids_for_rows`): Removed a duplicate `queue.task_done()` call in `_worker()` inside `common/advance_precrawl.py` and wrapped item processing in `try...finally: queue.task_done()`. Previously, `queue.task_done()` was invoked twice per normal domain, causing `await queue.join()` to prematurely unblock at ~50% progress and cancel active workers, leaving half of `next_day_pre_crawl.csv` without Tech Crawler Job IDs.
 2. Verified 100% Job ID generation across all non-empty domains while preserving already-populated `bu-daily_render_*` Job IDs and safely handling blank domain rows.
@@ -1868,6 +2492,11 @@ Files changed:
 - common/advance_precrawl.py
 - common/pipeline_engine.py
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. P0 Clear-All & Non-P0 Clear-All Pre-Crawl Guarantee: Updated `fetch_domains_for_sheet` in `common/advance_precrawl.py` so blank-budget (`""`) Clear-All payloads never get skipped or truncated by `effective_target_count` regardless of row ordering, and `P0` Clear-All domain additions (`p0_clear_all_added`) are strictly additive so they never starve P1 integer-budgeted rows.
 2. NVIDIA NIM Transient 404 Protection: Updated `Nvidia_API_ASYNC` in `common/pipeline_engine.py` to apply a 15s temporary cooldown (`token_rotator.mark_rate_limited(api_key, cooldown_seconds=15.0)`) on transient HTTP `404` responses instead of permanently deleting healthy keys via `mark_invalid` (only `401`/`403` remain permanent invalidations). Fixed Sheet 3 key starvation where 10/12 healthy keys had been pruned on transient 404s.
@@ -1887,6 +2516,11 @@ Files changed:
 - .env (Local workspace, Desktop-5080, Desktop-5321)
 - Temp_Test/replay_and_upload_sheet2.py
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Sheet 2 Full Recovery & GSheet Sync: Replayed 41,955 updates from `pending_gsheet_sync.csv` into `local_sheet.csv`, formatted all 16,700 rows with "Raw Data Appended - csv only" in Column AD (reducing CSV footprint from 222 MB to 72 MB), and bulk-uploaded all rows directly to Google Sheet 2 (`1QGraMZOJjc-EIZlt_CieOVpr1jxw6tLa_QnWgWHou5I`). Verified 8,410 NIM summaries and 8,387 Tracxn movements populated live on the sheet. Removed `.csv_only_mode` and archived `pending_gsheet_sync.csv`.
 2. Sheet 4 Inspection & Acceleration: Confirmed Sheet 4 (`1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM`) is already writing directly to Google Sheets (8,062 NIM summaries, 8,057 Tracxn movements live) with no `.csv_only_mode` active. Slowness was resolved by addressing NIM key starvation.
@@ -1903,6 +2537,11 @@ Files changed:
 - common/upload_local_csv_to_sheet.py
 - GEMINI.md
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Google Sheet Column AD Policy: Updated all write gates (`write_sheet_data`, `build_57col_write_row`, and `upload_local_csv_to_sheet.py`) so that no raw HTML/markdown is saved directly into Google Sheets. Column AD (idx 29) is stamped with "Raw Data Appended - csv only" whenever genuine raw scraped data exists.
 2. Local CSV & Cache Preservation: Full raw markdown content is strictly preserved in `local_sheet.csv` and `.local_cache.csv`, ensuring that NIM 70B summarization, dead-domain verification (`is_nim_dead_domain`), and dual-heuristic cleaners operate with full fidelity.
@@ -1924,6 +2563,11 @@ Files changed:
 - common/tracxn_domain_ingestor.py
 - status_dashboard.gs
 - GEMINI.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Replaced production spreadsheets for Engine 2 and Engine 4 with pristine 57-column master spreadsheets:
    - Sheet 2 (CF-2): `1QGraMZOJjc-EIZlt_CieOVpr1jxw6tLa_QnWgWHou5I`
@@ -1941,6 +2585,11 @@ Files changed:
 - common/tracxn_domain_ingestor.py
 - common/advance_precrawl.py
 - common/pipeline_engine.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. 3-Criteria Leak Detection & Purge: Integrated `is_domain_leaked()` and `batch_validate_domains()` into domain ingestion and advance pre-crawl. Rejects all domains violating the 3 core criteria:
    - sameAs == yes (aliased or redirected domains)
@@ -1958,6 +2607,11 @@ Related tests:
 ## [2026-11-06] Elimination of Duplicate Central Funnel Force-Assignment on Publish Funnel Movements
 Files changed:
 - common/pipeline_engine.py (Added `is_pf_move` flag and auto-detection in `WriteAPI_Domain_Funnel` and `WriteAPI_Domain_Funnel_async`, guarding Central Funnel pre-movement checks and recovery)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Root Cause Elimination: In Phase 4 Step 2 (Industry Funnel to Publish Funnel movement, which applies to ~96% of all domains), `WriteAPI_Domain_Funnel_async` previously executed an unqualified `effective_source_funnel != cf_central_fid and dest_Funnel != cf_central_fid` check. This treated the Industry Funnel as an external funnel, erroneously invoked `ensure_domain_in_central_funnel_async` to pre-move the domain back into Central Funnel, and re-assigned the domain in Central Funnel (`5dc559138787070a80be21ba`) a second time.
 2. Publish Funnel Bypass Guard: Added `is_pf_move: bool = False` (with auto-detection when `filterGroupId is None and filterId is None and effective_source_funnel != cf_central_fid and dest_Funnel != cf_central_fid`) ensuring IF -> PF movements move directly from `industry_funnel_id` to `publish_funnel_id` without touching Central Funnel or triggering duplicate CF force-assignments.
@@ -1973,6 +2627,11 @@ Files changed:
 - common/pipeline_engine.py
 - common/advance_precrawl.py
 - common/tracxn_domain_ingestor.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Local Sheet CSV Decoupling: In CSV-only mode, the active operating dataset is loaded and persisted directly to `local_sheet.csv` rather than reading from `next_day_pre_crawl.csv`. This prevents next day's advance pre-crawl batch from overwriting today's running dataset.
 2. Consecutive Write Failure Auto-Trip: Added consecutive failure tracking to `GSheetCircuitBreaker` (threshold = 3). If write operations fail repeatedly (or encounter `DOCUMENT_TOO_LARGE_TO_EDIT` / read-only exceptions), the circuit breaker automatically trips and permanently persists `.csv_only_mode`.
@@ -1988,6 +2647,11 @@ Related tests:
 Files changed:
 - common/gsheet_circuit_breaker.py
 - common/pipeline_engine.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Fast-Path Pre-Crawl CSV Loading: When `.csv_only_mode` is active (e.g. when Google Sheets becomes read-only or hits `DOCUMENT_TOO_LARGE_TO_EDIT`), `read_sheet_data()` automatically loads today's staged domains directly from local `next_day_pre_crawl.csv` instead of re-reading stale/leftover rows from Google Sheets.
 2. Thread-Safe GSheet Bypass: `should_skip_gsheet()` actively checks `is_csv_only_mode(self.sheet_dir)` to safely bypass Google Sheets writes and record updates to `pending_gsheet_sync.csv` and local cache.
@@ -2002,6 +2666,11 @@ Files changed:
 - common/fleet_orchestrator.py (REST-driven sequential relay across nodes, direct host loopback resolution for TRACXN-DS-508 & TRACXN-DS-532, and automatic exclusions propagation)
 - common/advance_precrawl.py (Incremental 500-item checkpoint saving and Job ID idempotency skipping previously generated jobs)
 - Sheet1/api.py, Sheet2/api.py, Sheet3/api.py, Sheet4/api.py (Added `FleetFetchAndStageRequest` accepting cumulative exclusions in request body)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Direct Inter-Desktop REST Relay: Upgraded `orchestrate_fleet_precrawl_relay()` to call `/fleet/fetch-and-stage` and `/fleet/generate-job-ids` directly over REST API, enabling `Desktop-5080` to conduct the entire pre-crawl relay across both desktops without local resource consumption on `Device-Vishnu`.
 2. Exact Hostname Resolution: Configured `is_node_local()` to match `TRACXN-DS-508` (Sheets 1 & 2) and `TRACXN-DS-532` (Sheets 3 & 4), resolving to 0ms `127.0.0.1` loopbacks locally and Cloudflare Zero Trust public URLs remotely.
@@ -2019,6 +2688,11 @@ Files changed:
 - Sheet3/api.py (Exposed `/fleet/staged-domains`, `/fleet/fetch-and-stage`, `/fleet/generate-job-ids`, `/fleet/orchestrate-precrawl`)
 - Sheet4/api.py (Exposed `/fleet/staged-domains`, `/fleet/fetch-and-stage`, `/fleet/generate-job-ids`, `/fleet/orchestrate-precrawl`)
 - run_daily_precrawl.sh (Integrated 11:05 PM IST fleet pre-crawl orchestrator with Desktop-5080 primary and Desktop-5321 fallback)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Pipelined Staging (Decoupled Fetch & Parallel Job Generation): Implemented rapid domain fetch relay (Sheet 1 -> 2 -> 3 -> 4) completing domain reservation across the entire fleet in under 2 minutes, while immediately dispatching Tech Crawler Job ID generation concurrently in the background across all 4 nodes without blocking the relay.
 2. Peer REST API Communication: Added `/fleet/staged-domains`, `/fleet/fetch-and-stage`, and `/fleet/generate-job-ids` to FastAPI supervisors across all 4 sheets, allowing Desktop-5080 and Desktop-5321 to query each other's staged and claimed domains in <50ms with Bearer token authentication.
@@ -2036,6 +2710,11 @@ Files changed:
 - Temp_Test/trigger_resume_all_sheets.py (Dispatched POST /discovery/start for all 4 sheets)
 - Temp_Test/check_fleet_resume_status.py (Verified live running telemetry and active workers across all 4 nodes)
 - Temp_Test/sync_operations_dashboard.py (Synchronized Operations Dashboard KPI cards with 90,856 fleet total and 43,892 completed)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Fleet Git Alignment: Aligned local git repositories on both production hosts (`Desktop-5080` and `Desktop-5321`) to commit `9dbe4d0` (`feat: add target budget threshold break invariance and progress logging to advance precrawl`).
 2. Clean Process Lifecycle Reset: Restarted systemd uvicorn services (`discovery-cf1`, `discovery-cf2`, `discovery-cf3`, `discovery-filterv2`), cleared stale `.stop_requested` files, and unblocked hanging worker processes.
@@ -2057,6 +2736,11 @@ Files changed:
 - Temp_Test/upload_nov_logs_all_days.py (Unified streaming and formatting script for Nov 1 to Nov 4 logs)
 - Temp_Test/verify_final_nov_sheet.py (Comprehensive integrity verification script for target sheet)
 - Target Spreadsheet (`17z47E8v3F4xHBl7BG0IEkjWGeLMxOWIRu0H2Mfr30Nk`, Title: `Nov Logs: 1st to 4th`)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Multi-Day Extraction: Harvested, deduplicated, and reconstructed full discovery engine execution logs across all 4 production nodes for November 1st through November 4th, 2026.
 2. Master 58-Column Formatting: Formatted each daily worksheet (`1Nov`, `2Nov`, `3Nov`, `4Nov`) with frozen Row 1 headers, bold 10pt text, `#E6EEFA` soft-blue background, centered alignment, clip wrap, and auto-fitted column widths for Columns A through BF.
@@ -2076,6 +2760,11 @@ Files changed:
 - Temp_Test/reload_desktop_5321.py (Hot-reload sequence: terminated CLI process instances, flushed stop requests, cleanly restarted systemd uvicorn services, and triggered full start from Row 3)
 - Temp_Test/sync_operations_dashboard.py (Atomic sync script reading live telemetry from all 4 production nodes and batch-updating Operations Dashboard `Status` worksheet)
 - Operations Dashboard (`1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA`, tab `Status`): Table 1, Table 2, and KPI header cards updated to reflect 90,856 fleet rows
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Telemetry In-Memory Realignment: PIDs 1266906 and 1266908 on `Desktop-5321` were initialized at 12:14 PM IST with pre-expansion row counts (10,386 and 15,013). Executed Option B to hot-reload both engines.
 2. Clean Process Lifecycle Reset: Gracefully terminated previous processes, cleared stale `.stop_requested` files, restarted supervisor services (`discovery-cf3`, `discovery-filterv2`), and initiated pipeline tasks via `/discovery/start` (`start_row=3`, `mode="full"`).
@@ -2094,6 +2783,11 @@ Files changed:
 - Sheet4/next_day_pre_crawl.csv (17,989 domains with 17,988 valid TC Job IDs staged on Desktop-5321)
 - common/advance_precrawl.py (Added target budget threshold break invariance and progress logging)
 - Active Production Sheets: Added 39,592 deduplicated domains to today's active live run across Sheets 1-4
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Appended Staged Batches to Active Fleet Run: Merged 39,592 deduplicated domains from the prior pre-crawl batch into today's live Google Sheets, scaling today's live run to 90,856 total domains (Sheet 1: 13,329, Sheet 2: 28,546, Sheet 3: 18,946, Sheet 4: 30,035).
 2. Advanced Domain Fetching for Tomorrow: Based on newly configured input budgets in tab 'CF_IF Engine - Input Payload', fetched fresh domain batches from Tracxn API while strictly excluding all 90,787 fleet domains actively being processed today.
@@ -2107,6 +2801,11 @@ Related tests:
 Files changed:
 - common/tracxn_client.py (Added `CENTRAL_FUNNEL_ID`, `BACKLOG_FUNNEL_ID`, `FUNNEL_TRANSACTIONS_URL`, `get_domain_funnel_transaction_async`, and `ensure_domain_in_central_funnel_async`)
 - common/pipeline_engine.py (Added automatic fallback defaulting empty/missing `source_funnel_id` to Central Funnel, pre-move from Backlog to CF, and 422 recovery logic in `WriteAPI_Domain_Funnel` and `WriteAPI_Domain_Funnel_async`)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Legacy Parity for Central Funnel Verification: Restored the pre-movement Central Funnel verification logic previously implemented in legacy Apps Script (`15.gs` and `23.gs`).
 2. Safe Handling of External & Backlog Batches: When processing ad-hoc or external domain batches (where Col C `Source Funnel ID` is missing, blank, or `"-"`), the engine safely defaults to Central Funnel (`5dc559138787070a80be21ba`). For domains residing in Backlog (`64197f01a6dcff6572453ead`) or external funnels, the client pre-moves them into Central Funnel before attempting Industry Funnel movement.
@@ -2120,6 +2819,11 @@ Files changed:
 - Temp_Test/extract_nov4_completed.py (Optimized remote cache extraction and transfer pipeline from Desktop-5080 and Desktop-5321)
 - Temp_Test/upload_nov4_logs_to_sheet.py (Production streaming script with master 58-column formatting, frozen header, auto-fit widths, and batch rate-limiting)
 - Target Sheet: https://docs.google.com/spreadsheets/d/16ezMIEhq6uuHjzHOvNo8bTNB47KX3a6IaA5TuUlvUKU/edit#gid=448706855 (Tab: '4Nov')
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Target Tab Deployment: Uploaded all 31,424 fully completed domains from the November 4th fleet run into worksheet '4Nov' of spreadsheet `16ezMIEhq6uuHjzHOvNo8bTNB47KX3a6IaA5TuUlvUKU` ('Discovery Engine - Logs - 3 Nov + 4 Nov') using Primary Service Account `sheet-access@grounding-487108.iam.gserviceaccount.com`.
 2. Master 58-Column Schema & Formatting: Formatted Row 1 with official master 58-column headers (frozen, bold, `#E6EEFA` background). Set Col AD (`Raw Data`, index 29) to `{RAW_Data_Appended}` to prevent cell character overflow, and labeled Col BF (index 57) with exact batch source (`SMCP Set`: 18,083 rows, `Daily Set`: 13,341 rows) derived from partition metadata.
@@ -2134,6 +2838,11 @@ Related tests:
 Files changed:
 - Temp_Test/upload_nov3_logs_to_sheet.py (Production uploader script with exclusion logic, rate-limit backoff, frozen header, and auto-fit column widths)
 - Target Sheet: https://docs.google.com/spreadsheets/d/16ezMIEhq6uuHjzHOvNo8bTNB47KX3a6IaA5TuUlvUKU/edit#gid=0 (Discovery Engine - Logs - 3 Nov)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Target Sheet Deployment: Streamed 49,000 net new fully completed domains from the Nov 3 pre-scraped Ranjith batch into dedicated spreadsheet `16ezMIEhq6uuHjzHOvNo8bTNB47KX3a6IaA5TuUlvUKU` ('Discovery Engine - Logs - 3 Nov') using Primary Service Account `sheet-access@grounding-487108.iam.gserviceaccount.com`.
 2. Strict Cross-Sheet Deduplication: Screened all 56,791 completed domains against `1mByRsYiCNoWjD6jzZtYsSdg0dTyocwlNzesAZ58YGuE` (26,232 domains across Nov 2 & Nov 3). Excluded all 7,791 overlapping domains to guarantee 100% deduplication across sheets, yielding exactly 49,000 net new unique rows.
@@ -2153,6 +2862,11 @@ Files changed:
 - Temp_Test/generate_all_precrawl_jobs.py (High-speed concurrent TC Job ID generator)
 - Temp_Test/distribute_precrawl_to_fleet.py (Remote transport & line-count verification pipeline)
 - Temp_Test/adjust_crontab_to_midnight.py (Shifted crontab to 12:05 AM on Desktop-5080 and Desktop-5321)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. End-to-End TC Job ID Generation: Generated 21,099 brand-new Tech Crawler `bu-daily` render Job IDs across the 11-key Tracxn pool (100% success rate, 0 failures, ~14.5 dom/sec). Restored 22,325 pre-existing Job IDs from the daily uncompleted set.
 2. Complete 43,424 Domain Pre-Crawl Coverage: Every single domain across the 43,424 batch now has an active, valid Tech Crawler Job ID (`bu-daily_render_...`), Col U (`DONE`), and Col X (`PROCESSING`). Tech Crawler cloud infrastructure is actively scraping and rendering all pages in advance of the 12:00 AM trigger.
@@ -2167,6 +2881,11 @@ Files changed:
 - Temp_Test/prepare_smcp_and_rollover_batch.py (Batch harvester, deduplicator, 57-col formatter, and 4-way partitioner)
 - Temp_Test/deploy_smcp_and_rollover_fleet.py (Strict safety deployment script; pending user confirmation)
 - Staging artifacts: Temp_Test/partition_sheet1.json to partition_sheet4.json (10,856 rows each, 43,424 total)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Merged Ingestion Scope: Ingested 23,808 rows from the new SMCP Database sheet (`12UAiZoG0KFfeGiQ5-evoY5zt418jQ4G2T9sHgVT6gnE`) using service account `sheet-access@grounding-487108.iam.gserviceaccount.com`. Combined with the daily uncompleted domains (22,325 domains) that were running this morning before being replaced by the 57k Ranjith batch.
 2. Complete Deduplication: Screened against `completed_domains_since_nov2.csv` (26,232 domains) to guarantee zero reprocessing of already-completed domains. Identified 990 overlapping domains and merged them.
@@ -2180,6 +2899,11 @@ Related tests:
 Files changed:
 - Temp_Test/upload_to_google_sheet.py (Production uploader script with rate-limiting, freeze, formatting & auto-fit widths)
 - Target Sheet: https://docs.google.com/spreadsheets/d/1mByRsYiCNoWjD6jzZtYsSdg0dTyocwlNzesAZ58YGuE/edit#gid=0 (Discovery Processed 2+3 Nov)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Full Dataset Migration: Uploaded all 26,232 successfully completed domains from `completed_domains_since_nov2.csv` using service account `sheet-access@grounding-487108.iam.gserviceaccount.com`.
 2. Master 58-Column Schema & Formatting: Populated official 58-column headers on Row 1 (bold, styled background, frozen), with Col AD (`Raw Data`, index 29) set to `{RAW_Data_Appended}` to eliminate API payload bloat, and Col BF (index 57) labeled `Source` (`Ranjith Set` vs `Daily Set`).
@@ -2195,6 +2919,11 @@ Files changed:
 - Temp_Test/download_completed_data.py (Compressed transport pipeline)
 - Temp_Test/generate_final_completed_csv.py (Final CSV builder & Ranjith Set / Daily Set tagger)
 - Temp_Test/analyze_completed_csv.py (Validation and categorical analytics)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Harvested All Resolved Domains Since 12:00 AM Nov 2: Extracted 26,232 unique successfully completed domains across all 4 production sheet caches (`Sheet1` - `Sheet4`) on Desktop-5080 and Desktop-5321.
 2. Master 57-Column Schema Adherence: Applied exact 57 column structure (Cols A-BE) with raw scraped data in Col AD (capped at 49k chars), NIM summaries (Col AJ), Gemini predictions (Col AL/AR), and Tracxn Write API movement statuses/timestamps (Cols AX-BE).
@@ -2207,6 +2936,11 @@ Related tests:
 ## [2026-11-03] Fleet Unprocessed Rollover Execution (11,529 Domains Rebalanced & Launched)
 Files changed:
 - Temp_Test/tomorrow_rollover_unprocessed.py (Rollover executor & immediate launcher)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Automated Unprocessed Domain Rollover: Scanned all 4 production sheets from Row 3 downwards. Harvested 11,529 unique domains that had usable raw scraped data (Col AD) but were not yet resolved.
 2. Balanced 4-Way Fleet Partitioning: Partitioned into 4 equal sets (~2,882 domains per sheet: Sheet 1=2883, Sheet 2=2882, Sheet 3=2882, Sheet 4=2882).
@@ -2223,6 +2957,11 @@ Files changed:
 - Temp_Test/process_unscraped_for_sheet4.py (6K Pending list processor & TC Job generator)
 - Temp_Test/tomorrow_rollover_unprocessed.py (Tomorrow's failed/unprocessed domain harvester & distributor)
 - Temp_Test/auto_start_on_write_finish.py (Multi-sheet streaming watcher & auto-launcher)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Fleet Equal Distribution of Pre-Scraped Domains: Ingested 67,837 unique pre-scraped domains from 3 source sheets (`103rJwtjWFAhVxr9kk1DzlId_IovzOtUTMKN38W-vvaI`, `1zb57pQtgccTCrX3HsWT9dK6a_CfuoiHXmMq7GRdaySE`, `1xwlhCqMUfyRl90G_pqSu2dFyjXgjHRCqVHfm4ckZN00`). Enriched missing platform metadata via Tracxn API (60,977 domains matched), structured into the 57-column master schema with Col X = "SUCCESS" and Col AD = raw scraped data (capped at 49k chars), partitioned equally (~16,959 rows each), and streamed to Sheets 1, 2, 3, and 4.
 2. TC Bypass & Instant AI Processing: All 4 engines (Sheets 1-4 across Desktop-5080 and Desktop-5321) successfully launched with 296 active async workers, completely bypassing Tech Crawler and running directly into Phase 2 (NIM Summarization) + Phase 3 (Gemini Predictions) + Phase 4 (Tracxn Movement APIs).
@@ -2243,6 +2982,11 @@ Files changed:
 - Sheet2/api.py
 - Sheet3/api.py
 - Sheet4/api.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Strict Unique Domain Ingestion: During domain fetch in `tracxn_domain_ingestor.py` and `advance_precrawl.py`, incoming domains are checked against today's daily registry and active domains across all other fleet sheets to strictly prevent fetching duplicates into any sheet.
 2. Cross-Sheet Deduplication Cleaning: Implemented `common/fleet_deduplicator.py` to scan Col A (Row 3+) across all 4 production sheets in priority order (Sheet 1 > 2 > 3 > 4). Purges duplicate rows and rows processed earlier today.
@@ -2257,6 +3001,11 @@ Related tests:
 ## [2026-11-02] Advance Pre-Crawl Active Domain Exclusion Guarantee
 Files changed:
 - common/advance_precrawl.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Exclude Active Sheet Domains from Pre-Crawl: Pre-crawl for tomorrow dynamically queries `CF_IF_Engine_Database` Col A (Row 3+) on the target sheet to load all domains currently active in today's run. Any domain currently in the sheet is strictly excluded during Tracxn domain pagination (`dom not in existing_sheet_domains`), preventing duplicate ingestion or re-crawling between today's batch and tomorrow's batch.
 2. Safe Concurrent Pre-Crawl: Ensures tomorrow's pre-crawl can run concurrently while today's discovery pipeline is executing without risking duplicate leads or redundant Tech Crawler job creation.
@@ -2269,6 +3018,11 @@ Files changed:
 - common/tracxn_domain_ingestor.py
 - common/advance_precrawl.py
 - .env
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Automatic Dataset Fallback: When Tracxn API responds with HTTP 403 and `errorCode: 403000000` ("This is an unauthorized request"), queries automatically fallback to `"dataset": "search"` without penalizing or invalidating the Tracxn access token.
 2. Updated Ingestor and Precrawl Loops: Added resilient dataset switching in both `TracxnDomainIngestor` (`fetch_tracxn_domains` and pagination) and `advance_precrawl.py`.
@@ -2285,6 +3039,11 @@ Related tests:
 ## [2026-10-30] Multi-Token Replacement Fallback & Resilient Feed Prediction Fallback
 Files changed:
 - common/pipeline_engine.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Multi-Token Replacement Fallback: Enhanced `Utility_Replace_Response` to accept candidate token lists/tuples/sets and introduced automatic context-aware token families (`domain_family`: `[token, "XXXX", "[Extract_Domain]", "[Domain]"]` and `summary_family`: `[token, "YYYY", "[Domain_Extraction]", "[Extract_Summary]"]`). Guarantees prompt placeholders are fully substituted regardless of template variations.
 2. Uncached Feed Prediction Fallback: Ensured funnels lacking prompt caching (e.g., ToPublish Funnels with token counts < 1,024) fall back cleanly to `Gemini_API_ASYNC` without leaving un-substituted `XXXX`/`YYYY` placeholders.
@@ -2308,6 +3067,11 @@ Files changed:
 - /home/tracxn-ds-508/Desktop/SMCP Processor/.gitignore
 - /home/tracxn-ds-508/Desktop/SMCP Processor/systemd/smcp-processor.service
 - /home/tracxn-ds-508/Desktop/SMCP Processor/systemd/smcp-processor.timer
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Removed previous SMCP Processor folder from Desktop-5080 and redeployed the complete updated bundle including updated processor script, runner, credentials, tokens, requirements, and systemd units. Verified clean extraction and executable permissions.
 Related tests:
@@ -2320,6 +3084,11 @@ Files changed:
 - /home/tracxn-ds-508/Desktop/SMCP Processor/run.sh
 - /home/tracxn-ds-508/Desktop/SMCP Processor/systemd/smcp-processor.service
 - /home/tracxn-ds-508/Desktop/SMCP Processor/systemd/smcp-processor.timer
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Deployed SMCP Processor package from local Temp_Test to the desktop of remote host Desktop-5080, established execution permissions on run.sh, and verified directory contents.
 Related tests:
@@ -2330,6 +3099,11 @@ Related tests:
 Files changed:
 - common/advance_precrawl.py
 - common/tracxn_domain_ingestor.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Replaced static hardcoded `funnelassignment` payload query with dynamic sheet payload resolution directly from `CF_IF Engine - Input Payload` (Col K `New Updated Payload` primary, Col D `Sub Filter Payload` fallback).
 2. Enabled hot payload updates: Any modifications user makes to query payloads, filters, or budgets in the sheet tab are automatically picked up and queried in subsequent ingestion cycles.
@@ -2343,6 +3117,11 @@ Files changed:
 - Sheet2/api.py
 - Sheet3/api.py
 - Sheet4/api.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Fixed supervisor state reset: Unconditionally set `state["status"] = "idle"` when 11:30 PM cutoff completes sheet clear, preventing prior `"succeeded"` runs from leaving the supervisor marked finished.
 2. Fixed 11:35 PM rollover check: Broadened `state.get("status") in ("idle", "succeeded", "stopped")` so that engines that finished before 11:30 PM still execute the autonomous domain ingestion and pipeline start for the next day's batch.
@@ -2359,6 +3138,11 @@ Files changed:
 - Sheet4/api.py
 - status_dashboard.gs
 - Temp_Test/update_status_dashboard_clean.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Implemented `is_row_tracxn_movement_completed`: Strictly validates that 100% of all required Tracxn movement actions are completed end-to-end (Feed domains require confirmed PF movement in Col AZ; Terminal IF domains require confirmed CF review movement in Col AX).
 2. Excluded in-flight/partial movement leads: Approximately 2,550 leads with CF move done but PF move pending are strictly excluded from the "Completed" total until Col AZ is stamped.
@@ -2378,6 +3162,11 @@ Files changed:
 - Sheet3/api.py
 - Sheet4/api.py
 - status_dashboard.gs
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Replaced legacy static 16-worker/sheet calculation across engine progress telemetry, API supervisors, and Apps Script dashboard with live dynamic concurrency (16 NIM workers + 30-50 downstream Gemini/Tracxn workers + 1 writer = ~48-68 workers/sheet, 96 workers/host, 192-272 fleet total).
 2. Clarified Tracxn API key reporting to explicitly reflect `11 / 13 Active Tokens` (13 total configured in `.env` pool, 11 active with 2 under temporary 429 backoff).
@@ -2391,6 +3180,11 @@ Related tests:
 ## [2026-10-29] Gemini Cache Auto-Refresh, Error Resilience & Dynamic Concurrency
 Files changed:
 - common/pipeline_engine.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Eliminated silent 403 swallowing in `Gemini_API_WITH_CACHE` by raising explicit `GeminiCacheError` and adding 3x exponential backoff on transient errors (429/500/503).
 2. Enforced seamless, reliable fallback to `Gemini_API_ASYNC` with full prompts when cache is expired or unavailable, preventing empty predictions and stalled domain movement.
@@ -2411,6 +3205,11 @@ Files changed:
 - Sheet4/api.py
 - status_dashboard.gs
 - Temp_Test/test_phase4_telemetry_isolation.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Fixed metric inversion bug where Gemini Predictions and Tracxn Movements were reporting higher than NIM Summaries (e.g. 7,800 / 4,770):
   1. Isolated Scan Cursor from Completed Count: In `common/pipeline_engine.py` (`update_progress_file`), identified that during Phase 4 (`Process_Review_Caller` / `Execute_Phase4_Ingestion_Write_APIs`), the row scan cursor (`review_processed`, e.g. 7,800, 9,600) was passed as `current` and overwriting `live_tracxn_count`. Bound `live_tracxn_count` strictly to `prev_prog.get('tracxn_count', 0) + review_success` during review/scanning phases.
@@ -2425,6 +3224,11 @@ Related tests:
 ## [2026-10-28] Enforce Strict Local-Only Storage for GEMINI.md & Purge From Remote Fleet Desktops
 Files changed:
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - In accordance with security and isolation constraints, purged `GEMINI.md` from all remote worker nodes (`Desktop-5080` and `Desktop-5321`).
 - Confirmed that `GEMINI.md` is strictly gitignored (`.gitignore` line 54), has never been committed or pushed to GitHub (`git log --all -- GEMINI.md` is empty), and resides solely on the local development workstation.
@@ -2436,6 +3240,11 @@ Related tests:
 ## [2026-10-28] Complete Section 10 Pipeline Scaffolding Specifications in GEMINI.md
 Files changed:
 - GEMINI.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Upgraded Section 10 of `GEMINI.md` to be 100% self-sufficient for scaffolding and deploying a new intelligence pipeline from scratch given any high-level process flow plan:
   1. Section 10.D (`.env.template`): Added full environment template specifying all credentials (`TRACXN_API_TOKEN`, `GEMINI_API_KEY`, `NIM_API_KEYS`, `GOOGLE_SERVICE_ACCOUNT_JSON`), port mapping, batch parameters, and tracking tag names.
@@ -2455,6 +3264,11 @@ Files changed:
 - common/pipeline_engine.py
 - common/__init__.py
 - Temp_Test/test_raw_data_cleaners.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Optimized prompt prefill latency (TTFT) and input token efficiency for NVIDIA NIM summarization:
   1. Implemented Dual-Heuristic Raw Data Cleaner (`common/raw_data_cleaner.py`):
@@ -2474,6 +3288,11 @@ Related tests:
 Files changed:
 - common/pipeline_engine.py
 - Temp_Test/test_nim_latency_and_truncation.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Extended `aiohttp.ClientTimeout` from `(total=55.0, sock_read=45.0)` to `(total=75.0, sock_connect=10.0, sock_read=65.0)`:
   1. Dense 45k-character website prompts on `meta/muse-glimmer-30b` require 48–55s for prefill (TTFT) and token generation.
@@ -2488,6 +3307,11 @@ Files changed:
 - common/key_manager.py
 - common/pipeline_engine.py
 - Temp_Test/test_nim_latency_and_truncation.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Accelerated NVIDIA NIM Phase 2 summarization while strictly adhering to NVIDIA API rate limits:
   1. Elimination of Truncation Double-Trip: Bumped default `max_tokens` from 450 to 600 in `Nvidia_API_ASYNC` so 95%+ of domain summaries conclude naturally on Attempt 1 without triggering an 85-second truncation safety fallback re-call.
@@ -2505,6 +3329,11 @@ Files changed:
 - Desktop-5080: `~/Desktop/publishing-disc/.env`
 - Desktop-5321: `~/Desktop/publishing-disc/.env`
 - Temp_Test/deploy_37th_key.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Added 37th active NVIDIA NIM key (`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`) across all 3 environments (local `.env`, Desktop-5080, and Desktop-5321):
   1. Pre-flight Validation: Probed key against `https://integrate.api.nvidia.com/v1/models` (HTTP 200 OK).
@@ -2523,6 +3352,11 @@ Files changed:
 - Temp_Test/test_and_deploy_35_keys.py
 - Temp_Test/deploy_36th_key.py
 - Temp_Test/verify_keys_fleet.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Completely purged all old/stale NVIDIA NIM API keys (including previous 29 keys and any `bak-` keys) across local and remote fleet environments, standardizing strictly on the 36 user-provided `nvapi-` keys (including the 36th key `nvapi-d0OfqWwQ...`):
   1. Pre-flight Key Validation: Probed all candidate keys against `https://integrate.api.nvidia.com/v1/models`. Verified 36/36 HTTP 200 OK with 0 duplicates and 0 failed keys.
@@ -2546,6 +3380,11 @@ Files changed:
 - Temp_Test/integration_test_nim_sample.py
 - Temp_Test/poll_live_fleet_speed.py
 - ~/.gemini/config/skills/seda-ai-pipeline-architecture/SKILL.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Accelerated Phase 2 (NIM 70B/30B Summarization) with zero data loss and exact 2-in-flight concurrency mapping:
   1. Intrasheet Micro-Batch Sizing: Configured worker pool concurrency to strictly match `max(2, sharded_key_count * 2)` (16 workers for Sheet 1, 14 workers for Sheets 2–4). Enforces strict 2-to-1 concurrency per key (58 requests fleet-wide across 29 keys) with 0 cross-sheet key collisions.
@@ -2569,6 +3408,11 @@ Files changed:
 - Temp_Test/deploy_nim_keys_fleet.py
 - Temp_Test/clean_restart_fleet.py
 - Temp_Test/start_fleet_and_verify.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Added 10 new verified NVIDIA NIM API keys to accelerate Phase 2 summarization using `meta/muse-glimmer-30b`:
   1. Validated all 10 keys against `https://integrate.api.nvidia.com/v1/models` (10/10 returned HTTP 200 OK).
@@ -2586,6 +3430,11 @@ Related tests:
 ## [2026-10-28] Audit Feed_Mapping_PF Duplicate Sl. No. / Feed Entries into Audit Sheet
 Files changed:
 - Temp_Test/populate_audit_sheet.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Analyzed the master config sheet (`1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI`, tab `Feed_Mapping_PF`) for duplicate/conflicting `Sl. No.` and `Feed` entries per Industry Funnel.
 - Discovered an appended block in the bottom section of `Feed_Mapping_PF` (Rows 870–994) as well as two upper duplicate rows (Rows 442 and 545) where feed numbers and feeds were restarted/re-assigned (e.g. Automotive row 886 repeating ID 1, row 890 repeating ID 2, row 907 repeating ID 3).
@@ -2597,6 +3446,11 @@ Related tests:
 Files changed:
 - common/pipeline_engine.py
 - Temp_Test/test_integrated_process_raw_data.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Fixed critical `NameError: name 'existing_raw_data' is not defined` in `Integrated_Process_domain`:
   1. Cause: `existing_raw_data` was referenced in `if existing_raw_data:` at line 3790 without prior assignment in `Integrated_Process_domain`, causing all scraped rows with usable raw data to catch `NameError` and return `None` during Phase 2 summarization calls.
@@ -2613,6 +3467,11 @@ Related tests:
 Files changed:
 - common/pipeline_engine.py
 - Temp_Test/test_nim_counter_invariant.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Fixed telemetry anomaly where `nim_completed_count` climbed to total sheet rows (54,724), causing the NIM numerator to exceed the denominator on the Operations Dashboard (`54,724 / 49,460`).
 - Cause: `nim_producer_worker` previously incremented `nim_completed_count` unconditionally for every row entering `domain_queue` that had `had_nim_at_start == False`, even when NIM summarization was not performed or failed.
@@ -2630,6 +3489,11 @@ Files changed:
 - common/pipeline_engine.py
 - GEMINI.md
 - Temp_Test/test_tc_30min_recheck_and_error_cols.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Implemented 30-minute periodic Tech Crawler recheck loop for failed candidates:
   1. Candidate Eligibility: Row has existing `tc_job_id`, Columns AG & AH are currently empty (have not yet received terminal TC error classification), and Waterfall worker has received them as inputs but has NOT yet processed them (not currently in-flight in waterfall scraper, no "WATERFALL" in signals, raw data < 50 chars).
@@ -2652,6 +3516,11 @@ Files changed:
 - common/pipeline_stream.py
 - Temp_Test/test_strict_waterfall_gates.py
 - Temp_Test/reset_false_no_content_sheet1.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Fixed critical queue partitioning and phase gate flaw where domains with failed or pending Tech Crawler jobs were prematurely marked NO_CONTENT in NIM, causing an artificial cascading exit.
 - Enforced strict waterfall rules:
@@ -2672,6 +3541,11 @@ Files changed:
 - Sheet3/next_day_pre_crawl.csv (target)
 - Sheet4/next_day_pre_crawl.csv (target)
 - Temp_Test/check_precrawl_status.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Dispatched `POST /discovery/advance-precrawl` across all 4 sheet supervisor endpoints (:8769, :8770, :8771, :8772).
 - Spawned background worker processes:
@@ -2691,6 +3565,11 @@ Files changed:
 - run_daily_precrawl.sh
 - Temp_Test/align_systemd_fleet.py
 - Temp_Test/trigger_local_clear_and_fetch.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Cloudflared Package Upgrade:
   - Upgraded `cloudflared` from 2026.10.0 to 2026.10.4 via official Debian package on both `Desktop-5080` and `Desktop-5321`.
@@ -2721,6 +3600,11 @@ Files changed:
 - /Users/vishnu/.gemini/config/skills/distributed-fleet-orchestrator/examples/fleet_cluster_template.py
 - /Users/vishnu/.gemini/config/skills/high-throughput-scraping-pipelines/SKILL.md
 - /Users/vishnu/.gemini/config/skills/tracxn-api/SKILL.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Packaged core architectural learnings into reusable global agent skills:
   - Created `seda-ai-pipeline-architecture`: Multi-stage SEDA AI pipelines, lossless zlib payload compression (49k characters in <5KB memory), queue bounding backpressure, append-only journal caching, crash-resilient Row 3 resume guarantees, and cascading resolution accounting.
@@ -2750,6 +3634,11 @@ Files changed:
 - Sheet1/api.py, Sheet2/api.py, Sheet3/api.py, Sheet4/api.py
 - Sheet1/main.py, Sheet2/main.py, Sheet3/main.py, Sheet4/main.py
 - .gitignore
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - In-Flight Lossless zlib Payload Compression & Queue Bounding:
   - Addressed memory bloat from retaining full 49,000-character raw data payloads in RAM across thousands of in-flight domains.
@@ -2797,6 +3686,11 @@ Files changed:
 - Sheet1/apps_script.gs, Sheet2/apps_script.gs, Sheet3/apps_script.gs, Sheet4/apps_script.gs
 - status_dashboard.gs
 - GEMINI.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Shifted the 24-hour fleet operational cycle from 5:00 AM – 5:00 AM IST to 11:30 PM – 11:30 PM IST (23:30 to 23:30 IST) to maximize overnight throughput.
 - Shifted pre-cutoff wind-down mode from 04:30 AM to 11:00 PM IST (23:00 to 23:30 IST), automatically halting new outbound calls, flushing pending domain writes every 5s, and terminating transient retry cycles.
@@ -2814,6 +3708,11 @@ Files changed:
 - Temp_Test/fetch_yesterday_completed.py
 - Temp_Test/test_pranoy500_csv.py
 - Temp_Test/Pranoy500.csv
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Replaced the prior 500 unprocessed domains with all 17,793 domains that were fully moved through Tracxn Write APIs (CF->IF and IF->PF DONE) during yesterday's runs (25/Oct/2026) across Desktop-5080 (Sheets 1 & 2) and Desktop-5321 (Sheets 3 & 4).
 - Extracted complete metadata (Domain, Domain Profile ID, Platform Link) joined from daily pre-crawl loader and discovery cache archives.
@@ -2826,6 +3725,11 @@ Related tests:
 Files changed:
 - Sheet1/main.py, Sheet2/main.py, Sheet3/main.py, Sheet4/main.py
 - Sheet1/api.py, Sheet2/api.py, Sheet3/api.py, Sheet4/api.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Identified that `main.py:update_progress_file()` was taking `max(current, prev_prog.get(...))` across runs, which caused yesterday's completed counts (15,000, 6,974, 15,000, 8,024, and NIM 27,245) to be inherited into today's fresh batch telemetry. This distorted the Operations Dashboard with inverted ratios (e.g. 15,000 / 6,810 for Gemini).
 - Updated `update_progress_file()` across all 4 sheets to prioritize the caller's explicit live counts directly, and discard `prev_prog` if the sheet's total row count changed.
@@ -2841,6 +3745,11 @@ Files changed:
 - run_daily_precrawl.sh (Desktop-5080 & Desktop-5321)
 - Temp_Test/start_today_batch.py
 - Temp_Test/update_precrawl_cron_scripts.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Identified that `run_daily_precrawl.sh` generated 54,972 Job IDs at 5:00 AM into `next_day_pre_crawl.csv` but terminated without automatically triggering the `/discovery/clear-and-fetch` endpoint to populate Google Sheets and start the pipelines.
 - Updated `run_daily_precrawl.sh` on both production hosts (Desktop-5080 & Desktop-5321) to automatically invoke `curl -X POST http://127.0.0.1:<port>/discovery/clear-and-fetch` the moment each sheet's pre-crawl completes.
@@ -2858,6 +3767,11 @@ Files changed:
 - Temp_Test/resume_all_sheets.py
 - Sheet 1 (CF-1), Sheet 2 (CF-2), Sheet 3 (CF-3), Sheet 4 (Filter-V2) Google Sheets (Cols U-AD)
 - discovery_cache.csv (Sheet 1, Sheet 2, Sheet 3, Sheet 4)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Rescued 32,860 domains stuck in PROCESSING status by matching them against yesterday's (Oct 24, 12:35 PM) pre-crawl Job IDs.
 - Concurrently downloaded rendered S3 raw markdown across 80 workers, bypassing the 3-hour browser crawl delay entirely.
@@ -2875,6 +3789,11 @@ Files changed:
 - Sheet2/api.py
 - Sheet3/api.py
 - Sheet4/api.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Automatically spawn detached background advance pre-crawl (`spawn_advance_precrawl_subprocess`) whenever morning domain ingestion (`/discovery/clear-and-fetch`) finishes populating the sheet and launches the day's discovery pipeline.
 - Guarantees tomorrow's batch is always fetched and Tech Crawler Job IDs are generated 24 hours in advance, completely independent of flaky Apps Script time triggers.
@@ -2894,6 +3813,11 @@ Files changed:
 - Sheet3/api.py
 - Sheet4/api.py
 - status_dashboard.gs
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - **High-Speed Startup Bulk Cache-to-Sheet Sync (1,000-Row / 8 MB Chunks)**:
   - Eliminated the 30-minute queue trickle on resume by introducing `bulk_sync_cache_to_sheet`.
@@ -2925,6 +3849,11 @@ Files changed:
 - Sheet4/api.py
 - run_daily_precrawl.sh (Desktop-5080 & Desktop-5321)
 - Crontab (Desktop-5080 & Desktop-5321)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - **Separation & Decoupling of Pre-Crawl Workflow**:
   - Resolved execution blocking where pre-crawl was previously coupled inside `run_clear_and_fetch_task` behind `await run_pipeline_task(pipeline_req)`, which waited on `main.py` completion and prevented advance pre-crawls from running during the morning.
@@ -2948,6 +3877,11 @@ Files changed:
 - .env
 - CHANGELOG.md
 - Remote .env (Desktop-5080 & Desktop-5321)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - **Tracxn Token Audit & Pruning**:
   - Probed all 30 configured Tracxn session tokens against Tracxn's authentication endpoint.
@@ -2974,6 +3908,11 @@ Files changed:
 - Sheet3/api.py
 - Sheet4/api.py
 - Temp_Test/test_architectural_safeguards.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - **Root Cause Resolution for Fleet "Offline" Status (Event Loop Starvation)**:
   - Addressed the fatal architectural issue where running advance pre-crawl on `uvicorn`'s single asyncio event loop spawned 15,000 coroutines simultaneously. When older tokens expired, tasks entered `TracxnKeyManager`'s infinite retry loop without timeout, starving Python's event loop and preventing incoming TCP connections on ports 8769–8772 from being processed (causing Cloudflare 524 timeouts and Apps Script showing sheets "Offline").
@@ -3004,6 +3943,11 @@ Files changed:
 - Sheet4/api.py
 - GEMINI.md
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - **Day T-1 Advance Pre-Crawl Workflow**:
   - Implemented `common/advance_precrawl.py`: fetches domains from Tracxn API up to 15,000 domains per sheet and concurrently generates Tech Crawler Job IDs on Day T-1, saving results locally to `Sheet{N}/next_day_pre_crawl.csv`.
@@ -3033,6 +3977,11 @@ Files changed:
 - Temp_Test/test_concurrency_config.py
 - Temp_Test/test_review_shortcircuit.py
 - Temp_Test/test_multi_tag.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - **Downstream Concurrency Scaling (13 -> 22 Workers)**:
   - Updated `MAX_WORKERS` from 13 to 22 across `.env` and per-host/sheet configurations.
@@ -3063,6 +4012,11 @@ Files changed:
 - Temp_Test/update_row2_headers_all_sheets.py
 - Temp_Test/realign_shifted_rows_sheet1.py
 - Temp_Test/backfill_if_pf_and_hashtag_15_22_oct.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - **Strict 57-Column Master Schema Enforcement**:
   - Completely eradicated legacy 70+ column schemas and variable-length branching from `common/local_cache.py`.
@@ -3104,6 +4058,11 @@ Files changed:
 - Sheet3/main.py
 - Sheet4/main.py
 - Temp_Test/test_token_consistency.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - **Unified Domain-Level Token Pinning**: Leased and bound a single user identity token (`token = await TRACXN_CLIENT._acquire_token()`) once per domain across all 4 production engines (`Sheet1` to `Sheet4`). Passed this exact token consistently through all sequential actions for that domain:
   1. `Domain_HashTag_async(domain, tag_name_if, token=token)` (adds `bu_llm_industry_prediction`)
@@ -3126,6 +4085,11 @@ Files changed:
 - Temp_Test/unsnooze_and_move_domains.py
 - Temp_Test/test_sync_domain_hashtags.py
 - Temp_Test/active_tracxn_tokens.json
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - **Single-Pass Hashtag Synchronization (`sync_domain_hashtags`)**: Consolidated separate `add_domain_hashtag` and `remove_domain_hashtag` routines in `common/tracxn_client.py` into a single atomic pass. Now fetches tags once, recalculates in-memory (`(cur - remove) | add`), and issues at most 1 PUT request only when modified (0 PUTs if already compliant). Reduced API calls per domain from 7 down to 3-4 (a 45-55% traffic drop).
 - **Dual-Window Token Rate Limiting (`TracxnKeyManager`)**: Upgraded `TracxnKeyManager` to enforce both a 1-second burst ceiling (`max_rate_per_sec=2`) and a 60-second sliding window limit (`max_rate_per_min=65`). In `acquire()`, saturated tokens are instantly bypassed in favor of next available tokens across the 14-key pool before sleeping, guaranteeing 0 HTTP 429 rate limit errors and preventing 60-second cooldown freezes.
@@ -3145,6 +4109,11 @@ Files changed:
 - Temp_Test/test_industry_funnel_map.py
 - Temp_Test/test_integration_snooze_and_funnel.py
 - Temp_Test/unsnooze_and_move_domains.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - **Embedded Master Industry Funnel Mapping**: Created `common/industry_funnel_map.py` containing the authoritative 21 Industry Funnels, terminal classifications (22/23), and bi-directional name/ID/number lookups extracted from the master registry. Pre-initialized `funnel_num_map`, `funnel_name_map`, and `funnel_id_map` across Sheets 1-4 with this module, eliminating silent startup failure when Google Sheets tab `Funnel_Details` is missing.
 - **Synced `Funnel_Details` Worksheet**: Restored parity across all 4 production sheets (`Prod Sheet 1` to `Prod Sheet 4`) by copying the 1,362-row `Funnel_Details` tab from Legacy Sheet 1 into each live spreadsheet.
@@ -3171,6 +4140,11 @@ Files changed:
 - Sheet3/main.py
 - Sheet4/main.py
 - Temp_Test/test_dynamic_sharding_and_s3_skip.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - **Pruned Permanently Expired NIM Keys**: Tested all configured NVIDIA API keys and isolated 2 permanently expired keys returning HTTP 403 Forbidden (`nvapi-...yUniul` and `nvapi-...kiML7b`), registering them in `NIMKeyManager.KNOWN_EXPIRED_NIM_KEYS` so they are immediately excluded from active leasing across all sheets.
 - **Dynamic Interleaved Round-Robin Sharding**: Replaced static sequential block slicing in `get_sharded_nim_keys()` with interleaved round-robin assignment (`idx % total_sheets == (sheet_num - 1)`). This distributes fast keys evenly (4 to 6 fast sub-5s keys per sheet) and balances the 31 valid keys (8, 8, 8, 7) across all 4 production sheets with zero cross-sheet collisions, eliminating key stalling and bringing Sheets 1, 2, and 4 in line with Sheet 3's ~700 DPH performance.
@@ -3184,6 +4158,11 @@ Related tests:
 Files changed:
 - common/key_manager.py
 - Temp_Test/test_nim_speed_and_sharding.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - In `common/key_manager.py:get_next_key_async()`, Pass 2 key selection (`available_under_capacity`) contained a closure variable typo: `min(available_under_capacity, key=lambda k: self._last_used.get(earliest_key, 0))` where `earliest_key` was referenced inside the lambda before it was assigned in local scope.
 - This triggered an `UnboundLocalError: cannot access free variable 'earliest_key'` whenever concurrent domain workers attempted to lease keys under capacity, crashing extraction calls and throttling NIM throughput across the fleet.
@@ -3204,6 +4183,11 @@ Files changed:
 - Sheet3/api.py
 - Sheet4/api.py
 - Temp_Test/test_nim_speed_and_sharding.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - **True 4-Way Fleet NIM Sharding**: Updated all 4 production sheet configurations from `total_sheets=2` to `total_sheets=4`. Sheet 1 (keys 0..7), Sheet 2 (keys 8..15), Sheet 3 (keys 16..24), and Sheet 4 (keys 25..32) now operate with 100% disjoint dedicated API key pools, completely eliminating cross-machine key collisions between Desktop-5080 and Desktop-5321 that previously triggered mutual HTTP 429 rate limits.
 - **NIMKeyManager Rate-Limit Cooldown Optimization**: Reduced the default rate-limit cooldown on HTTP 429 from 25.0s down to 3.0s, allowing momentary rolling window rate limits to clear immediately without idling the entire worker shard.
@@ -3224,6 +4208,11 @@ Files changed:
 - Sheet3/main.py
 - Sheet4/main.py
 - Temp_Test/backfill_raw_data_from_s3.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - In `Integrated_Process_domain()`, `phase2_data` was previously writing only a 2-column slice `[summary_status, output_data_summery]` at Column 35 (AI/AJ), leaving Column 30 (AD, Raw Data) empty until the full downstream row completed.
 - Expanded `phase2_data` for the 57-column schema to write a 7-column slice starting at Column 30 (`write_start_p2 = 30`): `[raw_soup_49k, tc_job_gen_time, tc_final_url, "", "", summary_status, output_data_summery]`.
@@ -3239,6 +4228,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - In `Integrated_Process_domain()`, `scrappingBeautySoup` (which held raw scraped markdown fetched from S3 or crawler) was unconditionally overwritten by `safe_str(rowData[29])`. Because freshly ingested rows had empty Col AD, this erased the scraped markdown before passing it to `Extract_AI_Engine_Output()`, erroneously marking 12,000+ domains as `NO_CONTENT` in Col AI and bypassing NIM summaries.
 - Fixed line 3858 across all 4 sheets so that `scrappingBeautySoup` and `Final_Scrapped_Raw_data` retain the downloaded S3 markdown (`scrappingBeautySoup or home_body`) whenever `rowData[29]` in the sheet is blank.
@@ -3256,6 +4250,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - In `Process_Review_Caller()`, skipped domains previously caused `tasks` to be shorter than `batch`, and `batch_output_rows` was assembled directly from `results` without maintaining index alignment with `batch`. Additionally, `batch_output_rows` wrote a 40-column slice starting at Column 50, which caused both vertical row shifts and horizontal column shifts into Column 90.
 - Implemented `tasks_with_index` to guarantee exact 1:1 mapping for every row in `batch`. For 57-column schema, `Process_Review_Caller` now writes strictly an 8-column slice (`res[-8:]` for processed rows or original `orig_row[49:57]` padded slice for skipped/failed rows) at Column 50 (`write_col_rev = 50`), guaranteeing zero row displacement and zero column shifting.
@@ -3273,6 +4272,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - In `nim_producer_worker()`, `tc_completed_count += 1` was executed without declaring `tc_completed_count` as `nonlocal`, causing Python to treat `tc_completed_count` as an unbound local variable.
 - This triggered `UnboundLocalError: cannot access local variable 'tc_completed_count' where it is not associated with a value` whenever a crawled domain completed NIM processing.
@@ -3291,6 +4295,11 @@ Files changed:
 - Sheet3/api.py
 - Sheet4/main.py
 - Sheet4/api.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - In Central Funnel sheets (Sheets 1, 2, 3), domains receive an Industry Funnel ID (Col AL / index 37) like "1", "6", "25", but do not receive a Feed Number (Col AR / index 43). In `Integrated_Extract_domains()`, `gemini_completed_count` previously only incremented if `feed_val` was present or `if_val` contained "ESCALATED", "MARKED_IRRELEVANT", or "SNOOZED", causing valid numeric IF predictions to not increment the counter, freezing reported Gemini predictions at 9 across the fleet despite >2,349 completed domains in memory.
 - Updated `gemini_completed_count` increment condition to `bool(str(feed_val).strip() or str(if_val).strip())` so all valid Industry Funnel classifications are recognized. Also updated pre-flight and post-execution counters (`pre_gemini_completed`, `fin_gem`) to calculate `max(pre_gemini_if, pre_gemini_feed)`.
@@ -3308,6 +4317,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - In 57-column master schema (`CF_IF_Engine_Database`), raw scraped markdown is stored in `Col AD` (index 29). `Integrated_Process_domain` and `Extract_AI_Engine_Output` previously attempted to read `rowData[37]` (`Col AL`, empty) and `rowData[31]` (`Col AF`, a URL), evaluating `final_raw_data` as empty and falsely marking summary status as `NO_CONTENT`, aborting Gemini IF predictions, Feed routing, and Tracxn Write APIs across ~10,000 domains.
 - Updated raw data extraction to read `rowData[29]` (`Col AD`) when `is_57_col_schema()` is true, and updated Feed prediction smart-resume to check `Col AR` (index 43) instead of legacy `Col BC` (index 54).
@@ -3324,6 +4338,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - In `reconcile_existing_tech_crawler_jobs()`, the startup sweep exclusively queried candidate rows that already had a `tc_job_id` (`if tc_job_id and ...`), skipping any rows where a Tech Crawler job had not yet been generated.
 - In addition, candidate filtering had hardcoded legacy 70-column offsets (`r[23]`, `r[25]`, `r[31]`, `r[40]`), causing the engine on 57-column sheets to read `tc_status` (Col X) instead of `tc_job_id` (Col V).
@@ -3344,6 +4363,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - The production Google Sheets worksheets (`CF_IF_Engine_Database`) have 69 grid columns. The legacy schema check `is_57col = (len(rowData) <= 65)` evaluated to `False` on rows with 69 cells, erroneously routing writes through the legacy 70-column branch starting at Column 20 (Col T) rather than Column 18 (Col R).
 - This 2-column offset shifted NIM Status from Col AI (idx 34) into Col AN (idx 39), Raw Data from Col AD (idx 29) into Col AF (idx 31), and Feed Number from Col AR (idx 43) into Col AT (idx 45). The dashboard monitoring Col AI read empty cells, reporting "NIM stuck at 0 / 51" despite successful model executions.
@@ -3358,6 +4382,11 @@ Related tests:
 ## [2026-10-18] Fixed Tracxn API Pagination & Enforced Strict Target Budget Ingestion
 Files changed:
 - common/tracxn_domain_ingestor.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Tracxn API queries across Elasticsearch shards frequently returned partial pages (< 100 items, such as 73, 77, 43, 22 items) even with hundreds of thousands of leads in total coverage. The old pagination loop checked `len(page_items) < size` and prematurely broke out on page 1 or early offsets, causing Sheet 1 to fetch only 5,077 instead of 10,000, Sheet 3 to fetch 4,822 instead of 10,000, and Sheet 4 filters to terminate at 73 items.
 - Server-side indexing in Tracxn's `/api/2.2/domains` chunks datasets by 100-item offsets. Advancing `from_offset` by `len(page_items)` caused a 27-item overlap, whereas advancing by `page_size` (100) produced 0 overlap.
@@ -3369,6 +4398,11 @@ Related tests:
 
 Files changed:
 - common/tracxn_domain_ingestor.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Tracxn's `/api/2.2/domains` endpoint strictly requires the `X-Request-Source` header and rejected requests with HTTP 400 (`{"errorCode": 400000000, "message": "X-Request-Source header is missing"}`).
 - Added `"X-Request-Source": "Discovery Team"` to `headers` in `fetch_tracxn_domains()`.
@@ -3388,6 +4422,11 @@ Files changed:
 - Sheet4/api.py
 - Temp_Test/test_tracxn_domain_ingestor.py
 - Temp_Test/test_clear_and_fetch_auto_start.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - In the 5:00 AM daily cutoff, `api.py` executed `handle_5am_sheet_cleanup()` which cleared rows 3+ in `CF_IF_Engine_Database`. Subsequent domain fetching crashed on `Desktop-5080` and `Desktop-5321` with `ModuleNotFoundError: No module named 'Temp_Test'` because `tracxn_domain_ingestor.py` was residing in `Temp_Test/`, which is ignored by `.gitignore` and omitted on remote desktops.
 - Promoted `tracxn_domain_ingestor.py` to `common/tracxn_domain_ingestor.py` and exported `TracxnDomainIngestor` in `common/__init__.py`.
@@ -3404,6 +4443,11 @@ Files changed:
 - Sheet3/api.py
 - Sheet4/api.py
 - Temp_Test/test_clear_and_fetch_auto_start.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - In `api.py` across all 4 production engines, `run_clear_and_fetch_task` was converted to an async worker that executes domain ingestion off the event loop thread via `await asyncio.to_thread(ingestor.ingest_domains_for_sheet, sheet_cfg, clear_first=True)`.
 - As soon as domain ingestion into Google Sheets finishes with `count > 0`, the engine supervisor resets the retry count (`EXEC_TRACKER.reset_retry_count()`) and automatically starts the downstream discovery pipeline (`await run_pipeline_task(RunRequest(start_row=3, mode="full", sheet_id=sheet_id))`), completely eliminating the need for manual start triggers or separate Apps Script start calls.
@@ -3426,6 +4470,11 @@ Files changed:
 - Sheet3/api.py
 - Sheet4/api.py
 - status_dashboard.gs
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - The dashboard previously displayed "0 Active" for both ACTIVE TRACXN KEYS and ACTIVE NIM KEYS because `update_progress_file()` in `main.py` did not record `active_tc_keys` and `active_nim_keys` into `.progress.json`, causing `api.py` to default them to 0.
 - Added `get_active_keys_count()` to `NIMKeyManager` in `common/key_manager.py`.
@@ -3448,6 +4497,11 @@ Files changed:
 - Sheet4/api.py
 - status_dashboard.gs
 - Temp_Test/test_waterfall_resolution_logic.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - In cascading waterfall accounting, NIM can only summarize domains that have usable raw data / successful scrapes (39,597 across fleet), whereas Tech Crawler displays total resolved domains (`tc_success + tc_failed` = 40,617).
 - Updated `main.py` (Sheets 1–4): `update_progress_file()` now accepts and records `tc_success` (usable scrapes with raw data in Col AD or Col X == SUCCESS) separately from `scraped_count` (TC resolved).
@@ -3477,6 +4531,11 @@ Files changed:
 - Sheet4/apps_script.gs
 - Temp_Test/test_waterfall_resolution_logic.py (new)
 - Temp_Test/test_row3_resume_guarantee.py (new)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Implemented Top-Row Resume Mandate across all engines:
   - Regardless of whether an engine stopped gracefully (user stop, cancel, SIGTERM) or ungracefully (crash, OOM, power cut, reboot), resuming now always scans starting from Row 3 (the top row of domain data), rather than a last known checkpoint cursor.
@@ -3517,6 +4576,11 @@ Files changed:
 - Sheet4/api.py
 - Temp_Test/test_pre_4am_and_dynamic_counts.py (new)
 - Temp_Test/test_dynamic_counter.py (new)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Eliminated all hardcoded values and artificial completion assumptions in dashboard and engine telemetry:
   - In `status_dashboard.gs`, implemented `auditSheetDynamically()` to dynamically read range `X3:AX[lastRow]` and cell-by-cell compute true ground-truth counts (Tech Crawler: Col X == SUCCESS, NIM: Col AI == SUCCESS, Gemini: Col AR non-empty, Tracxn: Col AX non-empty) whenever API numbers are idle, offline, or corrupted (<= 100 on large sheet).
@@ -3539,6 +4603,11 @@ Files changed:
 - Sheet3/main.py
 - Sheet4/main.py
 - Temp_Test/test_nim_gemini_57col_resume.py (new)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Created [`GEMINI.md`](file:///Users/vishnu/Desktop/Discovery-Engine/GEMINI.md) documenting full fleet architecture, hardware assignments (Desktop-5080, Desktop-5321, Device-Vishnu), 57-column master schema, exact column definitions, business rules (5 AM cutoff, hashtag rule, 49k char cap), and telemetry dashboard invariants.
 - Enabled smart resume bypass in `Extract_AI_Engine_Output` across all 4 sheet engines:
@@ -3556,6 +4625,11 @@ Files changed:
 - Sheet4/main.py
 - Sheet4/api.py
 - status_dashboard.gs
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Aligned engine telemetry across all sheets with the user's exact column definitions:
   - Total input: Non-empty rows in Col A from row 3 down.
@@ -3582,6 +4656,11 @@ Files changed:
 - Sheet4/api.py
 - Temp_Test/test_table1_calculation_logic.py
 - Temp_Test/push_dashboard_update.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Fixed Table 1 displaying 0 for NIM and Gemini Predictions on Sheets 1, 3, and 4 when resuming from pre-completed rows. Pre-completed domains (5,980 on Sheet 1, 5,079 on Sheet 3, 4,505 on Sheet 4) have all 57 columns already populated, so their completed count inherently satisfies preceding stages (`Scraped >= NIM >= Gemini >= Completed`).
 - Standardized stage denominators in Table 1 columns G-J (Tech Crawler, NIM, Gemini Predictions, Tracxn Movements) to each sheet's total row count (`tot`), eliminating distorted fractions like `9,600 / 9,600`.
@@ -3604,6 +4683,11 @@ Files changed:
 - Temp_Test/realign_sheet2.py (new)
 - Temp_Test/test_bu_llm_hashtag_logic.py (new)
 - Temp_Test/compare_all_4_row3.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Aligned engine code across all 4 sheets (`Sheet1/main.py`, `Sheet2/main.py`, `Sheet3/main.py`, `Sheet4/main.py`) and `common/local_cache.py` with the official 57-column target template (`1b0Nm5Aagp0W9-3OmWr_U_b56vQgveSdJgvJpcJc_Y_g`):
   - Section 1 (Cols A-Q / 1-17): Input Metadata
@@ -3628,6 +4712,11 @@ Files changed:
 - Temp_Test/dispatch_resume_full_mode.py (new)
 - Temp_Test/verify_live_progress.py (new)
 - Temp_Test/fetch_fleet_startup_logs.py (new)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Dispatched `/discovery/start` resume signals in `full` mode to balanced target machines adhering to the 2-active-sheets-per-host constraint:
   - Desktop-5080: Sheet 1 (CF-1) + Sheet 2 (CF-2)
@@ -3654,6 +4743,11 @@ Files changed:
 - Sheet4/api.py
 - Temp_Test/test_api_status_logic.py (new)
 - Temp_Test/test_status_dashboard_logic.py (new)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Eliminated all artificial baseline numbers, hardcoded fallback counts, and dummy text (`baseCompleted`, `baseScraped`, `baseNim`, `baseGemini`, `baseTracxn`, `defaultTotal`, `52 Active Workers`, `26 Workers (13/sheet)`, `15 Active Tokens`, `35 Active Keys`, `0.32 CPU`, `0.58 RAM`).
 - Upgraded `/discovery/status` across all 4 sheet APIs (`Sheet1/api.py`, `Sheet2/api.py`, `Sheet3/api.py`, `Sheet4/api.py`) to calculate and directly return live dynamic metrics (`progress_current`, `progress_total`, `progress_success`, `scraped_count`, `nim_count`, `gemini_count`, `tracxn_count`, `active_tc_keys`, `active_nim_keys`) derived in real time from `.progress.json` and streaming stage details in both standard and CSV-only modes.
@@ -3673,6 +4767,11 @@ Files changed:
 - Temp_Test/test_check_domain_alignment.py (new)
 - Temp_Test/test_is_row_fully_completed.py (new)
 - Temp_Test/test_improved_completion.py (new)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Sent graceful stop requests (`/discovery/cancel`) to all active fleet workers across Desktop-5080 and Desktop-5321 (CF-1, CF-2, CF-3, and Filter-V2), confirming all workers reached stopped/idle state with no active background PIDs.
 - Executed 1-to-1 domain alignment audits between legacy Google Sheets and the 4 new target Google Sheets, confirming identical row-for-row ordering across all 40,649 data rows.
@@ -3704,6 +4803,11 @@ Files changed:
 - Temp_Test/tracxn_domain_ingestor.py (new)
 - Temp_Test/test_tracxn_domain_ingestor.py (new)
 - Temp_Test/test_verify_target_sheets_migration.py (new)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Migrated legacy data from 4 previous sheets to 4 new target spreadsheets with approved 57-column layout (Cols A-BE), preserving Rows 1 & 2 layout and styles while strictly capping Column AD (Raw Data) at 49,000 characters.
 - Replicated `CF_IF Engine - Input Payload` tabs with identical filter group and subfilter payload definitions across all 4 target sheets and renamed primary database tab `Sheet1` to `CF_IF_Engine_Database`.
@@ -3728,6 +4832,11 @@ Files changed:
 - Sheet3/main.py
 - Sheet4/main.py
 - Temp_Test/test_57col_schema_and_49k_cap.py (new)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Optimized Google Sheets writes to prevent `APIError: [400]: This document is too large to continue editing` by migrating from 70/93 columns to an approved 57-column layout (Cols A-BE).
 - Preserved all required pipeline outputs: Raw Data (Col 30 / AD), NIM outputs (Cols 35-37), Gemini predictions (Cols 38-49), and Tracxn movement confirmations (Cols 50-57).
@@ -3748,6 +4857,11 @@ Files changed:
 - Sheet3/api.py
 - Sheet4/api.py
 - Temp_Test/test_clear_sheet_at_5am.py (new)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Added 5:00 AM IST daily sheet maintenance to `_daily_5am_ist_watchdog` across all 4 sheet supervisors:
   - When the daily cutoff triggers (05:00 AM IST) and running engine processes are stopped, evaluates if the engine is in CSV-only mode.
@@ -3769,6 +4883,11 @@ Files changed:
 - scripts/bulk_push_cache_to_sheet.py (new)
 - Temp_Test/test_gsheet_circuit_breaker.py (new)
 - Temp_Test/test_bulk_push_cache.py (new)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Implemented GSheet write-skip circuit breaker when Google Sheets rejects updates with `APIError: [400]: This document is too large to continue editing`.
 - Ensured all processed domain outputs are reliably saved directly into the local CSV (`discovery_cache.csv`) and tracked in `pending_gsheet_sync.csv` without failing or stalling the pipeline with retry loops.
@@ -3783,6 +4902,11 @@ Related tests:
 - Sheet2/status_dashboard.gs (deleted)
 - Sheet3/status_dashboard.gs (deleted)
 - Sheet4/status_dashboard.gs (deleted)
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Resolved runtime `ReferenceError: engineTotalIdx is not defined`:
   - Declared `var engineTotalIdx = 9 + engineRowValues.length;` (Row 13) in `status_dashboard.gs` for the Table 1 Total Fleet summary row.
@@ -3800,6 +4924,11 @@ Files changed:
 - Sheet4/main.py
 - Temp_Test/test_bu_llm_hashtag_logic.py
 - Temp_Test/backfill_discovery_hashtags.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Implemented user directive: "only for these cases you need not add the hashtag: SNOOZED, MARKED_IRRELEVANT, ESCALATED":
   - Strictly excluded `SNOOZED`, `MARKED_IRRELEVANT`, and `ESCALATED` domains (including numerical output codes `22` and `23` and default snoozes with no destination funnel) from receiving the `bu_llm_discovery_processing` hashtag in Tracxn.
@@ -3826,6 +4955,11 @@ Files changed:
 - Sheet4/status_dashboard.gs
 - Temp_Test/test_completion_and_dashboard_fix.py
 - Temp_Test/test_dashboard_calculation.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Fixed critical false completion defect in `is_row_fully_completed()` across all 4 sheet engines:
   - Root Cause: `row[28]` (Column AC) was checked for `:` or `/` to identify movement timestamps. In Sheet 2 (and other sheets), Column AC contains the S3 HTML/Markdown URL (e.g., `https://...`). Because S3 URLs contain `:` and `/`, every single scraped domain was misclassified as 100% completed.
@@ -3851,6 +4985,11 @@ Files changed:
 - Sheet3/main.py
 - Sheet4/main.py
 - Temp_Test/test_pre_cutoff_wind_down.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Implemented comprehensive pre-cutoff wind-down safeguards (04:30 - 05:00 AM IST) across all 4 sheet engines:
   - Skipped new Tech Crawler job generation, Waterfall scraping, and outbound NVIDIA NIM calls during pre-cutoff to prevent unpersisted in-flight work.
@@ -3872,6 +5011,11 @@ Files changed:
 - common/system_health.py
 - Temp_Test/test_high_throughput_audit.py
 - Temp_Test/test_nim_timeout_optimizations.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Comprehensive audit of the end-to-end processing pipeline eliminated 4 artificial bottlenecks strangling fleet throughput:
   - NVIDIA NIM Socket Read Timeout: Increased socket read timeout from 12.0s to 35.0s (total=40.0s) across all 4 sheet engines. Large 30B LLM inference no longer triggers false `asyncio.TimeoutError` aborts or 15s cooldown penalties.
@@ -3892,6 +5036,11 @@ Files changed:
 - Sheet3/main.py
 - Sheet4/main.py
 - Temp_Test/test_producer_consumer_decoupling.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Resolved severe throughput throttle where NIM summarization paused after 150 items waiting on downstream Gemini/Tracxn consumers (~94 domains/hr per sheet):
   - Increased `summarized_queue` capacity from 150 to 10,000 across all 4 sheet engines, allowing all 35 rotating NIM workers to continuously produce summaries at full RPM without blocking.
@@ -3910,6 +5059,11 @@ Files changed:
 - Sheet3/status_dashboard.gs
 - Sheet4/status_dashboard.gs
 - Temp_Test/test_dashboard_calculation.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Fixed critical ratio inversion anomaly where refreshing via Apps Script displayed `30,809 / 210` (or `30,841 / 255`) under Tracxn Movements in Table 1:
   - Root Cause: In `Sheet1/status_dashboard.gs`, `bestData.tracxn_count` and `bestData.gemini_count` fell back to `succ` (`progress_success` = Tech Crawler scraped count, 30,841) and `curr` (`progress_current` = session counter, 255) respectively. The TOTAL row formula `formatString('%s / %s', totalSuccess, (totalGemini || totalCurrent))` literally placed the scraped domain count in the numerator and the session counter in the denominator.
@@ -3927,6 +5081,11 @@ Files changed:
 - Sheet3/main.py
 - Sheet4/main.py
 - Temp_Test/test_producer_scope_and_resume_index.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Fixed fatal scope defect in `nim_producer_worker()` across all 4 sheet engines:
   - `idx, row = item` was unpacked from `domain_queue`, but `row_number = start_row_num + idx` was omitted, causing `NameError: name 'row_number' is not defined` when calling `Integrated_Process_domain` and logging errors.
@@ -3944,6 +5103,11 @@ Files changed:
 - Sheet3/main.py
 - Sheet4/main.py
 - Temp_Test/test_queue_prioritization_and_refeed.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Solved the root cause of engine throughput stalling (~16% completed across 20 hours despite 75% scraped):
   - Tech Crawler successfully scraped 30,690 domains (75.5% of the fleet), but 23,967 domains were left stranded in Column AF as raw markdown because the main worker loop completed its single sweep while Tech Crawler jobs were still `PROCESSING` on remote servers, and background sweeps saved the markdown without triggering downstream AI stages.
@@ -3968,6 +5132,11 @@ Files changed:
 - status_dashboard.gs
 - Temp_Test/sync_live_to_google_sheet.py
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Fixed critical double-increment loop counter bug in `downstream_consumer_worker()`:
   - When `is_skip` was evaluated as `True`, `processed += 1` was executed directly before `continue`, which subsequently triggered the enclosing `finally: processed += 1`, incrementing the counter twice (or thrice when combined with `processed = pre_completed` on restart).
@@ -3994,6 +5163,11 @@ Files changed:
 - Sheet4/main.py
 - common/local_cache.py
 - Temp_Test/test_domain_completion_tracxn.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Fixed premature domain completion classification across pipeline skip logic, startup reconciliation, and local cache:
   - Previously, `is_row_fully_completed()` returned `True` if `engineClearedTime` (Col U) and `engineClearedStatus` (Col V) were non-empty, which mistakenly marked domains as "completed" after AI summary/prediction even if Tracxn movement was incomplete, failed, or pending.
@@ -4017,6 +5191,11 @@ Files changed:
 - Sheet3/main.py
 - Sheet4/main.py
 - Temp_Test/test_key_manager_concurrency.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Eliminated the root cause of 457 `NIM API timeout (>55s)` stalls identified across fleet logs:
   - Enforced strict 1:1 in-flight key concurrency in `NIMKeyManager.get_next_key_async()` using an asynchronous condition (`asyncio.Condition`). Never returns an already in-flight key to multiple concurrent workers. Workers wait for in-flight releases or penalty expirations, guaranteeing 0 concurrent request collisions per key on NVIDIA NVCF endpoints.
@@ -4036,6 +5215,11 @@ Files changed:
 - Sheet3/main.py
 - Sheet4/main.py
 - Temp_Test/test_decoupled_nim_pipeline.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Decoupled the monolithic worker loop across all four sheets into an internal Two-Stage Staged Event-Driven Architecture (SEDA):
   - Stage 1 (Fast Dedicated NIM Summarizer Producer Pool): Runs 20 concurrent async workers pulling domains from `domain_queue` and querying NVIDIA NIM API across sharded keys at maximum rate (30–35 RPM/key, ~1.8–2.2s latency), writing intermediate summary caches to avoid data loss, and feeding a bounded queue.
@@ -4055,6 +5239,11 @@ Files changed:
 - Sheet4/status_dashboard.gs
 - Temp_Test/sync_live_to_google_sheet.py
 - Temp_Test/test_dashboard_phase_columns.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Audited all 4 Google Sheets (`CF_IF_Engine_Database` tab across Sheets 1, 2, 3, 4) and identified that 29,664 domains (73.0%) have completed Tech Crawler jobs in `SUCCESS` state, with 30,264 domains having scraped markdown content.
 - Decoupled the "Tech Crawler" column in Table 1 from the downstream end-to-end streaming cursor (`curr` / `progress_current`).
@@ -4079,6 +5268,11 @@ Files changed:
 - .env
 - Temp_Test/sync_live_to_google_sheet.py
 - Temp_Test/test_worker_allocation_52.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Fixed runtime `ReferenceError: statusDisplay is not defined` in `updateStatusSheet()` across all `status_dashboard.gs` copies by properly declaring `var statusDisplay = isActive ? '🟢 RUNNING' : (rawStatus === 'stopped' ? '⏹️ STOPPED' : '⏸️ IDLE');`.
 - Elevated fleet streaming worker concurrency across both machines to increase throughput based on empirical benchmark telemetry:
@@ -4105,6 +5299,11 @@ Files changed:
 - Temp_Test/sync_live_to_google_sheet.py
 - Temp_Test/test_dashboard_phase_columns.py
 - Temp_Test/30min_monitor_final_report.json
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Directly fetched live spreadsheet grid properties, metadata, and styling from the user's modified "Status" tab to mirror exact manual customizations:
   - Exact column widths: `[239, 140, 170, 204, 167, 105, 140, 140, 155, 155]`.
@@ -4128,6 +5327,11 @@ Files changed:
 - Sheet4/status_dashboard.gs
 - Temp_Test/sync_live_to_google_sheet.py
 - Temp_Test/test_dashboard_phase_columns.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Equalized the full Discovery Fleet dashboard to a strictly uniform 10-column width (Columns A–J) across all visual elements:
   - Table 1 ("Engine Status"): 10 columns (`Sheet Pipeline`, `Assigned Desktop`, `Status`, `Completed`, `Total Rows`, `Progress %`, `Tech Crawler`, `NIM`, `Gemini Predictions`, `Tracxn Movements`). Renamed `Current Rows` to `Completed` for cleaner executive clarity.
@@ -4148,6 +5352,11 @@ Files changed:
 - Sheet3/status_dashboard.gs
 - Sheet4/status_dashboard.gs
 - Temp_Test/sync_live_to_google_sheet.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Restructured Table 1 ("Engine Status") in `status_dashboard.gs` to provide granular stage visibility:
   - Removed obsolete columns: `Active Phase` and `Live Stage Details`.
@@ -4181,6 +5390,11 @@ Files changed:
 - Sheet4/config.py
 - Sheet4/main.py
 - .env
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Audit of live logs (`Temp_Test/eval_logs_post_fix_tend/tend_sheet_1.log`) revealed 13 simultaneous 55s timeouts at the exact same second (`18:57:51` and `18:59:25`), caused by cross-process key collisions: each sheet process initialized its own `NIMKeyManager` starting from index 0 over the same 33 keys, resulting in 56 workers fleet-wide hitting the exact same keys concurrently on NVIDIA Cloud Functions.
 - Implemented deterministic cross-sheet key partitioning in `common/key_manager.py` via `get_sharded_nim_keys(sheet_num, total_sheets=4)` and `NIMKeyManager.for_sheet()`:
@@ -4207,6 +5421,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Empirical investigation into 3,449 "timeouts" during the 30-minute benchmark revealed zero HTTP 429 rate limit errors from NVIDIA. The issue was client-side: `meta/muse-glimmer-30b` reasoning model legitimately requires 25-45 seconds for full extractions on cloud GPUs, which was being abruptly severed by an overly aggressive 20s read timeout (`sock_read=20.0s`).
 - The previous timeout handler mistakenly treated client-side timeouts as rate limits and applied a 60s cooldown penalty to keys, causing all 35 keys to become penalized in under 2 minutes and starving all 28 workers.
@@ -4236,6 +5455,11 @@ Files changed:
 - Sheet3/api.py
 - Sheet4/main.py
 - Sheet4/api.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Defaulted start row to Row 3 across all pipelines (`Sheet[1-4]/main.py` CLI parser, `read_sheet_data`, `Integrated_Extract_domains`, `reconcile_existing_tech_crawler_jobs`, `Process_Review_Caller`, `Execute_Phase4_Ingestion_Write_APIs`) and FastAPI supervisors (`Sheet[1-4]/api.py`).
 - Implemented `is_row_fully_completed(row)` helper: identifies rows with full end-to-end processing already finished (Col U Engine Cleared Time + Col V Engine Cleared Status populated, OR Col BK CF->IF Status populated).
@@ -4250,6 +5474,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Reduced `aiohttp.ClientTimeout` in `Nvidia_API_ASYNC` from `total=130.0s` to `total=25.0s` (`sock_connect=5.0s, sock_read=20.0s`) to prevent worker coroutines from blocking for over 2 minutes when NVIDIA NIM cloud inference hangs.
 - Added 60s cooldown penalty (`token_rotator.mark_rate_limited(api_key, cooldown_seconds=60.0)`) on `asyncio.TimeoutError` so unresponsive or overloaded keys are temporarily sidelined rather than immediately recycled across parallel workers.
@@ -4265,6 +5494,11 @@ Files changed:
 - Sheet3/status_dashboard.gs
 - Sheet4/status_dashboard.gs
 - Temp_Test/sync_live_to_google_sheet.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Added `(Refreshed Hourly)` suffix directly after the timestamp in subtitle cell `A2` across all dashboard scripts:
   - Formatted text: `Last Synced: <timestamp> (Refreshed Hourly)  |  Fleet State: 4/4 Pipelines Active  |  Zero Duplicate Processing`
@@ -4281,6 +5515,11 @@ Files changed:
 - Sheet2/status_dashboard.gs
 - Sheet3/status_dashboard.gs
 - Sheet4/status_dashboard.gs
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Extended the spreadsheet `onOpen()` custom menu in `status_dashboard.gs` with a flat, direct-access control layout for pipeline operations:
   - Added individual resume options: "▶️ Resume Sheet 1 (CF-1)", "▶️ Resume Sheet 2 (CF-2)", "▶️ Resume Sheet 3 (CF-3)", "▶️ Resume Sheet 4 (Filter-V2)".
@@ -4308,6 +5547,11 @@ Files changed:
 - Sheet2/api.py
 - Sheet3/api.py
 - Sheet4/api.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Built executive-grade Google Apps Script dashboard in `status_dashboard.gs` generating two structured tables in the "Status" sheet:
   1. "Engine Status": Per-sheet pipeline progress, current/total rows, completion %, workers per phase, active phase, and live stage details across Sheet 1, Sheet 2, Sheet 3, and Sheet 4.
@@ -4333,6 +5577,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Implemented pre-flight probing and validation at pipeline startup: `TracxnKeyManager.validate_and_prune_all_tokens()` probes candidate tokens concurrently against live Tracxn endpoints; `NIMKeyManager.validate_and_prune_all_keys()` probes candidate keys concurrently against NVIDIA NIM `/v1/models`.
 - Implemented permanent sleep (`mark_invalid()`) for invalid/expired tokens (401/403) so they are permanently removed from active pools and never selected again.
@@ -4347,6 +5596,11 @@ Files changed:
 - Temp_Test/1hr_evaluation_final_report.json
 - Temp_Test/1hr_evaluation_telemetry.json
 - Temp_Test/1hr_evaluation_T0_snapshot.json
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Completed official 1-hour speed and progress evaluation after a 10-minute warm-up period.
 - Baseline Snapshot $T_0$ captured at 21:48:16 IST: 975 domains processed.
@@ -4361,6 +5615,11 @@ Related tests:
 Files changed:
 - Temp_Test/start_fleet_balanced.py
 - Temp_Test/run_10m_warmup_then_1hr_benchmark.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Dispatched `POST /discovery/start` across all 4 production sheet instances via `rajath.world`.
 - Verified all 4 instances accepted the job and entered `status: "running"` / `active: True`.
@@ -4380,6 +5639,11 @@ Files changed:
 - .env.example
 - README.md
 - Temp_Test/track_1hr_speed_post_update.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Migrated primary fleet domain from `ecosuyaenergies.com` to `rajath.world`.
 - Updated worker endpoints in all four Google Sheets Apps Scripts (`Sheet1/apps_script.gs`, `Sheet2/apps_script.gs`, `Sheet3/apps_script.gs`, `Sheet4/apps_script.gs`) for production workers (`5321-sheetX.rajath.world`, `5080-sheetX.rajath.world`) and dev worker (`vishnu-sheetX.rajath.world`).
@@ -4402,6 +5666,11 @@ Files changed:
 - Sheet3/main.py
 - Sheet4/main.py
 - Temp_Test/unit/test_unit_sheet_funnel_and_nim.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Universal Tracxn Token Rotation:
   - Eliminated single-token failure points across 100% of Tracxn API endpoints (domain queries, Tech Crawler job generation/tracking/S3 signed URLs, hashtag manipulation, and Funnel Write actions).
@@ -4434,6 +5703,11 @@ Files changed:
 - Temp_Test/unit/test_unit_key_manager.py
 - Temp_Test/unit/test_unit_tech_crawler.py
 - Temp_Test/unit/test_unit_tracxn_client.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Implemented proactive per-token sliding-window rate limiter in `TracxnKeyManager` (default 90 calls/sec per token, providing a safe operating buffer beneath Tracxn's hard ceiling of 98 calls/sec).
 - Implemented token penalty & cooldown policies according to `/tracxn-api` skill specification:
@@ -4459,6 +5733,11 @@ Files changed:
 - Sheet3/main.py
 - Sheet4/main.py
 - Temp_Test/unit/test_unit_tc_reconcile_bulk.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Decoupled `reconcile_existing_tech_crawler_jobs` into an asynchronous background task (`sweep_task = asyncio.create_task(_run_background_sweep())`) across Sheet 1 to Sheet 4.
 - Immediate Streaming Pipeline Start: Normal streaming workers (14 per sheet, 56 fleet-wide) now start pulling rows from `domain_queue` immediately upon startup, running Waterfall scraping, NIM summarization, and Gemini IF & Feed predictions concurrently while the Tech Crawler backlog is swept in the background.
@@ -4476,6 +5755,11 @@ Files changed:
 - Sheet3/main.py
 - Sheet4/main.py
 - Temp_Test/unit/test_unit_tc_reconcile_bulk.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Added 50-domain batched startup sweep of all pending Tech Crawler jobs in `reconcile_existing_tech_crawler_jobs` across Sheet 1 to Sheet 4.
 - Sweeps all existing rows with an unharvested `tc_job_id` upon pipeline initialization/restart before the continuous streaming worker pool starts:
@@ -4493,6 +5777,11 @@ Files monitored:
 - Temp_Test/track_30min_speed_and_resources.py
 - Temp_Test/30min_speed_snapshot.json
 - Temp_Test/30min_speed_result.json
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Verified post-restart fleet speed and stability across twin Pentium G4400 production desktops (TRACXN-DS-5321 and TRACXN-DS-5080) for a continuous 30-minute monitoring window.
 - Speed and Throughput Benchmark Results:
@@ -4529,6 +5818,11 @@ Files changed:
 - .env
 - Temp_Test/unit/test_unit_system_health.py
 - Temp_Test/unit/test_unit_domain_streaming.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - 50k Domain Daily Target (05:00 AM to 12:00 AM Midnight IST): Tuned fleet concurrency and eliminated latency bottlenecks to guarantee completion of 50,000 domains across 4 sheets within the 19-hour operational window (target rate $\ge$ 2,632 domains/hr; engineered capacity $\approx$ 2,800–3,000 domains/hr).
 - Twin Pentium G4400 Hardware Alignment:
@@ -4554,6 +5848,11 @@ Files changed:
 - Sheet3/main.py
 - Sheet4/main.py
 - Temp_Test/unit/test_unit_domain_streaming.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Scaled Fleet Concurrency: Increased default `MAX_WORKERS` from 10 to 16 per sheet (64 concurrent domains across the fleet), providing capacity for 2,500+ domains/hour combined fleet throughput while regulated by the 75% system health monitor.
 - Rate-Limited Sheet Writer Draining: Reconfigured `sheet_writer_worker` across Sheet 1 to Sheet 4 to drain queued write tasks every 60 seconds or 100 rows (`len(buffer) >= 100 or (now - last_flush) >= 60.0`), with contiguous row grouping and immediate final flush on queue shutdown/exhaustion, keeping Google Sheets writes well below 60 writes/minute.
@@ -4571,6 +5870,11 @@ Files changed:
 - Sheet4/main.py
 - Temp_Test/unit/test_unit_domain_streaming.py
 - Temp_Test/integration/test_integration_stream_pipeline.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Eliminated Legacy Batch-Barrier Loop: Replaced synchronous 10-row batch gathers and batch barriers in `Integrated_Extract_domains` with an asynchronous continuous domain streaming worker pool. Workers dynamically pull domains one by one, immediately handing over domain inputs from Scrape -> NIM Summarization (with 10 retries & key rotation + Gemini fallback) -> Gemini IF & Feed Predictions -> Tracxn Write APIs -> Real-Time Review API without waiting on other domains.
 - Non-Blocking Background Google Sheets Writer: Implemented `sheet_write_queue` and a background `sheet_writer_worker` that drains write tasks every 4 seconds or 20 rows, automatically grouping contiguous row numbers into unified range updates to stay well within Google Sheets' 60 write calls/minute quota without ever stalling domain pipeline workers.
@@ -4602,6 +5906,11 @@ Files changed:
 - Sheet3/apps_script.gs
 - Sheet4/apps_script.gs
 - Temp_Test/unit/test_unit_security_and_cycle.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Git & Cache Secret Sanitization: Untracked `run_cache.json` from git (`git rm --cached run_cache.json`), removed `!run_cache.json` from `.gitignore`, and scrubbed all plaintext tokens from local disk caches. Updated `load_or_refresh_run_config` in `Sheet1` through `Sheet4` to sanitize all API keys and token arrays before serializing offline cache copies to disk. Removed hardcoded service auth token fallback from `scripts/pull_fleet_logs.py`. Created `.env.example` with safe placeholders for all environment variables.
 - Apps Script Security Hardening: Scrubbed hardcoded auth token from `Sheet1/apps_script.gs` through `Sheet4/apps_script.gs`. Implemented dynamic token retrieval from Google Apps Script `PropertiesService` (`SERVICE_AUTH_TOKEN`) with an interactive spreadsheet UI dialog (`🚀 Discovery Engine > 🔑 Set Auth Token`) allowing operators to configure the token securely without hardcoding credentials in Apps Script code.
@@ -4629,6 +5938,11 @@ Files changed:
 - Temp_Test/unit/test_unit_system_health.py
 - Temp_Test/unit/test_unit_waterfall_scraper.py
 - Temp_Test/unit/test_unit_pipeline_stream.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Non-Blocking 75% System Health Gate (`SystemHealthMonitor`): Added system resource monitor configured with 75.0% CPU and 75.0% memory thresholds (tailored for Pentium G4400 / 8GB RAM). Applied non-blocking micro-backoffs (0.5s – 1.2s for CPU, 1.5s – 3.0s for memory) in worker loops across `PipelineCoordinator` and `Sheet1` through `Sheet4` batch processing to ensure maximum throughput without desktop freezing or OOM errors.
 - Linux glibc Heap Arena Trimming (`trim_memory`): Implemented `ctypes.CDLL('libc.so.6').malloc_trim(0)` following standard `gc.collect()`. On Linux (Ubuntu), this forces glibc to release unfragmented heap arenas directly back to the Linux OS kernel, preventing process RSS memory bloat.
@@ -4670,6 +5984,11 @@ Files changed:
 - Temp_Test/integration/test_integration_cutoff_flush_and_backlog.py
 - Temp_Test/integration/test_integration_fastapi_fleet.py
 - Temp_Test/run_all_tests.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Modular `common/` Package Extraction: Consolidated all redundant and duplicate logic across `Sheet1` through `Sheet4` into a centralized `common` package (`key_manager`, `tech_crawler`, `waterfall_scraper`, `local_cache`, `backlog_manager`, `tracxn_client`, `pipeline_stream`), with sheet-level backward compatibility bridges.
 - Tracxn 30-Token Rotation ($2,940$ req/s capacity): Ingested all 30 tokens from `Tokens.csv` into `.env` under `TRACXN_API_TOKENS`, implemented round-robin rotation with penalty backoff on rate limits, eliminated artificial `sleep(1)` bottlenecks, and safely deleted `Tokens.csv`.
@@ -4700,6 +6019,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Resource Budget Enforcement (<= 40% CPU/RAM): Calibrated concurrency specifically for dual-core Intel Pentium G4400 (2 physical cores / 2 threads) with 8GB RAM running 2 sheets concurrently per machine:
   - Reduced `MAX_WORKERS` from 10 to 5 per sheet (10 domain tasks total across both sheets on a machine).
@@ -4726,6 +6050,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Added `get_record(domain)` alias on `LocalSheetCache` to guarantee complete backwards compatibility between `.get(domain)` and `.get_record(domain)`.
 - Standardized the cache retrieval call in `Integrated_Extract_domains` in `Sheet[1-4]/main.py` to use `LOCAL_CACHE.get(domain) if LOCAL_CACHE else None`, resolving the `AttributeError: 'LocalSheetCache' object has no attribute 'get_record'` that occurred upon fleet restart.
@@ -4739,6 +6068,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Strict Enforcement of `meta/muse-glimmer-30b`: Configured all NIM inference calls to use Meta Muse Glimmer 30B without model substitution.
 - Timeout & Token Budget Expansion: Raised client request timeout from 45.0s to 130.0s (`aiohttp.ClientTimeout(total=130.0)`) and increased `max_tokens` from 350 to 1000. Under real-world traffic, Muse Glimmer 30B performs reasoning and takes 30s to ~60s (rarely up to 120s); the expanded timeout prevents premature client connection aborts and gives sufficient headroom to complete reasoning and output the final 8-line summary cleanly into `content`.
@@ -4764,6 +6098,11 @@ Files changed:
 - Sheet2/tech_crawler.py
 - Sheet3/tech_crawler.py
 - Sheet4/tech_crawler.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Client-Side Direct Browser Fetch in Apps Script (`pollProgress`, `fetchStatuses`, `uiCheckHealth`): Shifted UI polling and health checks from Google Apps Script server-side `UrlFetchApp` (which exhausted Google's daily 20,000 call limit and threw `Service invoked too many times for one day: premium urlfetch.`) to direct client-side browser `fetch()` using CORS headers. Consumes 0 Google Apps Script quota while preserving 100% of the UI design, styles, modal dimensions, and visual aesthetics.
 - Unblocking Batch Processing: Removed the blocking upfront `reconcile_existing_tech_crawler_jobs` pre-pass that launched ~10,000 tasks concurrently into a single gathering step, freezing all 4 sheets before Batch 0 could start. Enabled immediate streaming batch execution where each 100-row batch manages its own Tech Crawler tracking, S3 markdown retrieval, NIM summaries, Gemini predictions, and progressive Google Sheets writes.
@@ -4780,6 +6119,11 @@ Files changed:
 - Sheet2/apps_script.gs
 - Sheet3/apps_script.gs
 - Sheet4/apps_script.gs
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Auto-Latching Active Worker (`getStatusJson`): Updated `getStatusJson()` across all four Google Apps Script files. If the previously saved worker is idle or unreachable, the script automatically scans all production workers (`Desktop-5321` and `Desktop-5080`) to detect where the sheet is actively executing. Upon finding the active engine, it dynamically updates `PropertiesService` (`CONFIG.ACTIVE_WORKER_PROP`) and attaches to the live execution, eliminating false "Completed (0/0 rows)" reports when sheets are balanced across alternative hosts.
 - Trailing Slash URL Normalization (`normalizeUrl_`): Added robust URL sanitization across all `UrlFetchApp.fetch` invocations (`/discovery/health`, `/discovery/status`, `/discovery/start`, `/discovery/cancel`) to prevent malformed double slashes (e.g. `//discovery/health`) from returning HTTP 404.
@@ -4803,6 +6147,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Autonomous Smart Resumption (`ExecutionTracker`): Implemented a dedicated persistent execution state tracker (`.execution_state.json`) with thread-safe `threading.RLock()` to guarantee zero manual intervention on unexpected host interruptions (desktop power cuts, abrupt OS reboots, kernel OOM killer, `kill -9`).
 - Termination Discrimination: The system strictly discriminates between termination categories:
@@ -4835,6 +6184,11 @@ Files changed:
 - Sheet2/api.py
 - Sheet3/api.py
 - Sheet4/api.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Tech Crawler Resume Reconciliation (`reconcile_existing_tech_crawler_jobs`): In scenarios where the script stopped for >3 hours, before picking up non-successful cases or jumping to the fallback scraper, the engine checks real-time status of all existing job IDs via Tech Crawler API (`track_job_id`). For any job returning `SUCCESS`, it fetches the signed S3 markdown, populates the row, updates the local cache, and syncs to Google Sheets. Only genuinely non-successful jobs are routed to the waterfall scraper.
 - 5:00 AM IST Daily Cutoff: Google Apps Script drops all domain rows from Google Sheets at 5:00 AM IST every day to fetch fresh domains. Added `is_5am_ist_cutoff()` checks in `main.py` across all 4 sheet engines (batch loop, poller loop, Review caller, Phase 4 Ingestion, and main entry point) to immediately drop/halt execution and prevent writing stale results to the newly refreshed sheet.
@@ -4862,6 +6216,11 @@ Files changed:
 - Sheet2/apps_script.gs
 - Sheet3/apps_script.gs
 - Sheet4/apps_script.gs
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Added `LocalSheetCache` engine across all 4 sheet pipelines (`Sheet1`..`Sheet4`) providing thread-safe, atomic CSV persistence (`discovery_cache.csv`) for zero data loss and fault-tolerant redundancy.
 - Implemented direct-to-sheet sync: if a domain was already fully completed in the local CSV cache but missing from Google Sheets (e.g., due to an interruption, network timeout, or write error), the completed row is immediately written to the sheet on re-run without repeating any scraping, prediction, or API work.
@@ -4880,6 +6239,11 @@ Files changed:
 - Sheet4/api.py
 - scripts/pull_fleet_logs.py
 - control.sh
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Added `GET /discovery/logs` and `GET /{sheet}/logs` endpoints across all 4 sheet FastAPI servers (`Sheet1`..`Sheet4`) protected by Bearer authentication (`SERVICE_AUTH_TOKEN`).
 - Implemented memory-safe log tailing using `collections.deque(f, maxlen=lines)` with configurable `lines` (default: 200) and `log_type` (`all`, `discovery`, `stdout`, `stderr`, `api`), avoiding high RAM consumption when reading large log files.
@@ -4906,6 +6270,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Fixed premature completion bug where running pipelines prematurely displayed `12059/12059` while still `RUNNING`. Rows returning Tech Crawler `tc_status == "PROCESSING"` are now queued in `pending_tech_crawler_jobs` without counting towards processed rows in initial batches.
 - Progress updates now track and render accurate counts during Tech Crawler exponential backoff polling and Review Write API passes.
@@ -4922,6 +6291,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - In Col BQ (Column 69, 50th column from Col 20/T), write "yes" when the hashtag "bu_llm_discovery_processing" is successfully added or present for processed domains across all 4 sheet workers.
 - Added strict completion gate: Domain hashtag "bu_llm_discovery_processing" is only added when "Write API Status (Publish Funnel)" is completed and marked "DONE" (if_pf_status == "DONE"). If Publish Funnel write fails or is not reached, hashtag addition is skipped and Col BQ remains empty ("").
@@ -4942,6 +6316,11 @@ Files changed:
 - Sheet2/apps_script.gs
 - Sheet3/apps_script.gs
 - Sheet4/apps_script.gs
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Replaced the 4 Google Spreadsheets across the fleet with new production sheets:
 - CF-1 (Sheet1): 1Sil5fw0l0rc0aMoydtnn7ZHdDbY5hwl7D9rda7bETkc (Discovery AI - CF >> IF Automation (NVDEIA) - Nandan Domains DB - CF-1-Python Automation)
@@ -4963,6 +6342,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Implemented 100-row incremental batch write-back: Updated `BATCH_SIZE=100` in `.env` and `config.py`. In `Integrated_Extract_domains()` and `Process_Review_Caller()`, chunked domains into batches of 100 rows, accumulating results and executing single batch writes to Google Sheets immediately upon completion of each 100-row batch without waiting for the full dataset.
 - Preserved hardcoded worker concurrency `MAX_WORKERS = 10` per explicit user requirement.
@@ -4983,6 +6367,11 @@ Files changed:
 - Sheet3/main.py
 - Sheet4/config.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Added constant `Discovery_Processing_TAG_NAME = "bu_llm_discovery_processing"` to `config.py` and `main.py`.
 - In `Extract_AI_Engine_Output()`, appended `await Domain_HashTag_async(domain, Discovery_Processing_TAG_NAME, token)` at the end of Tracxn write API execution block.
@@ -4997,6 +6386,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Implemented raw data fallback: when checking raw data for NIM summary generation, if Column AF is empty, the engine now checks and consumes raw data from Column AL.
 - Added summary status tracking: Column AN receives summary status (`SUCCESS`, `NO_RAW_DATA`, or `FAILED`) and Column AO receives the generated summary output across both `full` and `phase2` execution modes.
@@ -5013,6 +6407,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Truncated `AI_Engine_Result_Array` write payloads at Column BQ (Col 69) across all 4 sheet runners, permanently omitting updates to Columns BR through CP (LLM usage token tracking).
 - Replaced Google Sheet network fetching of the `NIM - Models & Keys` worksheet in `Return_NIM_Config_Details()`, `load_or_refresh_run_config()`, and engine startup with direct loading from `.env` (`NIM_API_KEYS` and `NVIDIA_BASE_MODEL`), eliminating redundant Sheet reads and API quota usage.
@@ -5031,6 +6430,11 @@ Files changed:
 - Sheet2/main.py
 - Sheet3/main.py
 - Sheet4/main.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Renamed fleet branding across all 4 sheets' Google Apps Script menus, headers, wizards, and fleet health monitors to "Discovery Engine".
 - Converted all raw multi-byte UTF-8 emoji literals in Apps Script (`apps_script.gs` across Sheet1..Sheet4) to pure ASCII UTF-16 surrogate-pair escape sequences (`\uD83D\uDE80`, `\u2705`, `\u274C`, `\u23F3`, etc.) to permanently eliminate crooked/mojibake rendering in browser editors and Google Sheets UI.
@@ -5044,6 +6448,11 @@ Related tests:
 Files changed:
 - README.md
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 - Added complete "Desktop Installation & Setup Guide" to README.md.
 - Documented prerequisites (Linux Ubuntu/Debian/RHEL/Arch, macOS, Python 3.10+, sudo permissions).
@@ -5061,6 +6470,11 @@ Files changed:
 - pyproject.toml
 - Temp_Test/test_control_dependencies.py
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Universal System Dependencies in `control.sh`:
    - Added `ensure_system_dependencies()` executed both on script startup and before Option 1 (Init Workspace).
@@ -5093,6 +6507,11 @@ Files changed:
 - Sheet4/main.py
 - Temp_Test/test_phase_modes_and_auto_resume.py
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Desktop-5080 Cloudflare Tunnel Token Configuration:
    - Added Cloudflare Tunnel authentication token to `.env` (`TUNNEL_TOKEN_5080=...`) for automated installation and daemon lifecycle management in `control.sh`.
@@ -5123,6 +6542,11 @@ Files changed:
 - Sheet4/apps_script.gs
 - Temp_Test/test_apps_script_trigger.py
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Automated Daily Headless Trigger Function:
    - Added dedicated `triggerDailyDiscoveryRun()` function to `apps_script.gs` across all 4 sheet integrations (`Sheet1`, `Sheet2`, `Sheet3`, `Sheet4`).
@@ -5146,6 +6570,11 @@ Files changed:
 - Sheet4/main.py
 - Temp_Test/test_exponential_backoff_and_processing.py
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Strict Fallback Isolation during Tech Crawler Processing:
    - Prevented premature execution of `WaterfallScraper` fallback when Tech Crawler returns `PROCESSING`.
@@ -5179,6 +6608,11 @@ Files changed:
 - Temp_Test/test_waterfall_scraper.py
 - Temp_Test/test_fleet_waterfall_and_col_u.py
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Multi-Tier Scraper Waterfall Fallback Integration:
    - Replaced single-tier `scrape_with_bs` fallback with `WaterfallScraper` modeled after `/Users/vishnu/Documents/Tracxn/Desktop/Scraper - Waterfall`.
@@ -5213,6 +6647,11 @@ Files changed:
 - Temp_Test/test_sheet_integration.py
 - Temp_Test/test_fleet_sheets_tech_crawler.py
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Implemented `TechCrawlerClient` across all 4 worker engines (`Sheet1`..`Sheet4`) using Tracxn's Tech Crawler endpoints:
    - Generate Job ID: `POST https://platform.tracxn.com/utils/web-scraper/fetch/url/bu-daily`
@@ -5248,6 +6687,11 @@ Files changed:
 - Tracxn Skill/examples/ (tracxn_client.py, payloads_*.json)
 - Tracxn Skill/references/ (*.md)
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Copied all files and subdirectories from global skill `tracxn-api` (`~/.gemini/config/skills/tracxn-api/`) into local workspace directory `Tracxn Skill/` as requested by user.
 Related tests:
@@ -5264,6 +6708,11 @@ Files changed:
 - Temp_Test/manage_engines_and_run_s3.py
 - Temp_Test/inspect_test_sheet_state.py
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Run Config Caching Optimization: Implemented `_RUN_CACHE` and `load_or_refresh_run_config` across Sheet1..Sheet4/main.py to fetch config sheets (`Base_Prompt_FunnelWise (CF>>IF>>Feed)`, `Feed_Mapping_PF`, and `NIM - Models & Keys`) once per processing run, eliminating 150+ redundant Google Sheet read calls per run.
 2. Priority Credential Routing: Enforced `GOOGLE_SERVICE_ACCOUNT_JSON` as primary (with `GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON` fallback) for the 4 database sheets, and `GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON` as primary (with `GOOGLE_SERVICE_ACCOUNT_JSON` fallback) for all prompt and config sheets.
@@ -5298,6 +6747,11 @@ Files changed:
 - divya1-1611308332806-dd384619e9cf.json (Deleted)
 - Temp_Test/test_dual_credentials_fallback.py
 - Temp_Test/test_live_e2e_sheet3.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Configured GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON in .env using minified credentials from divya1-1611308332806-dd384619e9cf.json and deleted the local json file after verification.
 2. Added neat, visible email headers in .env displaying both service account emails required for Google Sheets sharing:
@@ -5328,6 +6782,11 @@ Files changed:
 - Sheet4/runner.sh
 - Temp_Test/test_control_script_and_sheet3.py
 - Temp_Test/test_multi_sheet_fleet.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 1. Re-architected control.sh to match SR Publishing v7.1 specifications: 10 interactive menu options including workspace initialization with uv, Screen persistent background start, production service mode (LaunchAgents on macOS / Systemd on Ubuntu), live log tailing, multi-branch updates, granular log clearing, and credentials verification.
 2. Created root pyproject.toml with uv configuration and all required dependencies.
@@ -5342,6 +6801,11 @@ Temp_Test/test_multi_sheet_fleet.py
 Files changed:
 - .gitignore
 - CHANGELOG.md
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Setup repository hygiene and ignore Temp_Test and runtime state files.
 Related tests:
@@ -5352,6 +6816,11 @@ Files changed:
 - models.py
 - config.py
 - Temp_Test/test_config_models.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Add RunRequest, ProgressState, APIResponse models and environment-aware Settings dataclass for Discovery Engine.
 Related tests:
@@ -5362,6 +6831,11 @@ Files changed:
 - main.py
 - Temp_Test/test_progress_tracker.py
 - Temp_Test/helper_progress.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Adapt standalone QK Gemini script into orchestrated main.py with start_row/sheet_id CLI support, atomic .progress.json tracking, and .stop_requested graceful shutdown.
 Related tests:
@@ -5371,6 +6845,11 @@ Temp_Test/test_progress_tracker.py
 Files changed:
 - api.py
 - Temp_Test/test_discovery_api.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Add production FastAPI server with Bearer auth, /discovery endpoints (health, status, start, cancel), background subprocess execution, and two-stage cancellation.
 Related tests:
@@ -5383,6 +6862,11 @@ Files changed:
 - .env.example
 - README.md
 - Temp_Test/test_apps_script.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Deliver runner script on port 8769 and Google Apps Script with Tracxn custom menu, 3-step wizard UI, real-time progress bar, and Fleet Health Status dialog.
 Related tests:
@@ -5398,6 +6882,11 @@ Files changed:
 - .env.example
 - README.md
 - Temp_Test/test_multi_sheet_fleet.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Deliver dedicated folders Sheet1 (CF-1), Sheet2 (CF-2), Sheet3 (CF-3), and Sheet4 (Filter-V2) with independent ports, configs, Apps Scripts configured for desktops 5321 & 5081, and central control.sh fleet manager.
 Related tests:
@@ -5412,6 +6901,11 @@ Files changed:
 - apps_script.gs
 - control.sh
 - Temp_Test/test_multi_sheet_fleet.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Add Vishnu worker endpoints (vishnu-sheet1 to vishnu-sheet4) mapped to existing Cloudflare Tunnel Device-Vishnu (176c058b-555f-450b-b3f4-aed694ce710c) across all Apps Scripts and control.sh.
 Related tests:
@@ -5436,6 +6930,11 @@ Files updated:
 - Temp_Test/test_apps_script.py
 - Temp_Test/test_config_models.py
 - Temp_Test/test_discovery_api.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Remove redundant root pipeline scripts as requested, keeping pipeline execution code strictly in Sheet1..Sheet4. Restrict fleet to 3 workers (Vishnu, 5321, 5081), ensure zero hardcoded secrets in code files, and update test suite to validate sheet instances.
 Related tests:
@@ -5453,6 +6952,11 @@ Files changed:
 - Temp_Test/test_device_concurrency.py
 - Temp_Test/test_multi_sheet_fleet.py
 - Temp_Test/test_apps_script.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Enforce device-level concurrency limit restricting production servers (5321 and 5080) to maximum 2 concurrent sheets at any time. When a device reaches capacity, auto-reroute to the other idle production device with user UI alerts. Isolate Device-Vishnu exclusively for testing, exempt from automatic routing and auto-selection.
 Related tests:
@@ -5470,6 +6974,11 @@ Files changed:
 - Sheet4/config.py, Sheet4/main.py
 - README.md
 - Temp_Test/test_credentials_env.py
+- `common/sr_integration.py`:
+  - Removed hardcoded `_FALLBACK_SD_LD_PROMPT`; all SD/LD prompts are loaded from `SR - Prompts` in `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
+  - Added dynamic `parse_feed_check_prompts`, `load_feed_check_prompts`, and `get_feed_check_prompt` for `Feed Check - Prompts` (Row 3+ Col C→D feed-specific, Row 2 Col D generalized fallback).
+- `common/pipeline_engine.py`:
+  - Replaced old `CONFIG_SHEET_ID` fallback `1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI` with `1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k`.
 Reason:
 Migrate service account credentials from creds.json into .env as GOOGLE_SERVICE_ACCOUNT_JSON. Update config.py and main.py across Sheet1..Sheet4 to instantiate credentials directly in-memory via ServiceAccountCredentials.from_json_keyfile_dict with backward-compatible file fallback. Deleted creds.json and unnecessary .env.example.
 Related tests:

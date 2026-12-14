@@ -5,7 +5,11 @@ from typing import List, Optional, Tuple
 from urllib.parse import urljoin, urlparse, urldefrag
 import aiohttp
 from bs4 import BeautifulSoup
-from common.raw_data_cleaner import clean_waterfall_html_dom, clean_waterfall_text
+from common.raw_data_cleaner import (
+    clean_waterfall_html_dom,
+    clean_waterfall_text,
+    extract_head_metadata_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,8 +29,15 @@ except ImportError:
     except ImportError:
         CAMOUFOX_AVAILABLE = False
 
-# Global semaphore to limit concurrent browser instances per process
+try:
+    from playwright.async_api import async_playwright
+    PLAYWRIGHT_AVAILABLE = True
+except ImportError:
+    PLAYWRIGHT_AVAILABLE = False
+
+# Global semaphores to limit concurrent browser instances per process
 _camoufox_semaphore = asyncio.Semaphore(2)
+_playwright_semaphore = asyncio.Semaphore(2)
 
 
 # Prioritized internal page keywords matching Operations full-webpage requirements
@@ -137,6 +148,9 @@ def clean_html_to_text(html: str, base_url: str) -> Tuple[str, List[str]]:
     except Exception:
         return "", []
 
+    # Extract head metadata (<title>, meta description, JSON-LD) BEFORE DOM pruning
+    head_meta = extract_head_metadata_text(soup)
+
     # Extract internal links BEFORE DOM pruning so nav/footer links (About, Products, Privacy, T&C) are preserved
     links: List[str] = []
     base_host = _normalize_host(urlparse(base_url).netloc)
@@ -161,6 +175,9 @@ def clean_html_to_text(html: str, base_url: str) -> Tuple[str, List[str]]:
     text = re.sub(r"\s+", " ", text).strip()
     # Apply text post-filtering for UI artifacts and footer legal text
     text = clean_waterfall_text(text)
+
+    if len(text) < 200 and head_meta:
+        text = f"{head_meta} {text}".strip() if head_meta.lower() not in text.lower() else text
 
     return text, links
 
@@ -236,6 +253,8 @@ def is_parked_domain(html: str, text: str) -> bool:
         "the domain is available for sale",
         "registered at namecheap",
         "domain is registered and protected",
+        "parked domain",
+        "domain name on hostinger",
     )
 
     if len(text_lower) < 2000:
@@ -266,6 +285,50 @@ class WaterfallScraper:
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
         }
+
+        self.last_html = ""
+
+    @staticmethod
+    def _root_host(url_or_host: str) -> str:
+        return _normalize_host(urlparse(url_or_host if "://" in url_or_host else f"https://{url_or_host}").netloc)
+
+    @staticmethod
+    def _is_external_redirect(orig_url: str, final_url: str) -> bool:
+        orig_host = WaterfallScraper._root_host(orig_url)
+        final_host = WaterfallScraper._root_host(final_url)
+        if not orig_host or not final_host or orig_host == final_host:
+            return False
+        if final_host.endswith("." + orig_host) or orig_host.endswith("." + final_host):
+            return False
+        return True
+
+    @staticmethod
+    def _is_browser_or_proxy_error(html: Optional[str]) -> bool:
+        if not html or not html.strip():
+            return True
+        hl = html.lower()
+        error_markers = (
+            "backend error: dial tcp:", "chrome-error://chromewebdata", "about:neterror",
+            "err_name_not_resolved", "err_connection_refused", "err_connection_timed_out",
+            "err_ssl_protocol_error", "this site can't be reached", "this site can\u2019t be reached",
+            "hmm. we're having trouble finding that site", "hmm. we\u2019re having trouble finding that site",
+        )
+        if any(m in hl for m in error_markers):
+            return True
+        if "backend error:" in hl and "no such host" in hl:
+            return True
+        if "resource://content-accessible/plaintext.css" in hl and len(hl) < 1000 and (
+            "error" in hl or "no such host" in hl or "lookup " in hl or "bad gateway" in hl
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _usable_text_len(html: Optional[str], url: str) -> int:
+        if WaterfallScraper._is_browser_or_proxy_error(html):
+            return 0
+        txt, _ = clean_html_to_text(html or "", url)
+        return len(txt.strip())
 
     async def _try_http(
         self, session: Optional[aiohttp.ClientSession], url: str, timeout_sec: float = 10.0
@@ -364,35 +427,124 @@ class WaterfallScraper:
             pass
         return None, ""
 
+    async def _try_playwright(self, url: str, timeout_sec: float = 18.0) -> Tuple[Optional[str], str]:
+        """Tier 4: Headless Playwright Chromium fallback for JS SPAs and anti-bot challenges."""
+        if not PLAYWRIGHT_AVAILABLE:
+            return None, ""
+        try:
+            async with _playwright_semaphore:
+                async with async_playwright() as p:
+                    browser = await p.chromium.launch(
+                        headless=True,
+                        args=["--disable-blink-features=AutomationControlled"],
+                    )
+                    try:
+                        context = await browser.new_context(
+                            user_agent=self.headers["User-Agent"],
+                            ignore_https_errors=True,
+                        )
+                        page = await context.new_page()
+                        resp = await page.goto(
+                            url,
+                            wait_until="domcontentloaded",
+                            timeout=int(timeout_sec * 1000),
+                        )
+                        for _ in range(7):
+                            await page.wait_for_timeout(600)
+                            if self._is_external_redirect(url, page.url):
+                                return None, "REDIRECTING"
+                            candidate = await page.content()
+                            if self._is_browser_or_proxy_error(candidate):
+                                continue
+                            if self._usable_text_len(candidate, url) >= 120:
+                                return candidate, "Playwright"
+                        if self._is_external_redirect(url, page.url):
+                            return None, "REDIRECTING"
+                        content = await page.content()
+                        if self._is_browser_or_proxy_error(content) or (
+                            resp is not None and resp.status >= 500 and self._usable_text_len(content, url) < 250
+                        ):
+                            return None, ""
+                        if content and content.strip():
+                            return content, "Playwright"
+                    finally:
+                        await browser.close()
+        except Exception:
+            pass
+        return None, ""
+
     async def fetch(
-        self, session: Optional[aiohttp.ClientSession], url: str
+        self, session: Optional[aiohttp.ClientSession], url: str, min_clean_chars: int = 100
     ) -> Tuple[Optional[str], str]:
-        """Progressively try all tiers until one returns valid HTML."""
+        """Progressively try all tiers (HTTP -> Scrapling -> Camoufox -> Playwright) until valid HTML."""
+        best_html: Optional[str] = None
+        best_method: str = ""
+        best_len: int = 0
+
+        def _consider(candidate_html: Optional[str], candidate_method: str) -> bool:
+            nonlocal best_html, best_method, best_len
+            if self._is_browser_or_proxy_error(candidate_html):
+                return False
+            c_len = self._usable_text_len(candidate_html, url)
+            if best_html is None or c_len > best_len:
+                best_html = candidate_html
+                best_method = candidate_method
+                best_len = c_len
+            return c_len >= min_clean_chars
+
         # Tier 0: HTTP Requests
         html, method, err = await self._try_http(session, url)
-        if html:
-            return html, method
+        if method == "REDIRECTING":
+            return None, "Redirecting"
+        if _consider(html, method):
+            return best_html, best_method
 
-        if is_permanent_network_error(err):
-            # Fast fail immediately, avoid wasting 30+ seconds on Scrapling and Camoufox
+        if is_permanent_network_error(err) and best_html is None:
             return None, "FAILED_DNS"
 
         # Tier 1: Scrapling
         html, method = await self._try_scrapling(url)
-        if html:
-            return html, method
+        if _consider(html, method):
+            return best_html, best_method
 
         # Tier 2: Camoufox Basic
         html, method = await self._try_camoufox(url)
-        if html:
-            return html, method
+        if method == "REDIRECTING":
+            return None, "Redirecting"
+        if _consider(html, method):
+            return best_html, best_method
 
         # Tier 3: Camoufox Full Stealth
         html, method = await self._try_camoufox_stealth(url)
-        if html:
-            return html, method
+        if method == "REDIRECTING":
+            return None, "Redirecting"
+        if _consider(html, method):
+            return best_html, best_method
 
+        # Tier 4: Headless Playwright Chromium
+        html, method = await self._try_playwright(url)
+        if method == "REDIRECTING":
+            return None, "Redirecting"
+        if _consider(html, method):
+            return best_html, best_method
+
+        if best_html:
+            return best_html, best_method
         return None, "FAILED"
+
+    async def scrape_domain_with_html(
+        self,
+        session: Optional[aiohttp.ClientSession],
+        domain: str,
+        scrape_subpages: bool = True,
+        max_subpages: int = 8,
+    ) -> Tuple[str, str, str]:
+        """Scrapes full domain (homepage + subpages) and also returns raw HTML."""
+        self.last_html = ""
+        text, method = await self.scrape_domain(
+            session, domain, scrape_subpages=scrape_subpages, max_subpages=max_subpages
+        )
+        return text, method, getattr(self, "last_html", "") or ""
 
     async def scrape_domain(
         self,
@@ -415,16 +567,16 @@ class WaterfallScraper:
         # Attempt primary HTTPS URL
         html, method = await self.fetch(session, start_url)
 
-        if method == "FAILED_DNS":
-            logger.info(f"Fast-failing domain {domain_clean} due to DNS failure.")
-            return "", "FAILED_DNS"
+        if method in ("FAILED_DNS", "Redirecting"):
+            logger.info(f"Fast-failing domain {domain_clean} ({method}).")
+            return "", method
 
         # Fallback to HTTP if HTTPS failed completely (and not a permanent DNS error)
         if not html and start_url.startswith("https://"):
             http_fallback = "http://" + start_url[8:]
             html, method = await self.fetch(session, http_fallback)
-            if method == "FAILED_DNS":
-                return "", "FAILED_DNS"
+            if method in ("FAILED_DNS", "Redirecting"):
+                return "", method
             if html:
                 start_url = http_fallback
 

@@ -120,6 +120,7 @@ class TracxnKeyManager:
                 json=payload,
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=10),
+                ssl=False,
             ) as resp:
                 if resp.status in (200, 201, 202):
                     return True
@@ -632,6 +633,7 @@ class NIMKeyManager:
                 self.PREFLIGHT_URL,
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=10),
+                ssl=False,
             ) as resp:
                 if resp.status in (200, 201, 202):
                     return True

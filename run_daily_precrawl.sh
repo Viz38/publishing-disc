@@ -24,9 +24,7 @@ if [[ "$HOSTNAME_LOWER" == *"508"* ]]; then
     echo ""
 elif [[ "$HOSTNAME_LOWER" == *"532"* ]]; then
     echo "▶ Desktop-5321 checking primary orchestrator on Desktop-5080..."
-    FLEET_DOMAIN_VAL="${FLEET_DOMAIN:-rajath.world}"
-    SHEET1_CHECK_HOST="${SHEET1_HOST:-5080-sheet1.${FLEET_DOMAIN_VAL}}"
-    STATUS_5080=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${SERVICE_AUTH_TOKEN}" "${CF_HEADER_ARGS[@]}" "https://${SHEET1_CHECK_HOST}/discovery/health" || echo "000")
+    STATUS_5080=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${SERVICE_AUTH_TOKEN}" "${CF_HEADER_ARGS[@]}" https://5080-sheet1.rajath.world/discovery/health || echo "000")
     if [ "$STATUS_5080" == "200" ]; then
         echo "✅ Desktop-5080 is active. Primary host is handling fleet pre-crawl orchestration."
     else

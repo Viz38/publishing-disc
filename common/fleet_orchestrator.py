@@ -98,9 +98,7 @@ def is_node_local(sheet_num: int) -> bool:
             return True
         if "048" in hostname or "9048" in hostname:
             return True
-    is_5080 = "508" in hostname or "508" in fleet_host_id
-    is_5321 = "532" in hostname or "532" in fleet_host_id
-    return (is_5080 and sheet_num in (1, 2)) or (is_5321 and sheet_num in (3, 4))
+    return ("508" in hostname and sheet_num in (1, 2)) or ("532" in hostname and sheet_num in (3, 4))
 
 def get_node_url(sheet_num: int) -> str:
     node = FLEET_NODES.get(sheet_num)
@@ -115,8 +113,7 @@ async def get_peer_staged_domains(peer_sheet_nums: Optional[List[int]] = None, c
     Queries peer sheet supervisor endpoints to get all domains currently claimed or staged.
     Also checks local filesystem files if check_local_disk is True.
     """
-    raw_targets = peer_sheet_nums if peer_sheet_nums is not None else list(FLEET_NODES.keys())
-    targets = [n for n in raw_targets if n in FLEET_NODES]
+    targets = peer_sheet_nums or [1, 2, 3, 4]
     combined_domains = set()
 
     # 1. Local filesystem check (only for sheets local to this machine)
@@ -263,7 +260,7 @@ async def orchestrate_fleet_precrawl_relay() -> Dict[str, Any]:
     }
 
     async with httpx.AsyncClient(timeout=900.0, verify=False) as client:
-        for sheet_num in sorted(k for k in FLEET_NODES.keys() if k <= 4):
+        for sheet_num in [1, 2, 3, 4]:
             node = FLEET_NODES[sheet_num]
             s_name = node["name"]
             node_url = get_node_url(sheet_num)

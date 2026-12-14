@@ -743,10 +743,6 @@ def lookup_smcp_sqlite(domain: str, db_path: str = DEFAULT_SMCP_DB_PATH) -> Dict
             (clean_dom,),
         )
         row = cur.fetchone()
-    finally:
-        if con is not None:
-            con.close()
-    try:
         if not row:
             return {}
         li_url, cname, hq, fy, logo, website = [str(x or "").strip() for x in row]
@@ -764,6 +760,9 @@ def lookup_smcp_sqlite(domain: str, db_path: str = DEFAULT_SMCP_DB_PATH) -> Dict
     except Exception as e:
         logger.debug(f"SMCP SQLite lookup skipped for {domain}: {e}")
         return {}
+    finally:
+        if con is not None:
+            con.close()
 
 
 async def extract_cdp_with_gemini_async(
@@ -829,13 +828,18 @@ async def run_cdp_for_domain_async(
     def _existing(idx: int) -> str:
         return str(row[idx]).strip() if len(row) > idx and str(row[idx]).strip() else ""
 
-    company_name = _existing(55)
-    fy = _existing(56)
-    logo = _existing(57)
-    address = _existing(58)
-    social_media = _existing(59)
-    contact_details = _existing(60)
-    published_status = _existing(61)
+    company_name = _existing(52)
+    fy = _existing(53)
+    logo = _existing(54)
+    address = _existing(55)
+    linkedin = _existing(56)
+    social_media = _existing(57)
+    email = _existing(58)
+    phone = _existing(59)
+    published_status = _existing(60)
+    contact_details = " | ".join(
+        p for p in (f"Email: {email}" if email else "", f"Phone: {phone}" if phone else "") if p
+    )
 
     # Tier 1 (Lowest Cost): SMCP SQLite/API + Website HTML LinkedIn -> Railway LinkedIn-profile scrape
     smcp = lookup_smcp_sqlite(domain)
@@ -910,8 +914,14 @@ async def run_cdp_for_domain_async(
                     address = address or rw.get("address", "")
                     logo = logo or rw.get("logo", "")
 
+    if linkedin and linkedin not in (VAL_NOT_FOUND, VAL_MISMATCH) and "LinkedIn" not in socials:
+        socials["LinkedIn"] = linkedin
     if not social_media or social_media == VAL_NOT_FOUND:
         social_media = format_social_media(socials)
+    if not email or email == VAL_NOT_FOUND:
+        email = ", ".join(contacts.get("emails") or [])
+    if not phone or phone == VAL_NOT_FOUND:
+        phone = ", ".join(contacts.get("phones") or [])
     if not contact_details:
         contact_details = format_contact_details(contacts)
 
@@ -958,7 +968,10 @@ async def run_cdp_for_domain_async(
         "fy": fy or VAL_NOT_FOUND,
         "logo": logo or VAL_NOT_FOUND,
         "address": address or VAL_NOT_FOUND,
+        "linkedin": (linkedin or socials.get("LinkedIn", "")) or VAL_NOT_FOUND,
         "social_media": social_media or VAL_NOT_FOUND,
+        "email": email or VAL_NOT_FOUND,
+        "phone": phone or VAL_NOT_FOUND,
         "contact_details": contact_details or VAL_NOT_FOUND,
         "published_status": published_status,
     }

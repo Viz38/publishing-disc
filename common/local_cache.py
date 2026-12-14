@@ -129,12 +129,14 @@ class LocalSheetCache:
         "summary_status", "output_data_summery",
         "output_data_if", "output_data_if_name", "output_data_if_id",
         "output_data_if_validation", "output_data_feed",
-        "final_feed_name", "final_feed_id", "final_pub_funnel_name", "final_pub_funnel_id",
+        "final_feed_name", "final_feed_id", "feed_verification", "final_pub_funnel_name", "final_pub_funnel_id", "funnel_recheck",
         "cf_if_status", "cf_if_time", "if_pf_status", "if_pf_time",
         "tag_status_if", "tag_status_pf", "discovery_bq", "gsheet_synced", "updated_at",
         "col_ak_input", "sr_sd", "sr_ld", "combined_hashtags", "eligible_cpt",
         "cdp_company_name", "cdp_fy", "cdp_logo", "cdp_address",
-        "cdp_social_media", "cdp_contact_details", "cdp_published_status", "manual_team", "manual_reason"
+        "cdp_linkedin", "cdp_social_media", "cdp_email", "cdp_phone", "cdp_contact_details",
+        "cdp_published_status", "tdp_id", "ss_handoff", "ie_assigned",
+        "manual_status", "curation_type", "manual_work", "manual_team", "manual_reason"
     ]
 
     def __init__(self, csv_path: Optional[str] = None, cache_dir: Optional[str] = None, filename: str = ".local_cache.csv"):
@@ -310,7 +312,7 @@ class LocalSheetCache:
         rec = self.get(domain)
         if not rec:
             return False
-        has_summary = bool(rec.get("output_data_summery"))
+        has_summary = bool(rec.get("sr_ld") or rec.get("sr_sd") or rec.get("output_data_summery"))
         has_if = bool(rec.get("output_data_if"))
         valid_statuses = {
             "DONE", "YES", "TRUE", "MOVED", "MOVED_OUT",
@@ -331,17 +333,17 @@ class LocalSheetCache:
 
     def hydrate_row_from_cache(self, domain: str, row: List[Any]) -> Tuple[List[Any], bool]:
         """
-        Merges existing sheet row with cached CSV data strictly adhering to the 57-column master schema.
+        Merges existing sheet row with cached CSV data strictly adhering to the 67-column Operations schema (Cols A..BO).
         Returns (hydrated_row, can_direct_write).
         can_direct_write is True if all pipeline steps are present in CSV
-        and Google Sheets was never updated (missing engineClearedTime/summary).
+        and Google Sheets was never updated (missing engineClearedTime/LD).
         """
         rec = self.get(domain)
         if not rec:
             return row, False
 
         hydrated = list(row)
-        min_len = 57
+        min_len = 67
         if len(hydrated) < min_len:
             hydrated = hydrated + [""] * (min_len - len(hydrated))
         elif len(hydrated) > min_len:
@@ -380,70 +382,82 @@ class LocalSheetCache:
             hydrated[30] = rec["tc_job_gen_time"]
         if not hydrated[31] and rec.get("tc_final_url"):
             hydrated[31] = rec["tc_final_url"]
+        if not hydrated[32] and rec.get("tc_error_code"):
+            hydrated[32] = rec["tc_error_code"]
+        if not hydrated[33] and rec.get("tc_error_reason"):
+            hydrated[33] = rec["tc_error_reason"]
 
-        # Section 4: Operations 55-col LLM Predictions (Cols 35-51 / AI-AY / idx 34-50)
-        if not hydrated[34] and rec.get("summary_status"):
-            hydrated[34] = rec["summary_status"]
-        if not hydrated[35] and rec.get("output_data_summery"):
-            hydrated[35] = rec["output_data_summery"]
-        if not hydrated[36] and rec.get("col_ak_input"):
-            hydrated[36] = rec["col_ak_input"]
-        if not hydrated[37] and rec.get("sr_sd"):
-            hydrated[37] = rec["sr_sd"]
-        if not hydrated[38] and rec.get("sr_ld"):
-            hydrated[38] = rec["sr_ld"]
-        if not hydrated[39] and rec.get("output_data_if"):
-            hydrated[39] = rec["output_data_if"]
-        if not hydrated[40] and rec.get("output_data_if_name"):
-            hydrated[40] = rec["output_data_if_name"]
-        if not hydrated[41] and rec.get("output_data_if_id"):
-            hydrated[41] = rec["output_data_if_id"]
-        if not hydrated[42] and rec.get("output_data_if_name"):
-            hydrated[42] = rec["output_data_if_name"]
-        if not hydrated[43] and rec.get("output_data_if_validation"):
-            hydrated[43] = rec["output_data_if_validation"]
-        if not hydrated[44] and rec.get("output_data_feed"):
-            hydrated[44] = rec["output_data_feed"]
-        if not hydrated[45] and rec.get("final_feed_name"):
-            hydrated[45] = rec["final_feed_name"]
-        if not hydrated[46] and rec.get("final_feed_id"):
-            hydrated[46] = rec["final_feed_id"]
-        if not hydrated[48] and rec.get("final_pub_funnel_name"):
-            hydrated[48] = rec["final_pub_funnel_name"]
-        if not hydrated[49] and rec.get("final_pub_funnel_id"):
-            hydrated[49] = rec["final_pub_funnel_id"]
+        # Section 4: Operations 67-col LLM Predictions (Cols 35-48 / AI-AV / idx 34-47)
+        if not hydrated[34] and rec.get("sr_sd"):
+            hydrated[34] = rec["sr_sd"]
+        if not hydrated[35] and (rec.get("sr_ld") or rec.get("output_data_summery")):
+            hydrated[35] = rec.get("sr_ld") or rec.get("output_data_summery")
+        if not hydrated[36] and rec.get("output_data_if"):
+            hydrated[36] = rec["output_data_if"]
+        if not hydrated[37] and rec.get("output_data_if_name"):
+            hydrated[37] = rec["output_data_if_name"]
+        if not hydrated[38] and rec.get("output_data_if_id"):
+            hydrated[38] = rec["output_data_if_id"]
+        if not hydrated[39] and rec.get("output_data_if_name"):
+            hydrated[39] = rec["output_data_if_name"]
+        if not hydrated[40] and rec.get("output_data_if_validation"):
+            hydrated[40] = rec["output_data_if_validation"]
+        if not hydrated[41] and rec.get("output_data_feed"):
+            hydrated[41] = rec["output_data_feed"]
+        if not hydrated[42] and rec.get("final_feed_name"):
+            hydrated[42] = rec["final_feed_name"]
+        if not hydrated[43] and rec.get("final_feed_id"):
+            hydrated[43] = rec["final_feed_id"]
+        if not hydrated[44] and rec.get("feed_verification"):
+            hydrated[44] = rec["feed_verification"]
+        if not hydrated[45] and rec.get("final_pub_funnel_name"):
+            hydrated[45] = rec["final_pub_funnel_name"]
+        if not hydrated[46] and rec.get("final_pub_funnel_id"):
+            hydrated[46] = rec["final_pub_funnel_id"]
+        if not hydrated[47] and rec.get("funnel_recheck"):
+            hydrated[47] = rec["funnel_recheck"]
 
-        # Section 5: Operations 55-col Tracxn Write APIs & Hashtags (Cols 52-55 / AZ-BC / idx 51-54)
-        if not hydrated[51] and rec.get("cf_if_status"):
-            hydrated[51] = rec["cf_if_status"]
-        if not hydrated[52] and rec.get("if_pf_status"):
-            hydrated[52] = rec["if_pf_status"]
-        if not hydrated[53] and rec.get("combined_hashtags"):
-            hydrated[53] = rec["combined_hashtags"]
-        if not hydrated[54] and rec.get("eligible_cpt"):
-            hydrated[54] = rec["eligible_cpt"]
+        # Section 5: Operations 67-col Tracxn Write APIs & Hashtags (Cols 49-52 / AW-AZ / idx 48-51)
+        if not hydrated[48] and rec.get("cf_if_status"):
+            hydrated[48] = rec["cf_if_status"]
+        if not hydrated[49] and rec.get("if_pf_status"):
+            hydrated[49] = rec["if_pf_status"]
+        if not hydrated[50] and rec.get("combined_hashtags"):
+            hydrated[50] = rec["combined_hashtags"]
+        if not hydrated[51] and rec.get("eligible_cpt"):
+            hydrated[51] = rec["eligible_cpt"]
 
-        # Section 6: Operations 64-col CDP / CPT Data Points (Cols 56-64 / BD-BL / idx 55-63)
-        if len(hydrated) < 64:
-            hydrated.extend([""] * (64 - len(hydrated)))
-        if not hydrated[55] and rec.get("cdp_company_name"):
-            hydrated[55] = rec["cdp_company_name"]
-        if not hydrated[56] and rec.get("cdp_fy"):
-            hydrated[56] = rec["cdp_fy"]
-        if not hydrated[57] and rec.get("cdp_logo"):
-            hydrated[57] = rec["cdp_logo"]
-        if not hydrated[58] and rec.get("cdp_address"):
-            hydrated[58] = rec["cdp_address"]
-        if not hydrated[59] and rec.get("cdp_social_media"):
-            hydrated[59] = rec["cdp_social_media"]
-        if not hydrated[60] and rec.get("cdp_contact_details"):
-            hydrated[60] = rec["cdp_contact_details"]
-        if not hydrated[61] and rec.get("cdp_published_status"):
-            hydrated[61] = rec["cdp_published_status"]
-        if not hydrated[62] and rec.get("manual_team"):
-            hydrated[62] = rec["manual_team"]
-        if not hydrated[63] and rec.get("manual_reason"):
-            hydrated[63] = rec["manual_reason"]
+        # Section 6: Operations 67-col CDP / SS Handoff / IE Manual Curation (Cols 53-67 / BA-BO / idx 52-66)
+        if not hydrated[52] and rec.get("cdp_company_name"):
+            hydrated[52] = rec["cdp_company_name"]
+        if not hydrated[53] and rec.get("cdp_fy"):
+            hydrated[53] = rec["cdp_fy"]
+        if not hydrated[54] and rec.get("cdp_logo"):
+            hydrated[54] = rec["cdp_logo"]
+        if not hydrated[55] and rec.get("cdp_address"):
+            hydrated[55] = rec["cdp_address"]
+        if not hydrated[56] and rec.get("cdp_linkedin"):
+            hydrated[56] = rec["cdp_linkedin"]
+        if not hydrated[57] and rec.get("cdp_social_media"):
+            hydrated[57] = rec["cdp_social_media"]
+        if not hydrated[58] and rec.get("cdp_email"):
+            hydrated[58] = rec["cdp_email"]
+        if not hydrated[59] and rec.get("cdp_phone"):
+            hydrated[59] = rec["cdp_phone"]
+        if not hydrated[60] and rec.get("cdp_published_status"):
+            hydrated[60] = rec["cdp_published_status"]
+        if not hydrated[61] and rec.get("tdp_id"):
+            hydrated[61] = rec["tdp_id"]
+        if not hydrated[62] and rec.get("ss_handoff"):
+            hydrated[62] = rec["ss_handoff"]
+        if not hydrated[63] and rec.get("ie_assigned"):
+            hydrated[63] = rec["ie_assigned"]
+        if not hydrated[64] and rec.get("manual_status"):
+            hydrated[64] = rec["manual_status"]
+        if not hydrated[65] and (rec.get("curation_type") or rec.get("manual_team")):
+            hydrated[65] = rec.get("curation_type") or rec.get("manual_team")
+        if not hydrated[66] and rec.get("manual_work"):
+            hydrated[66] = rec["manual_work"]
 
         # Can directly write if fully completed in CSV but missing in sheet
         can_direct_write = self.is_fully_completed(domain) and (not str(row[19] if len(row) > 19 else "").strip() or not str(row[35] if len(row) > 35 else "").strip())
@@ -460,7 +474,7 @@ class LocalSheetCache:
     ) -> List[Any]:
         """
         Legacy compatibility method redirected strictly to build_57col_write_row.
-        Returns the exact 57-column row.
+        Returns the exact 67-column Operations row.
         """
         return LocalSheetCache.build_57col_write_row(domain, hydrated_row, record=record, cache_instance=cache_instance)
 
@@ -473,20 +487,21 @@ class LocalSheetCache:
         cache_instance: Optional[Any] = None
     ) -> List[Any]:
         """
-        Builds the 57-column row adhering strictly to the official Google Sheet layout:
+        Builds the 67-column Operations row adhering strictly to the official Google Sheet layout (Cols A..BO / idx 0..66):
         - Section 1 (Cols 1-17 / A-Q / idx 0-16): INPUT metadata
         - Section 2 (Cols 18-20 / R-T / idx 17-19): ENGINE STATS (Database Added Time, Pick Time, Clear Time)
-        - Section 3 (Cols 21-34 / U-AH / idx 20-33): TECH CRAWLER STATUS (Status, Job ID, S3 URLs, Raw Data capped at 49k)
-        - Section 4 (Cols 35-49 / AI-AW / idx 34-48): LLM PREDICTIONS (NIM Status, NIM Summary, Gemini IF, Feed Number, Feed Name, PF)
-        - Section 5 (Cols 50-57 / AX-BE / idx 49-56): TRACXN APIs (CF->IF, Movement Time, IF->PF, Movement Time, Hashtags)
+        - Section 3 (Cols 21-34 / U-AH / idx 20-33): TECH CRAWLER STATUS
+        - Section 4 (Cols 35-48 / AI-AV / idx 34-47): LLM PREDICTIONS (SD, LD, IF, Validation, Feed, Pub Funnel, Funnel Recheck)
+        - Section 5 (Cols 49-52 / AW-AZ / idx 48-51): TRACXN APIs & HASHTAGS (CF->IF, IF->PF, Hashtags Added, Eligible CPT)
+        - Section 6 (Cols 53-67 / BA-BO / idx 52-66): CDP, Published Status, TDP ID, SS Handoff, IE Manual Curation
         """
         rec = record or (cache_instance.get(domain) if cache_instance else {}) or {}
 
         in_row = list(hydrated_row)
-        if len(in_row) < 64:
-            in_row = in_row + [""] * (64 - len(in_row))
+        if len(in_row) < 67:
+            in_row = in_row + [""] * (67 - len(in_row))
 
-        row_out = [""] * 57
+        row_out = [""] * 67
 
         # 1. INPUT (Cols 1-17 / A-Q / idx 0-16)
         for i in range(17):
@@ -523,46 +538,46 @@ class LocalSheetCache:
         row_out[32] = in_row[32] or rec.get("tc_error_code", "") or ""  # Col AG (idx 32): TC Error Code
         row_out[33] = in_row[33] or rec.get("tc_error_reason", "") or ""  # Col AH (idx 33): TC Error Reason
 
-        # 4. Operations 55-col LLM PREDICTIONS (Cols 35-51 / AI-AY / idx 34-50)
-        summary_val = rec.get("output_data_summery") or in_row[35] or ""
-        row_out[34] = in_row[34] or rec.get("summary_status", "") or ""
-        row_out[35] = summary_val
-        row_out[36] = rec.get("col_ak_input") or in_row[36] or ""
-        row_out[37] = rec.get("sr_sd") or in_row[37] or ""
-        row_out[38] = rec.get("sr_ld") or in_row[38] or ""
-        row_out[39] = rec.get("output_data_if") or in_row[39] or ""
-        row_out[40] = rec.get("output_data_if_name") or in_row[40] or ""
-        row_out[41] = rec.get("output_data_if_id") or in_row[41] or ""
-        row_out[42] = row_out[40]
-        row_out[43] = rec.get("output_data_if_validation") or in_row[43] or ""
-        row_out[44] = rec.get("output_data_feed") or in_row[44] or ""
-        row_out[45] = rec.get("final_feed_name") or in_row[45] or ""
-        row_out[46] = rec.get("final_feed_id") or in_row[46] or ""
-        row_out[47] = in_row[47] or ""
-        row_out[48] = rec.get("final_pub_funnel_name") or in_row[48] or ""
-        row_out[49] = rec.get("final_pub_funnel_id") or in_row[49] or ""
-        row_out[50] = ""
+        # 4. Operations 67-col LLM PREDICTIONS (Cols 35-48 / AI-AV / idx 34-47)
+        row_out[34] = rec.get("sr_sd") or in_row[34] or ""
+        row_out[35] = rec.get("sr_ld") or rec.get("output_data_summery") or in_row[35] or ""
+        row_out[36] = rec.get("output_data_if") or in_row[36] or ""
+        row_out[37] = rec.get("output_data_if_name") or in_row[37] or ""
+        row_out[38] = rec.get("output_data_if_id") or in_row[38] or ""
+        row_out[39] = row_out[37]
+        row_out[40] = rec.get("output_data_if_validation") or in_row[40] or ""
+        row_out[41] = rec.get("output_data_feed") or in_row[41] or ""
+        row_out[42] = rec.get("final_feed_name") or in_row[42] or ""
+        row_out[43] = rec.get("final_feed_id") or in_row[43] or ""
+        row_out[44] = rec.get("feed_verification") or in_row[44] or ""
+        row_out[45] = rec.get("final_pub_funnel_name") or in_row[45] or ""
+        row_out[46] = rec.get("final_pub_funnel_id") or in_row[46] or ""
+        row_out[47] = rec.get("funnel_recheck") or in_row[47] or ""
 
-        # 5. Operations 55-col TRACXN APIs & HASHTAGS (Cols 52-55 / AZ-BC / idx 51-54)
-        row_out[51] = rec.get("cf_if_status") or in_row[51] or ""
-        row_out[52] = rec.get("if_pf_status") or in_row[52] or ""
-        row_out[53] = rec.get("combined_hashtags") or in_row[53] or ""
-        row_out[54] = rec.get("eligible_cpt") or in_row[54] or ""
+        # 5. Operations 67-col TRACXN APIs & HASHTAGS (Cols 49-52 / AW-AZ / idx 48-51)
+        row_out[48] = rec.get("cf_if_status") or in_row[48] or ""
+        row_out[49] = rec.get("if_pf_status") or in_row[49] or ""
+        row_out[50] = rec.get("combined_hashtags") or in_row[50] or ""
+        row_out[51] = rec.get("eligible_cpt") or in_row[51] or ""
 
-        # 6. Operations 64-col CDP / CPT Data Points (Cols 56-64 / BD-BL / idx 55-63)
-        if len(row_out) < 64:
-            row_out.extend([""] * (64 - len(row_out)))
-        row_out[55] = rec.get("cdp_company_name") or (in_row[55] if len(in_row) > 55 else "") or ""
-        row_out[56] = rec.get("cdp_fy") or (in_row[56] if len(in_row) > 56 else "") or ""
-        row_out[57] = rec.get("cdp_logo") or (in_row[57] if len(in_row) > 57 else "") or ""
-        row_out[58] = rec.get("cdp_address") or (in_row[58] if len(in_row) > 58 else "") or ""
-        row_out[59] = rec.get("cdp_social_media") or (in_row[59] if len(in_row) > 59 else "") or ""
-        row_out[60] = rec.get("cdp_contact_details") or (in_row[60] if len(in_row) > 60 else "") or ""
-        row_out[61] = rec.get("cdp_published_status") or (in_row[61] if len(in_row) > 61 else "") or ""
-        row_out[62] = rec.get("manual_team") or (in_row[62] if len(in_row) > 62 else "") or ""
-        row_out[63] = rec.get("manual_reason") or (in_row[63] if len(in_row) > 63 else "") or ""
+        # 6. Operations 67-col CDP / SS Handoff / IE Manual Curation (Cols 53-67 / BA-BO / idx 52-66)
+        row_out[52] = rec.get("cdp_company_name") or in_row[52] or ""
+        row_out[53] = rec.get("cdp_fy") or in_row[53] or ""
+        row_out[54] = rec.get("cdp_logo") or in_row[54] or ""
+        row_out[55] = rec.get("cdp_address") or in_row[55] or ""
+        row_out[56] = rec.get("cdp_linkedin") or in_row[56] or ""
+        row_out[57] = rec.get("cdp_social_media") or in_row[57] or ""
+        row_out[58] = rec.get("cdp_email") or in_row[58] or ""
+        row_out[59] = rec.get("cdp_phone") or in_row[59] or ""
+        row_out[60] = rec.get("cdp_published_status") or in_row[60] or ""
+        row_out[61] = rec.get("tdp_id") or in_row[61] or ""
+        row_out[62] = rec.get("ss_handoff") or in_row[62] or ""
+        row_out[63] = rec.get("ie_assigned") or in_row[63] or ""
+        row_out[64] = rec.get("manual_status") or in_row[64] or ""
+        row_out[65] = rec.get("curation_type") or rec.get("manual_team") or in_row[65] or ""
+        row_out[66] = rec.get("manual_work") or in_row[66] or ""
 
-        return row_out[:64]
+        return row_out[:67]
 
 
 def is_pid_alive(pid: Optional[int]) -> bool:

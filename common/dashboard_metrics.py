@@ -9,20 +9,23 @@ from common.gsheet_circuit_breaker import is_csv_only_mode
 
 logger = logging.getLogger(__name__)
 
-# 57-column 0-based indices
+# 67-column Operations schema 0-based indices (Cols A..BO / idx 0..66)
 IDX_DOMAIN = 0                 # Col A
 IDX_PROFILE_ID = 10            # Col K
 IDX_TC_JOB_ID = 21             # Col V
 IDX_TC_STATUS = 23             # Col X
 IDX_RAW_DATA = 29              # Col AD
-IDX_NIM_STATUS = 34            # Col AI
-IDX_NIM_SUMMARY = 35           # Col AJ
-IDX_GEMINI_IF = 37             # Col AL
-IDX_GEMINI_FEED = 43           # Col AR
-IDX_PUB_FUNNEL_NAME = 46       # Col AU
-IDX_PUB_FUNNEL_ID = 47         # Col AV
-IDX_CF_IF_STATUS = 49          # Col AX
-IDX_IF_PF_STATUS = 51          # Col AZ
+IDX_TC_ERROR_REASON = 33       # Col AH
+IDX_SD = 34                    # Col AI (SD)
+IDX_LD = 35                    # Col AJ (LD)
+IDX_NIM_STATUS = IDX_SD        # Compat alias -> Col AI (SD)
+IDX_NIM_SUMMARY = IDX_LD       # Compat alias -> Col AJ (LD)
+IDX_GEMINI_IF = 36             # Col AK (IF Prediction Number)
+IDX_GEMINI_FEED = 41           # Col AP (Feed Prediction)
+IDX_PUB_FUNNEL_NAME = 45       # Col AT (Publish Funnel Name)
+IDX_PUB_FUNNEL_ID = 46         # Col AU (Publish Funnel ID)
+IDX_CF_IF_STATUS = 48          # Col AW (CF->IF Movement)
+IDX_IF_PF_STATUS = 49          # Col AX (IF->PF Movement)
 
 _DONE_STATUSES = {
     "DONE", "TRUE", "YES", "MOVED", "MOVED_OUT",
@@ -46,9 +49,10 @@ def normalize_domain(domain: Any) -> str:
 
 
 def _pad_57(row: Sequence[Any]) -> List[str]:
-    out = [str(x) if x is not None else "" for x in row[:57]]
-    if len(out) < 57:
-        out.extend([""] * (57 - len(out)))
+    """Pads row to the 67-column Operations schema width (retains _pad_57 symbol for callers)."""
+    out = [str(x) if x is not None else "" for x in row[:67]]
+    if len(out) < 67:
+        out.extend([""] * (67 - len(out)))
     return out
 
 
@@ -56,7 +60,7 @@ def hydrate_row_from_cache(
     row: Sequence[Any],
     cache_map: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[str]:
-    """Pads row to 57 cols and fills empty/stale phase fields from discovery cache."""
+    """Pads row to 67 cols and fills empty/stale phase fields from discovery cache."""
     padded = _pad_57(row)
     if not cache_map:
         return padded
@@ -69,8 +73,9 @@ def hydrate_row_from_cache(
     field_map = (
         ("tc_job_id", IDX_TC_JOB_ID),
         ("tc_status", IDX_TC_STATUS),
-        ("summary_status", IDX_NIM_STATUS),
-        ("output_data_summery", IDX_NIM_SUMMARY),
+        ("tc_error_reason", IDX_TC_ERROR_REASON),
+        ("sr_sd", IDX_SD),
+        ("sr_ld", IDX_LD),
         ("output_data_if", IDX_GEMINI_IF),
         ("output_data_feed", IDX_GEMINI_FEED),
         ("final_pub_funnel_name", IDX_PUB_FUNNEL_NAME),
@@ -80,6 +85,8 @@ def hydrate_row_from_cache(
     )
     for key, idx in field_map:
         cval = str(rec.get(key, "") or "").strip()
+        if not cval and key == "sr_ld":
+            cval = str(rec.get("output_data_summery", "") or "").strip()
         if cval and not padded[idx].strip():
             padded[idx] = cval
         elif key in ("final_pub_funnel_name", "final_pub_funnel_id", "cf_if_status", "if_pf_status") and cval:
@@ -98,16 +105,16 @@ def hydrate_row_from_cache(
 def is_row_eligible_for_next_dept(row: Sequence[Any]) -> bool:
     """
     Returns True iff:
+      - Col AW (idx 48) == 'Done' (case-insensitive)
       - Col AX (idx 49) == 'Done' (case-insensitive)
-      - Col AZ (idx 51) == 'Done' (case-insensitive)
-      - Col AU (idx 46) starts with 'Publishing Funnel' (case-insensitive)
+      - Col AT (idx 45) starts with 'Publishing Funnel' (case-insensitive)
     """
     if not row or len(row) <= IDX_IF_PF_STATUS:
         return False
-    ax = str(row[IDX_CF_IF_STATUS] or "").strip().upper()
-    az = str(row[IDX_IF_PF_STATUS] or "").strip().upper()
-    au = str(row[IDX_PUB_FUNNEL_NAME] or "").strip().lower()
-    return ax == "DONE" and az == "DONE" and au.startswith("publishing funnel")
+    cf_if = str(row[IDX_CF_IF_STATUS] or "").strip().upper()
+    if_pf = str(row[IDX_IF_PF_STATUS] or "").strip().upper()
+    pf_name = str(row[IDX_PUB_FUNNEL_NAME] or "").strip().lower()
+    return cf_if == "DONE" and if_pf == "DONE" and pf_name.startswith("publishing funnel")
 
 
 def extract_eligible_domain_records(
@@ -237,29 +244,41 @@ def compute_sheet_metrics_from_rows(
         row = hydrate_row_from_cache(raw_row, cache_map=cache_map)
         tc_s = row[IDX_TC_STATUS].strip().upper()
         raw_d = row[IDX_RAW_DATA].strip()
-        nim_s = row[IDX_NIM_STATUS].strip().upper()
-        nim_txt = row[IDX_NIM_SUMMARY].strip()
+        err_reason_up = row[IDX_TC_ERROR_REASON].strip().upper()
+        sd_val = row[IDX_SD].strip()
+        sd_up = sd_val.upper()
+        ld_val = row[IDX_LD].strip()
+        ld_up = ld_val.upper()
         if_val = row[IDX_GEMINI_IF].strip().upper()
         feed_val = row[IDX_GEMINI_FEED].strip()
-        ax = row[IDX_CF_IF_STATUS].strip().upper()
-        az = row[IDX_IF_PF_STATUS].strip().upper()
+        cf_if = row[IDX_CF_IF_STATUS].strip().upper()
+        if_pf = row[IDX_IF_PF_STATUS].strip().upper()
 
         if tc_s == "SUCCESS" or (raw_d and not raw_d.startswith(("Error", "FAILED", "N/A"))):
             scraped += 1
-        if nim_s == "SUCCESS":
+        is_no_content = (
+            sd_up in ("NO_CONTENT", "FAILED_NO_CONTENT")
+            or err_reason_up in ("NO_CONTENT", "FAILED_NO_CONTENT")
+        )
+        has_nim_ok = (
+            (not is_no_content)
+            and bool(ld_val)
+            and not ld_up.startswith(("FAILED", "ERROR", "NO_CONTENT"))
+            and not sd_up.startswith(("FAILED", "ERROR"))
+        )
+        if has_nim_ok:
             nim += 1
         if feed_val:
             gemini += 1
-        if ax in _DONE_STATUSES or az in _DONE_STATUSES:
+        if cf_if in _DONE_STATUSES or if_pf in _DONE_STATUSES:
             tracxn += 1
-        if az in ("DONE", "TRUE", "YES", "MOVED", "MOVED_OUT"):
+        if if_pf in ("DONE", "TRUE", "YES", "MOVED", "MOVED_OUT"):
             pf_completed += 1
         if is_row_eligible_for_next_dept(row):
             eligible_completed += 1
             eligible_domains.add(normalize_domain(row[IDX_DOMAIN]))
 
-        has_nim_ok = (nim_s == "SUCCESS" and bool(nim_txt)) or nim_s == "NO_CONTENT"
-        if (nim_s == "NO_CONTENT") or (has_nim_ok and bool(if_val) and (ax in _DONE_STATUSES or az in _DONE_STATUSES)):
+        if is_no_content or (has_nim_ok and bool(if_val) and (cf_if in _DONE_STATUSES or if_pf in _DONE_STATUSES)):
             fully_completed += 1
 
     return {
@@ -317,7 +336,7 @@ def build_sheet_status_payload(
                 progress["progress_success"] = max(int(progress.get("progress_success", 0) or 0), progress["tc_success"])
             progress["eligible_completed"] = metrics["eligible_completed"]
         elif cache_map:
-            synth_rows = [[dom] + [""] * 56 for dom in cache_map.keys()]
+            synth_rows = [[dom] + [""] * 66 for dom in cache_map.keys()]
             metrics = compute_sheet_metrics_from_rows(synth_rows, cache_map=cache_map)
             progress["total"] = max(int(progress.get("total", 0) or 0), metrics["total"])
             progress["scraped_count"] = max(int(progress.get("scraped_count", 0) or 0), metrics["scraped_count"])

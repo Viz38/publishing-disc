@@ -296,10 +296,7 @@ for s_num in "${SELECTED_SHEETS[@]}"; do
     fi
 done
 
-if [[ "$HOSTNAME_LOWER" == *"9048"* || "$HOSTNAME_LOWER" == *"048"* || "$USER_LOWER" == *"9048"* || "$USER_LOWER" == *"048"* || "${FLEET_HOST_ID:-}" == "9048" ]]; then
-    IDENTITY="Desktop-9048"
-    [ -z "$TUNNEL_TOKEN" ] && TUNNEL_TOKEN="$TUNNEL_TOKEN_9048"
-elif [[ "$HOSTNAME_LOWER" == *"5321"* || "$USER_LOWER" == *"5321"* ]]; then
+if [[ "$HOSTNAME_LOWER" == *"5321"* || "$USER_LOWER" == *"5321"* ]]; then
     IDENTITY="Desktop-5321"
     [ -z "$TUNNEL_TOKEN" ] && TUNNEL_TOKEN="$TUNNEL_TOKEN_5321"
 elif [[ "$HOSTNAME_LOWER" == *"5080"* || "$USER_LOWER" == *"5080"* ]]; then

@@ -62,28 +62,55 @@ FUNNELS = [
 
 TRACXN_API_URL = "https://platform.tracxn.com/api/2.2/domains"
 
-def get_gspread_client():
-    creds_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
-    if not creds_json:
-        creds_json = os.getenv("GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON")
-    creds_dict = json.loads(creds_json)
+_use_backup_sa = False
+
+def _parse_sa_json(raw: str) -> Dict[str, Any]:
+    data = json.loads(raw)
+    if "private_key" in data and isinstance(data["private_key"], str):
+        data["private_key"] = data["private_key"].replace("\\n", "\n")
+    return data
+
+def get_gspread_client(use_backup: Optional[bool] = None):
+    global _use_backup_sa
+    primary = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    backup = os.getenv("GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON", "").strip()
+    pick_backup = _use_backup_sa if use_backup is None else use_backup
+    chosen = (backup or primary) if pick_backup else (primary or backup)
+    creds_dict = _parse_sa_json(chosen)
     creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
     return gspread.authorize(creds)
 
-def retry_call(fn, max_retries=10, delay=5):
+def rotate_gspread_service_account() -> bool:
+    """Flips primary <-> backup Google Service Account on 429 quota exhaustion."""
+    global _use_backup_sa
+    primary = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    backup = os.getenv("GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON", "").strip()
+    if primary and backup:
+        _use_backup_sa = not _use_backup_sa
+        logger.warning(f"Rotating Google Service Account (use_backup={_use_backup_sa})")
+        return True
+    return False
+
+def retry_call(fn, max_retries=10, delay=5, on_rate_limit=None):
     for attempt in range(1, max_retries + 1):
         try:
             return fn()
         except Exception as e:
             err_str = str(e)
-            if attempt == max_retries:
+            is_perm = isinstance(e, PermissionError) or any(c in err_str for c in ("[403]", "[404]", "PERMISSION_DENIED", "NOT_FOUND"))
+            if is_perm or attempt == max_retries:
                 raise
             sleep_time = delay
             if "Quota exceeded" in err_str or "429" in err_str:
+                if on_rate_limit:
+                    try:
+                        on_rate_limit()
+                    except Exception:
+                        pass
                 sleep_time = max(delay, 25)
                 logger.warning(f"Rate limit / 429 hit (attempt {attempt}/{max_retries}). Sleeping {sleep_time}s...")
             else:
-                logger.warning(f"API call failed (attempt {attempt}/{max_retries}): {e}. Retrying in {sleep_time}s...")
+                logger.warning(f"API call failed (attempt {attempt}/{max_retries}): {e!r}. Retrying in {sleep_time}s...")
             time.sleep(sleep_time)
             delay = min(delay * 2, 60)
 

@@ -145,3 +145,79 @@ COLUMN_INDEX_MAP: Final[Dict[int, str]] = {
     55: "Tags Added to Profile",
     56: "Hashtag (bu_llm_discovery_processing)",
 }
+
+# =============================================================================
+# Operations 67-Column Schema (Cols A..BO / idx 0..66) & 37-Col IE Console Schema
+# =============================================================================
+import re as _re
+from typing import Any, Iterable, List, Tuple
+
+OP_TOTAL_SCHEMA_COLUMNS: Final[int] = 67  # Cols A (0) .. BO (66)
+IE_TOTAL_SCHEMA_COLUMNS: Final[int] = 37  # Cols A (0) .. AK (36)
+
+# 37-Column IE Console Indices (mirrors Main Sheet A..Q + IE Ops R..AK)
+IE_IDX_ASSIGNED_TIME: Final[int] = 17
+IE_IDX_CLEAR_TIME: Final[int] = 18
+IE_IDX_SD: Final[int] = 19
+IE_IDX_LD: Final[int] = 20
+IE_IDX_INDUSTRY_NAME: Final[int] = 21
+IE_IDX_INDUSTRY_ID: Final[int] = 22
+IE_IDX_FEED_NAME: Final[int] = 23
+IE_IDX_FEED_ID: Final[int] = 24
+IE_IDX_COMPANY_NAME: Final[int] = 25
+IE_IDX_FY: Final[int] = 26
+IE_IDX_LOGO: Final[int] = 27
+IE_IDX_ADDRESS: Final[int] = 28
+IE_IDX_LINKEDIN: Final[int] = 29
+IE_IDX_SOCIAL_MEDIA: Final[int] = 30
+IE_IDX_EMAIL: Final[int] = 31
+IE_IDX_PHONE: Final[int] = 32
+IE_IDX_CURATION_REQ: Final[int] = 33
+IE_IDX_CDP_REQ: Final[int] = 34
+IE_IDX_MANUAL_STATUS: Final[int] = 35
+IE_IDX_FUNNEL_COMMENTS: Final[int] = 36
+
+IE_CONSOLE_HEADERS: Final[Tuple[str, ...]] = (
+    "Domain", "Funnel Name", "Funnel ID", "Filter Group Name", "Filter Group ID",
+    "Filter Name", "Filter ID", "Payload", "Platform Link", "Domain Status",
+    "Domain Profile ID", "Global Published Status", "Published Date", "HashTag",
+    "PS2 Variable", "PS2 Score", "Tracxn Platform\n(Descriptions + Titles + Headings)",
+    "Assigned Time", "Clear Time",
+    "SD", "LD", "Industry Name", "Industry Funnel ID", "Feed Name", "Feed ID",
+    "Company Name", "FY", "Logo", "Address", "Linkedin", "Social Media", "Email", "Phone",
+    "Curation", "Company Data Points", "Status", "Comments",
+)
+
+def is_p0_payload(row: Iterable[Any]) -> bool:
+    """Returns True if row belongs to a P0 payload (checked across Filter Group, Filter Name, Payload)."""
+    vals = list(row or [])
+    for idx in (3, 5, 7, 13):  # Filter Group Name, Filter Name, Payload, HashTag
+        if idx < len(vals):
+            txt = str(vals[idx] or "").upper()
+            if _re.search(r"(?:^|[^A-Z0-9])P0(?:$|[^A-Z0-9])", txt):
+                return True
+    return False
+
+def pad_row_to_op_schema(row: List[Any], width: int = OP_TOTAL_SCHEMA_COLUMNS) -> List[str]:
+    out = [str(c) if c is not None else "" for c in (row or [])]
+    if len(out) < width:
+        out.extend([""] * (width - len(out)))
+    return out[:width]
+
+def build_ie_added_fill_requests(sheet_id: int, start_row_0idx: int, end_row_0idx: int) -> List[Dict[str, Any]]:
+    """Minimal formatting helper for newly appended IE rows."""
+    return [
+        {
+            "repeatCell": {
+                "range": {
+                    "sheetId": int(sheet_id),
+                    "startRowIndex": int(start_row_0idx),
+                    "endRowIndex": int(end_row_0idx),
+                    "startColumnIndex": IE_IDX_MANUAL_STATUS,
+                    "endColumnIndex": IE_IDX_MANUAL_STATUS + 1,
+                },
+                "cell": {"userEnteredFormat": {"horizontalAlignment": "CENTER"}},
+                "fields": "userEnteredFormat.horizontalAlignment",
+            }
+        }
+    ]
