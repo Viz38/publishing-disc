@@ -10,7 +10,7 @@ try:
 except ImportError:
     pass
 csv.field_size_limit(sys.maxsize)
-from typing import List, Dict, Tuple, Optional, Any
+from typing import List, Dict, Tuple, Optional, Any, Iterable
 
 _FORCE_EXPLICIT_TRACXN_TOKEN: contextvars.ContextVar[bool] = contextvars.ContextVar("_FORCE_EXPLICIT_TRACXN_TOKEN", default=False)
 _EXPLICIT_API_MAX_RETRIES: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar("_EXPLICIT_API_MAX_RETRIES", default=None)
@@ -379,6 +379,46 @@ def is_row_hashtags_missing(row: list) -> bool:
     if cf_st == "DONE" and pf_st == "DONE" and not tags_combined:
         return True
     return False
+
+
+def resolve_preserved_manual_work(
+    orig_al: Any,
+    *,
+    manual_needed: bool,
+    cdp_manual_needed: bool,
+    orig_am: Any = "",
+    orig_an: Any = "",
+) -> str:
+    """Return 'Assigned' if all still-needed lanes are already assigned (or Col AL was Assigned), else 'Yes'."""
+    al_str = str(orig_al or "").strip()
+    am_str = str(orig_am or "").strip()
+    an_str = str(orig_an or "").strip()
+    if al_str.lower() == "assigned":
+        return "Assigned"
+    cur_ok = (not manual_needed) or bool(am_str)
+    cdp_ok = (not cdp_manual_needed) or bool(an_str)
+    if cur_ok and cdp_ok:
+        return "Assigned"
+    return "Yes"
+
+
+def preserve_assigned_manual_work_in_batch(
+    chunk_rows: List[List[Any]],
+    live_al_vals: Iterable[Any],
+    *,
+    start_col: int,
+) -> List[List[Any]]:
+    """Prevent an in-flight E..AL write batch from overwriting live Col AL == 'Assigned' back to 'Yes'."""
+    out = [list(r) for r in chunk_rows]
+    if int(start_col) != 5:
+        return out
+    live_list = list(live_al_vals or [])
+    for idx, row in enumerate(out):
+        if len(row) >= 34 and str(row[33] or "").strip().lower() == "yes":
+            live_val = str(live_list[idx] if idx < len(live_list) else "").strip()
+            if live_val.lower() == "assigned":
+                row[33] = "Assigned"
+    return out
 
 
 def is_eligible_for_tc_30min_recheck(row: list, active_waterfall_in_flight: Optional[set] = None) -> bool:
@@ -1225,6 +1265,16 @@ async def write_sheet_data(
     data = cleaned_data
 
     worksheet, cache_key = await _open_worksheet_with_failover(str(SHEET_ID), str(sheet_name))
+    if int(start_col) == 5 and any(
+        len(r) >= 34 and str(r[33] or "").strip().lower() == "yes" for r in data
+    ):
+        try:
+            al_end = start_row + len(data) - 1
+            al_rows = await worksheet.get_values(f"AL{start_row}:AL{al_end}")
+            live_al = [r[0] if r else "" for r in (al_rows or [])]
+            data = preserve_assigned_manual_work_in_batch(data, live_al, start_col=int(start_col))
+        except Exception as al_err:
+            logging.debug(f"Live Col AL preservation check skipped ({start_row}:{al_end}): {al_err}")
     cell_range = (
         f"{get_column_letter(start_col)}{start_row}:"
         f"{get_column_letter(start_col + len(data[0]) - 1)}{start_row + len(data) - 1}"
@@ -5879,14 +5929,23 @@ async def Integrated_Process_domain(
                 manual_work_val = orig_al
             elif manual_needed or cdp_manual_needed:
                 published_status = existing_pub_status if existing_pub_status.lower() not in ("published", "ready to pub") else ""
-                if (not manual_needed) and cdp_manual_needed and orig_an:
-                    manual_work_val = "Assigned"
-                else:
-                    manual_work_val = "Yes"
+                manual_work_val = resolve_preserved_manual_work(
+                    orig_al,
+                    manual_needed=manual_needed,
+                    cdp_manual_needed=cdp_manual_needed,
+                    orig_am=orig_am,
+                    orig_an=orig_an,
+                )
             elif eligible_cpt_val == "Yes" and not cpt_write_ok:
                 published_status = existing_pub_status if existing_pub_status.lower() not in ("published", "ready to pub") else ""
                 curation_type_val = "Company Data Points"
-                manual_work_val = "Assigned" if orig_an else "Yes"
+                manual_work_val = resolve_preserved_manual_work(
+                    orig_al,
+                    manual_needed=False,
+                    cdp_manual_needed=True,
+                    orig_am=orig_am,
+                    orig_an=orig_an,
+                )
             else:
                 if eligible_cpt_val == "Yes" and cpt_write_ok:
                     published_status = (
@@ -7178,7 +7237,16 @@ async def Integrated_Extract_domains(
                             except Exception as cdp_err:
                                 logging.warning(f"CDP extraction error on failed Stage 1 for {domain}: {cdp_err}")
                                 out_slice[32] = out_slice[32] or "Curation"
-                            out_slice[33] = "Yes"
+                            orig_al_s1 = safe_str(base_row_arr[37] if len(base_row_arr) > 37 else "")
+                            orig_am_s1 = safe_str(base_row_arr[38] if len(base_row_arr) > 38 else "")
+                            orig_an_s1 = safe_str(base_row_arr[39] if len(base_row_arr) > 39 else "")
+                            out_slice[33] = resolve_preserved_manual_work(
+                                orig_al_s1,
+                                manual_needed=True,
+                                cdp_manual_needed=(out_slice[32] == "Both"),
+                                orig_am=orig_am_s1,
+                                orig_an=orig_an_s1,
+                            )
                         await sheet_write_queue.put((row_number, target_start_col, out_slice))
 
                     if isinstance(stage1_res, Exception) or stage1_res is None:

@@ -1,6 +1,52 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-14] Daily Consolidated 'Out' Reject Digest Email & Apps Script-Python Concurrency Hardening
+Files changed:
+- common/pipeline_engine.py
+- common/ie_router.py
+- Temp_Test/clasp_roster/Master_Manager.gs
+- Temp_Test/ie_reject_email.gs
+- Temp_Test/clasp_live_1..7/Code.js
+- Temp_Test/clasp_mgr_1..5/Code.js
+- Temp_Test/test_race_hardening.py
+- Temp_Test/test_master_manager_gs.cjs
+- Temp_Test/test_ie_reject_email_gs.cjs
+Reason:
+1. Updated `Temp_Test/ie_reject_email.gs` and pushed to `clasp_live_1..7`: removed `ajith.menon1@tracxn.com` from `REJECT_CC_EMAILS` (and cleaned local `clasp_mgr_1..5/Code.js`), disabled per-edit email sends in `onManagerSheetEdit(e)` while caching the manager sheet binding and self-bootstrapping one 15-minute `checkOutAndSendRejectDigest` timer automatically under each manager's existing trigger, and implemented `checkOutAndSendRejectDigest()` to send at most one consolidated email per IE/manager per IST day only when Roster `Col C == "Out"`, aggregating Reject rows across both `Col O` (`OR Sheets`) and `Col N` (`FWD Sheet Link`) regardless of stamped `Clear Time` (with zero emails sent when there are 0 Reject cases, and item-level `ScriptProperties` dedup preventing midnight carryovers from re-firing).
+2. Hardened `common/pipeline_engine.py` (`resolve_preserved_manual_work`, `preserve_assigned_manual_work_in_batch` in `write_sheet_data`) so in-flight `E..AL` writes never overwrite live `Col AL = "Assigned"` back to `"Yes"`.
+3. Hardened `common/ie_router.py` (`should_pause_ie_monitor_for_midnight_reset`, `_are_roster_rows_still_in`, `_count_sheet_totals_from_rows` inside `dispatch_manual_curation_batches` / `increment_ie_roster_counts`) to pause across the `00:00 IST` midnight reset window until `IE - Assignment History` records yesterday's date, re-check Roster `Col C == "In"` right before appending, and write live sheet-derived Roster `L:M` totals.
+4. Hardened `Temp_Test/clasp_roster/Master_Manager.gs` (`mmReclaimSheetForOutIe_`) and pushed to `clasp_roster` to defer `deleteRow` reclamation whenever any `Done`/`Escalated`/`Reject` row on an `"Out"` sheet still has blank `Clear Time`.
+Related tests:
+Temp_Test/test_race_hardening.py
+Temp_Test/test_append_anchoring.py
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+Temp_Test/test_or_publish_and_ie_sync.py
+Temp_Test/test_domain_creator.py
+Temp_Test/test_ie_cell_fill_marker.py
+Temp_Test/test_feed_retry_and_cleanup.py
+Temp_Test/test_master_manager_gs.cjs
+Temp_Test/test_ie_reject_email_gs.cjs
+
+## [2026-12-14] Fix Shifted Sangeeta IE Console & Anchor `append_rows` (`A1:W2` / `A1:P2`)
+Files changed:
+- common/schema_constants.py
+- common/ie_router.py
+- common/ss_handoff.py
+- Temp_Test/test_append_anchoring.py
+- Temp_Test/fix_sangeeta_sheet_and_requeue.py
+Reason:
+1. Added `append_rows_anchored` in `common/schema_constants.py` and updated `common/ie_router.py` (`dispatch_manual_curation_batches`, `_apply_escalations_to_managers` with `table_range="A1:W2"`) and `common/ss_handoff.py` (`push_published_domains_to_ss` with `table_range="A1:P2"`) so Google Sheets never drifts right when blank gap rows or empty intermediate columns exist.
+2. Updated `dispatch_manual_curation_batches` to log rows missing `Col B` Domain and flush `on_sheet_assigned` (`Main Console AL='Assigned'`) independently of `increment_ie_roster_counts` so Roster write failures cannot trigger duplicate IE assignments.
+3. Repaired Sangeeta Kumari's Console sheet (`1DqD8k1w6SOJsBrjBsEVE9C3W_V7xnq9CFlJreQ2XkEE`) via `Temp_Test/fix_sangeeta_sheet_and_requeue.py --apply`: resized `1001x33 -> 1001x23`, removed stray `X:AG` dropdown/CF rules, deduplicated 128 -> 107 unique domains, restored the first 20 unique domains cleanly into `A3:W22`, reset Roster `R13 L:M` to `[20, 0]`, and requeued the 87 excess domains on Main Console (`AL='Yes'`, `AN=''`, keeping `AM` intact).
+Related tests:
+Temp_Test/test_append_anchoring.py
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+Temp_Test/test_or_publish_and_ie_sync.py
+Temp_Test/test_domain_creator.py
+Temp_Test/test_ie_cell_fill_marker.py
+Temp_Test/test_feed_retry_and_cleanup.py
+
 ## [2026-12-14] Preserve 'Rejected' Status & Keep Col AK:AN Audit History Intact
 Files changed:
 - common/ie_router.py

@@ -42,6 +42,7 @@ Authoritative Main Console Layout (`Console`, Columns A..AL, indices 0..37):
  37 (AL): Manual Work to be done
 """
 
+import inspect
 import re
 from typing import Any, Dict, Final, Iterable, List, Tuple
 
@@ -539,6 +540,26 @@ def build_ie_funnel_comments_col_requests(
             }
         },
     ]
+
+
+async def append_rows_anchored(
+    ws: Any,
+    rows: List[List[Any]],
+    *,
+    table_range: str,
+    value_input_option: str = "USER_ENTERED",
+) -> Any:
+    """Append rows anchored to an explicit Col-A table_range (when supported) so stray cells cannot shift columns."""
+    kwargs: Dict[str, Any] = {"value_input_option": value_input_option}
+    try:
+        sig = inspect.signature(ws.append_rows)
+        if "table_range" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            kwargs["table_range"] = table_range
+    except (ValueError, TypeError):
+        pass
+    return await ws.append_rows(rows, **kwargs)
 
 
 

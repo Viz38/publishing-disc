@@ -27,6 +27,7 @@ from common.schema_constants import (
     IE_IDX_INDUSTRY_NAME,
     IE_IDX_LD,
     IE_IDX_SD,
+    append_rows_anchored,
     build_ie_added_fill_requests,
 )
 
@@ -38,6 +39,8 @@ def get_ist_now_str() -> str:
 
 IE_ROSTER_SHEET_ID = "1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU"
 IE_ROSTER_TAB_NAME = "IE - Assignment Schedule"
+IE_HISTORY_TAB_NAME = "IE - Assignment History"
+IE_HISTORY_GID = 94668863
 DEFAULT_IE_CONSOLE_SHEET_ID = "1WGGb9e-Ln9jgpNHSFXfNJ1s1ST0odQvdC49KMOX_C8w"
 IE_CONSOLE_TAB_NAME = "Console"
 MAIN_CONSOLE_TAB_NAME = "Console"
@@ -285,13 +288,20 @@ async def increment_ie_roster_counts(
     assigned_delta_by_row: Dict[int, int],
     completed_delta_by_row: Optional[Dict[int, int]] = None,
     roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+    absolute_counts_by_row: Optional[Dict[int, Tuple[int, int]]] = None,
 ) -> None:
     """
-    Read existing integer counts in Col L (#Domains - Assigned) and Col M (#Domains - Completed)
-    and overwrite each with (existing + delta) rather than appending.
+    Update Col L (#Domains - Assigned) and Col M (#Domains - Completed) on Roster.
+    When `absolute_counts_by_row` provides exact live (assigned, completed) counts computed
+    from an IE Console sheet, prefer those ground-truth values over relative deltas.
     """
     completed_delta_by_row = completed_delta_by_row or {}
-    target_rows = set(assigned_delta_by_row.keys()) | set(completed_delta_by_row.keys())
+    absolute_counts_by_row = absolute_counts_by_row or {}
+    target_rows = (
+        set(assigned_delta_by_row.keys())
+        | set(completed_delta_by_row.keys())
+        | set(absolute_counts_by_row.keys())
+    )
     if not target_rows:
         return
 
@@ -308,15 +318,112 @@ async def increment_ie_roster_counts(
 
     updates = []
     for r_num in sorted(target_rows):
-        row = all_rows[r_num - 1] if r_num - 1 < len(all_rows) else []
-        cur_assigned = _to_int(row[11] if len(row) > 11 else 0)
-        cur_completed = _to_int(row[12] if len(row) > 12 else 0)
-        new_assigned = cur_assigned + assigned_delta_by_row.get(r_num, 0)
-        new_completed = cur_completed + completed_delta_by_row.get(r_num, 0)
-        updates.append({"range": f"L{r_num}:M{r_num}", "values": [[new_assigned, new_completed]]})
+        if r_num in absolute_counts_by_row:
+            new_assigned, new_completed = absolute_counts_by_row[r_num]
+        else:
+            row = all_rows[r_num - 1] if r_num - 1 < len(all_rows) else []
+            cur_assigned = _to_int(row[11] if len(row) > 11 else 0)
+            cur_completed = _to_int(row[12] if len(row) > 12 else 0)
+            new_assigned = cur_assigned + assigned_delta_by_row.get(r_num, 0)
+            new_completed = cur_completed + completed_delta_by_row.get(r_num, 0)
+        updates.append({"range": f"L{r_num}:M{r_num}", "values": [[int(new_assigned), int(new_completed)]]})
 
     if updates:
         await ws.batch_update(updates, value_input_option="USER_ENTERED")
+
+
+def _count_sheet_totals_from_rows(rows: List[List[Any]]) -> Tuple[int, int]:
+    """Count total domain rows and completed rows directly from Console sheet rows[2:]."""
+    assigned = 0
+    completed = 0
+    for row in rows[2:]:
+        domain = _clean(row[1]) if len(row) > 1 else ""
+        if not domain:
+            continue
+        assigned += 1
+        clear_time = _clean(row[5]) if len(row) > 5 else ""
+        col_w = _clean(row[22]).lower() if len(row) > 22 else ""
+        if clear_time or col_w in ("done", "escalated", "reject"):
+            completed += 1
+    return assigned, completed
+
+
+def _normalize_history_date_token(raw_val: Any) -> str:
+    s = _clean(raw_val)
+    if not s:
+        return ""
+    for fmt in ("%Y-%m-%d", "%d/%b/%Y", "%m/%d/%Y", "%d/%m/%Y"):
+        try:
+            return datetime.datetime.strptime(s[:12].strip(), fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return s[:10] if re.match(r"^\d{4}-\d{2}-\d{2}", s) else s
+
+
+async def should_pause_ie_monitor_for_midnight_reset(
+    agc: Any,
+    now_dt: Optional[datetime.datetime] = None,
+    roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+) -> bool:
+    """
+    Pause IE clear-time/dispatch automation right before midnight (23:58-23:59 IST)
+    and during 00:00-00:59 IST until Master_Manager.gs logs yesterday's row in
+    'IE - Assignment History' (confirming daily sheet clear + Roster L:M reset finished).
+    """
+    now_ist = now_dt.astimezone(IST) if now_dt is not None else datetime.datetime.now(IST)
+    if now_ist.hour == 23 and now_ist.minute >= 58:
+        return True
+    if now_ist.hour != 0:
+        return False
+
+    yesterday_iso = (now_ist - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    try:
+        agc = await _ensure_agc(agc)
+        sh = await _open_by_key_with_failover(agc, roster_sheet_id)
+        try:
+            hist_ws = await sh.worksheet(IE_HISTORY_TAB_NAME)
+        except Exception:
+            if hasattr(sh, "get_worksheet_by_id"):
+                hist_ws = await sh.get_worksheet_by_id(IE_HISTORY_GID)
+            else:
+                raise
+        hist_rows = await _ws_get_all_values(hist_ws)
+        seen_dates = {_normalize_history_date_token(r[0]) for r in hist_rows[1:] if r and _clean(r[0])}
+        return yesterday_iso not in seen_dates
+    except Exception as err:
+        logging.warning(f"IE Monitor Midnight Guard: Could not check {IE_HISTORY_TAB_NAME}: {err}")
+        return now_ist.minute < 45
+
+
+async def _are_roster_rows_still_in(
+    agc: Any,
+    row_numbers: Iterable[int],
+    roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+) -> bool:
+    """Re-verify target IE Roster Col C == 'In' right before appending to prevent shift-end race."""
+    nums = sorted({int(n) for n in row_numbers if int(n) >= 2})
+    if not nums:
+        return True
+    try:
+        agc = await _ensure_agc(agc)
+        sh = await agc.open_by_key(roster_sheet_id)
+        ws = await sh.worksheet(IE_ROSTER_TAB_NAME)
+        rows = await _ws_get_all_values(ws)
+    except Exception:
+        return True
+    if not rows or len(rows[0]) < 3:
+        return True
+    hdr_b = _clean(rows[0][1]).lower()
+    hdr_c = _clean(rows[0][2]).lower()
+    if not ("avail" in hdr_c or "mail" in hdr_b):
+        return True
+    for r_num in nums:
+        if r_num - 1 >= len(rows):
+            return False
+        avail = _clean(rows[r_num - 1][2] if len(rows[r_num - 1]) > 2 else "").lower()
+        if avail != "in":
+            return False
+    return True
 
 
 def _count_pending_from_rows(rows: List[List[Any]], status_col_idx: int) -> int:
@@ -504,6 +611,7 @@ async def dispatch_manual_curation_batches(
     eligible_curation: List[Dict[str, Any]] = []
     eligible_company: List[Dict[str, Any]] = []
     ws_cache: Dict[str, Any] = {}
+    ws_rows_by_sid: Dict[str, List[List[Any]]] = {}
     existing_domains_by_sid: Dict[str, set] = {}
 
     alt_agc = None
@@ -532,11 +640,22 @@ async def dispatch_manual_curation_batches(
                 ws = await sh.worksheet(IE_CONSOLE_TAB_NAME)
                 ws_cache[sid] = ws
                 ws_rows = await _ws_get_all_values(ws)
+                ws_rows_by_sid[sid] = ws_rows
                 existing_domains_by_sid[sid] = {
                     _clean(r[1]).lower() for r in ws_rows[2:] if len(r) > 1 and _clean(r[1])
                 }
+                orphan_rows = sum(
+                    1
+                    for r in ws_rows[2:]
+                    if not (len(r) > 1 and _clean(r[1])) and any(_clean(c) for c in r)
+                )
+                if orphan_rows:
+                    logging.warning(
+                        f"IE Router: Console for {ie['name']} ({sid}) has {orphan_rows} non-empty row(s) missing Col B Domain."
+                    )
             else:
-                ws_rows = await _ws_get_all_values(ws_cache[sid])
+                ws_rows = ws_rows_by_sid.get(sid) or await _ws_get_all_values(ws_cache[sid])
+                ws_rows_by_sid[sid] = ws_rows
             if ie["can_curation"] and _count_pending_from_rows(ws_rows, 20) == 0:
                 eligible_curation.append(ie)
             if ie["can_company"] and _count_pending_from_rows(ws_rows, 21) == 0:
@@ -606,6 +725,12 @@ async def dispatch_manual_curation_batches(
     for sid, dom_map in appended_by_sid.items():
         if not dom_map:
             continue
+        target_ie_rows = {info["ie_row"] for info in dom_map.values()}
+        if not await _are_roster_rows_still_in(agc, target_ie_rows):
+            logging.warning(
+                f"IE Router: Skipping append to {sid} (row(s) {sorted(target_ie_rows)} transitioned Out before write)."
+            )
+            continue
         ws = ws_cache[sid]
         rows_to_append = []
         batch_details: Dict[str, Dict[str, str]] = {}
@@ -641,11 +766,27 @@ async def dispatch_manual_curation_batches(
             ie_row_num = info["ie_row"]
             batch_delta_by_row[ie_row_num] = batch_delta_by_row.get(ie_row_num, 0) + 1
         if rows_to_append:
-            await ws.append_rows(rows_to_append, value_input_option="USER_ENTERED")
-            if batch_delta_by_row:
-                await increment_ie_roster_counts(agc, batch_delta_by_row)
+            await append_rows_anchored(
+                ws, rows_to_append, table_range="A1:W2", value_input_option="USER_ENTERED"
+            )
             if on_sheet_assigned is not None and batch_details:
                 await on_sheet_assigned(batch_details)
+            if batch_delta_by_row:
+                base_asg, base_cmp = _count_sheet_totals_from_rows(ws_rows_by_sid.get(sid, []))
+                abs_counts = {
+                    r_num: (base_asg + len(rows_to_append), base_cmp)
+                    for r_num in batch_delta_by_row
+                }
+                try:
+                    await increment_ie_roster_counts(
+                        agc,
+                        batch_delta_by_row,
+                        absolute_counts_by_row=abs_counts,
+                    )
+                except Exception as roster_err:
+                    logging.warning(
+                        f"IE Router: Failed to increment Roster counts for row(s) {sorted(batch_delta_by_row)}: {roster_err}"
+                    )
 
     return {
         "assigned_curation": total_curation,
@@ -710,7 +851,9 @@ async def _apply_escalations_to_managers(
         mgr_new_row[22] = STATUS_PENDING
 
         if dkey not in active_doms:
-            await ws_mgr.append_rows([mgr_new_row], value_input_option="USER_ENTERED")
+            await append_rows_anchored(
+                ws_mgr, [mgr_new_row], table_range="A1:W2", value_input_option="USER_ENTERED"
+            )
             mgr_rows_cache[mgr_sid].append(mgr_new_row)
             assigned_delta_by_row[mgr_row_num] = assigned_delta_by_row.get(mgr_row_num, 0) + 1
 
@@ -1935,22 +2078,30 @@ async def run_ie_clear_time_monitor(agc: Any, interval_seconds: int = 300) -> No
     """Every 5 minutes (300s), sync completed IE rows, dispatch pending rows, and publish SS-Done domains."""
     while True:
         try:
-            cleared = await sync_ie_clear_times(agc)
-            if cleared:
-                logging.info(f"IE Clear Time Monitor: Stamped Col F (IST) for {cleared} completed/escalated/rejected rows.")
-        except Exception as err:
-            logging.error(f"IE Clear Time Monitor error: {err}")
+            paused = await should_pause_ie_monitor_for_midnight_reset(agc)
+        except Exception:
+            paused = False
+        if paused:
+            logging.info("IE Monitor: Paused during midnight reset window awaiting IE - Assignment History completion.")
+        else:
+            try:
+                cleared = await sync_ie_clear_times(agc)
+                if cleared:
+                    logging.info(f"IE Clear Time Monitor: Stamped Col F (IST) for {cleared} completed/escalated/rejected rows.")
+            except Exception as err:
+                logging.error(f"IE Clear Time Monitor error: {err}")
         try:
             ss_pub = await sync_ss_completed_and_publish(agc)
             if ss_pub:
                 logging.info(f"SS Publish Gate Monitor: Published {ss_pub} domain(s) after SS Col S == 'Done'.")
         except Exception as serr:
             logging.error(f"SS Publish Gate Monitor error: {serr}")
-        try:
-            dispatch_res = await dispatch_pending_ie_from_main_sheet(agc)
-            assigned = len(dispatch_res.get("assigned_domains", []) if isinstance(dispatch_res, dict) else [])
-            if assigned:
-                logging.info(f"IE 5-Min Dispatch Monitor: Assigned {assigned} pending domain(s) to 'In' IEs.")
-        except Exception as derr:
-            logging.error(f"IE 5-Min Dispatch Monitor error: {derr}")
+        if not paused:
+            try:
+                dispatch_res = await dispatch_pending_ie_from_main_sheet(agc)
+                assigned = len(dispatch_res.get("assigned_domains", []) if isinstance(dispatch_res, dict) else [])
+                if assigned:
+                    logging.info(f"IE 5-Min Dispatch Monitor: Assigned {assigned} pending domain(s) to 'In' IEs.")
+            except Exception as derr:
+                logging.error(f"IE 5-Min Dispatch Monitor error: {derr}")
         await asyncio.sleep(interval_seconds)

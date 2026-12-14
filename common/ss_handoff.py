@@ -20,6 +20,7 @@ import gspread_asyncio
 from google.oauth2.service_account import Credentials
 
 from common.industry_funnel_map import ALL_FUNNEL_ROWS
+from common.schema_constants import append_rows_anchored
 
 logger = logging.getLogger(__name__)
 
@@ -579,6 +580,8 @@ async def push_published_domains_to_ss(
             rows_to_append.append(build_ss_handoff_row(rec_with_tdp, t_meta, ctype, shared_ts))
 
         if rows_to_append:
-            await ws.append_rows(rows_to_append, value_input_option="USER_ENTERED")
+            await append_rows_anchored(
+                ws, rows_to_append, table_range="A1:P2", value_input_option="USER_ENTERED"
+            )
             logger.info(f"📤 SS Handoff: Appended {len(rows_to_append)} published domain(s) to '{getattr(ws, 'title', SS_HANDOFF_TAB_NAME)}'.")
         return len(rows_to_append)
