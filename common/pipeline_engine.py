@@ -319,7 +319,7 @@ def is_row_tracxn_movement_completed(row: list) -> bool:
     }
 
     pub_status = str(row[35]).strip().upper() if len(row) > 35 else ""
-    if pub_status in ("PUBLISHED", "READY TO PUB", "REJECTED"):
+    if pub_status in ("PUBLISHED", "READY TO PUB", "REJECTED", "PARENT DOMAIN EXISTS", "INVALID DOMAIN"):
         return True
 
     cf_done = len(row) > 23 and str(row[23]).strip().upper() in valid_statuses
@@ -351,7 +351,7 @@ def is_row_fully_completed(row: list) -> bool:
         return False
 
     pub_status = str(row[35]).strip().upper() if len(row) > 35 else ""
-    if pub_status in ("PUBLISHED", "READY TO PUB", "REJECTED"):
+    if pub_status in ("PUBLISHED", "READY TO PUB", "REJECTED", "PARENT DOMAIN EXISTS", "INVALID DOMAIN"):
         return True
 
     manual_work = str(row[37]).strip().upper() if len(row) > 37 else ""
@@ -3231,14 +3231,150 @@ def Domain_HashTag(domain, newtag='NO', token=None):
         else:
             return 'YES'
 
-async def Domain_HashTag_async(domain, newtag='NO', token=None, session: aiohttp.ClientSession = None):
+async def _is_virtual_domain_profile(
+    domain: str,
+    domain_profile_id: str,
+    *,
+    session: Optional[aiohttp.ClientSession] = None,
+    token: Optional[str] = None,
+) -> bool:
+    """Return True if the Tracxn record for `domain_profile_id` is a Virtual Domain (`.vdtrxn`)."""
+    dp_clean = safe_str(domain_profile_id).strip()
+    dom_norm = safe_str(domain).strip().lower()
+    if dom_norm.endswith(".vdtrxn"):
+        return True
+    if not dp_clean:
+        return False
+    tok = await _resolve_tracxn_async_token(token)
+    if not tok:
+        return False
+    try:
+        resp = await get_api_result_async(
+            {"filter": {"id": [dp_clean]}, "dataset": "internal", "from": 0, "size": 1},
+            "https://platform.tracxn.com/api/2.2/domains",
+            "POST",
+            tok,
+            session=session,
+        )
+        recs = (resp or {}).get("result") or []
+        if not recs or not isinstance(recs[0], dict):
+            return False
+        rec = recs[0]
+        rec_dom = safe_str(rec.get("domain")).strip().lower()
+        return bool(rec.get("isVirtualDomain")) or rec_dom.endswith(".vdtrxn")
+    except Exception:
+        return False
+
+
+async def resolve_missing_domain_profile_ids_before_run(
+    client_or_agc: Any,
+    sheet_id: str,
+    sheet_name: str,
+    pf_data: List[List[Any]],
+    *,
+    start_row_num: int = 3,
+) -> Dict[str, Any]:
+    """
+    Create/resolve missing Tracxn Domain Profile IDs (Col C) directly on Main Console
+    rows before scraping, curation, or domain-type/funnel processing runs.
+    """
+    terminal_skips = {"PUBLISHED", "READY TO PUB", "REJECTED", "PARENT DOMAIN EXISTS", "INVALID DOMAIN"}
+    pending_indices: Dict[str, List[int]] = {}
+    for idx, row in enumerate(pf_data):
+        if not row or len(row) <= 1:
+            continue
+        dom_raw = safe_str(row[1]).strip().lower()
+        dp_id = safe_str(row[2] if len(row) > 2 else "").strip()
+        pub_st = safe_str(row[35] if len(row) > 35 else "").strip().upper()
+        if not dom_raw or dp_id or pub_st in terminal_skips:
+            continue
+        pending_indices.setdefault(dom_raw, []).append(idx)
+
+    if not pending_indices:
+        return {"resolved_count": 0, "parent_excluded": set(), "invalid_or_failed": set()}
+
+    from common.domain_creator import ensure_domains_on_tracxn_async, normalize_domain
+
+    km = globals().get("TRACXN_KEY_MANAGER")
+    res_map = await ensure_domains_on_tracxn_async(list(pending_indices.keys()), key_manager=km)
+
+    updates: List[Dict[str, Any]] = []
+    resolved_count = 0
+    parent_excluded: set = set()
+    invalid_or_failed: set = set()
+
+    for dom_raw, idxs in pending_indices.items():
+        norm_k = normalize_domain(dom_raw) or dom_raw
+        info = res_map.get(norm_k) or res_map.get(dom_raw) or {}
+        st = str(info.get("status") or "")
+        new_dp = str(info.get("domain_profile_id") or "").strip()
+
+        for idx in idxs:
+            row_ref = pf_data[idx]
+            if len(row_ref) < 38:
+                row_ref.extend([""] * (38 - len(row_ref)))
+            r_num = start_row_num + idx
+
+            if st == "parent_domain_exists":
+                row_ref[35] = "Parent Domain Exists"
+                parent_excluded.add(dom_raw)
+                updates.append({"range": f"AJ{r_num}", "values": [["Parent Domain Exists"]]})
+            elif not new_dp:
+                if st == "invalid":
+                    row_ref[35] = "Invalid Domain"
+                    updates.append({"range": f"AJ{r_num}", "values": [["Invalid Domain"]]})
+                invalid_or_failed.add(dom_raw)
+            else:
+                link = f"https://platform.tracxn.com/e/company/companyprofile/{new_dp}/"
+                row_ref[2] = new_dp
+                row_ref[3] = link
+                resolved_count += 1
+                updates.append({"range": f"C{r_num}:D{r_num}", "values": [[new_dp, link]]})
+
+    if updates and client_or_agc is not None and sheet_id:
+        try:
+            agc = await _resolve_async_agc(client_or_agc)
+            sh_main = await agc.open_by_key(sheet_id)
+            ws_main = await sh_main.worksheet(sheet_name)
+            await ws_main.batch_update(updates, value_input_option="USER_ENTERED")
+        except Exception as w_err:
+            logging.warning(f"Console missing-DP backfill warning: {w_err}")
+
+    logging.info(
+        f"🆕 [Missing DP Pre-Check] Resolved/created {resolved_count} row(s), "
+        f"excluded {len(parent_excluded)} parent-domain subdomain(s), failed/invalid {len(invalid_or_failed)}."
+    )
+    return {
+        "resolved_count": resolved_count,
+        "parent_excluded": parent_excluded,
+        "invalid_or_failed": invalid_or_failed,
+    }
+
+
+async def Domain_HashTag_async(
+    domain,
+    newtag='NO',
+    token=None,
+    session: aiohttp.ClientSession = None,
+    domain_profile_id: str = "",
+):
     payload = {"filter": {"domain": [domain]}, "dataset": "internal"}
     api_url = "https://platform.tracxn.com/api/2.2/domains"
 
     response = await get_api_result_async(payload, api_url, 'POST', token, session=session)
+    recs = (response or {}).get("result") or []
+    if (not recs or recs[0] is None) and safe_str(domain_profile_id).strip():
+        response = await get_api_result_async(
+            {"filter": {"id": [safe_str(domain_profile_id).strip()]}, "dataset": "internal"},
+            api_url,
+            'POST',
+            token,
+            session=session,
+        )
+        recs = (response or {}).get("result") or []
 
-    if response and response.get("result") and response["result"][0] is not None:
-        result = response["result"][0]
+    if recs and recs[0] is not None:
+        result = recs[0]
     else:
         print("Error Response in Company API: ", response)
         return 'NO'
@@ -3272,8 +3408,13 @@ async def Domain_HashTag_async(domain, newtag='NO', token=None, session: aiohttp
         return 'YES'
 
     hashtags.extend(needed)
-    Payload = {"id": domainprofileid, "name": domain, "domain": domain, "keywords": {"value": {"HASHTAGS": hashtags}}, "dataset": "internal"}
-    API_URL = f"https://platform.tracxn.com/data/entities/2.0/domain-profile?domain={domain}&tab=COMPANY_PROFILE"
+    rec_dom = safe_str(result.get("domain") or domain).strip() or domain
+    is_vd = bool(result.get("isVirtualDomain")) or rec_dom.lower().endswith(".vdtrxn")
+    if is_vd:
+        Payload = {"id": domainprofileid, "keywords": {"value": {"HASHTAGS": hashtags}}, "dataset": "internal"}
+    else:
+        Payload = {"id": domainprofileid, "name": domain, "domain": domain, "keywords": {"value": {"HASHTAGS": hashtags}}, "dataset": "internal"}
+    API_URL = f"https://platform.tracxn.com/data/entities/2.0/domain-profile?domain={rec_dom}&tab=COMPANY_PROFILE"
 
     writestatus = await get_api_result_async(Payload, API_URL, 'PUT', token, session=session)
 
@@ -3336,6 +3477,7 @@ async def ensure_domain_hashtags_with_retry(
     token: Optional[str] = None,
     session: aiohttp.ClientSession = None,
     delay_sec: float = 0.25,
+    domain_profile_id: str = "",
 ) -> str:
     """
     Retries adding hashtag(s) until 'YES', cycling through every available Tracxn token
@@ -3360,7 +3502,9 @@ async def ensure_domain_hashtags_with_retry(
             if os.path.exists(STOP_FILE):
                 break
             try:
-                res = await Domain_HashTag_async(domain, newtag, token=tok, session=session)
+                res = await Domain_HashTag_async(
+                    domain, newtag, token=tok, session=session, domain_profile_id=domain_profile_id
+                )
                 if str(res).strip().upper() in ("YES", "TRUE"):
                     return "YES"
             except Exception as err:
@@ -3386,6 +3530,7 @@ async def sync_post_movement_hashtags_async(
     token: Optional[str] = None,
     session: aiohttp.ClientSession = None,
     is_moved: Optional[bool] = None,
+    domain_profile_id: str = "",
 ) -> Tuple[str, str, str, str]:
     """
     Post-movement hashtag synchronization & retry helper:
@@ -3425,22 +3570,28 @@ async def sync_post_movement_hashtags_async(
     cur_tag_disc = safe_str(tag_status_discovery).strip()
 
     if cf_moved_to_if and cur_tag_if.upper() not in ("YES", "TRUE"):
-        cur_tag_if = await ensure_domain_hashtags_with_retry(domain, tag_name_if, token=token, session=session)
+        cur_tag_if = await ensure_domain_hashtags_with_retry(
+            domain, tag_name_if, token=token, session=session, domain_profile_id=domain_profile_id
+        )
 
     need_pf = pf_moved_done and (cur_tag_pf.upper() not in ("YES", "TRUE"))
     need_disc = both_done and (cur_tag_disc.upper() not in ("YES", "TRUE"))
 
     if need_pf and need_disc:
         batch_res = await ensure_domain_hashtags_with_retry(
-            domain, [tag_name_pf, Discovery_Processing_TAG_NAME], token=token, session=session
+            domain, [tag_name_pf, Discovery_Processing_TAG_NAME], token=token, session=session, domain_profile_id=domain_profile_id
         )
         cur_tag_pf = batch_res
         cur_tag_disc = batch_res
     else:
         if need_pf:
-            cur_tag_pf = await ensure_domain_hashtags_with_retry(domain, tag_name_pf, token=token, session=session)
+            cur_tag_pf = await ensure_domain_hashtags_with_retry(
+                domain, tag_name_pf, token=token, session=session, domain_profile_id=domain_profile_id
+            )
         if need_disc:
-            cur_tag_disc = await ensure_domain_hashtags_with_retry(domain, Discovery_Processing_TAG_NAME, token=token, session=session)
+            cur_tag_disc = await ensure_domain_hashtags_with_retry(
+                domain, Discovery_Processing_TAG_NAME, token=token, session=session, domain_profile_id=domain_profile_id
+            )
 
     if both_done:
         discovery_bq = "yes" if safe_str(cur_tag_disc).strip().upper() in ("YES", "TRUE") else "no"
@@ -3584,7 +3735,7 @@ def WriteAPI_Domain_Funnel(domainProfileId, source_funnelID, filterGroupId, filt
         ret = Change_Domain_Funnel_Moved_Out(domainProfileId, effective_source_funnel, filterGroupId, filterId, dest_Funnel, comments, tok)
     return 'TRUE' if ret == 'YES' else 'FALSE'
 
-async def WriteAPI_Domain_Funnel_async(domainProfileId, source_funnelID, filterGroupId, filterId, dest_Funnel, status, comments, token=None, session: aiohttp.ClientSession = None, is_pf_move: bool = False):
+async def WriteAPI_Domain_Funnel_async(domainProfileId, source_funnelID, filterGroupId, filterId, dest_Funnel, status, comments, token=None, session: aiohttp.ClientSession = None, is_pf_move: bool = False, snooze_days: str = "30"):
     cf_central_fid = getattr(TRACXN_CLIENT, "CENTRAL_FUNNEL_ID", "5dc559138787070a80be21ba") if 'TRACXN_CLIENT' in globals() and TRACXN_CLIENT is not None else "5dc559138787070a80be21ba"
     effective_source_funnel = str(source_funnelID or "").strip()
     if not effective_source_funnel or effective_source_funnel == "-":
@@ -3647,12 +3798,21 @@ async def WriteAPI_Domain_Funnel_async(domainProfileId, source_funnelID, filterG
                 assign_res = await TRACXN_CLIENT.force_assign_domain(
                     active_sess, domainProfileId, effective_source_funnel, filterGroupId, filterId, comments, token=tok
                 )
+                if status == 'SNOOZED' and effective_source_funnel == cf_central_fid and assign_res in ("UNASSIGNABLE", "NO"):
+                    pre_cf_res = await TRACXN_CLIENT.ensure_domain_in_central_funnel_async(
+                        active_sess, domainProfileId, current_funnel_id=None,
+                        filter_group_id=filterGroupId, filter_id=filterId, comments=comments or "Pre-move to Central Funnel", token=tok
+                    )
+                    if pre_cf_res in ("YES", "ALREADY_MOVED"):
+                        assign_res = await TRACXN_CLIENT.force_assign_domain(
+                            active_sess, domainProfileId, effective_source_funnel, filterGroupId, filterId, comments, token=tok
+                        )
                 if assign_res == "UNASSIGNABLE":
                     return 'SKIPPED_UNASSIGNABLE'
                 ret = "NO"
                 if status == 'SNOOZED':
                     ret = await TRACXN_CLIENT.snooze_domain(
-                        active_sess, domainProfileId, effective_source_funnel, filterGroupId, filterId, comments, token=tok
+                        active_sess, domainProfileId, effective_source_funnel, filterGroupId, filterId, comments, snooze_days=str(snooze_days or "30"), token=tok
                     )
                 elif status == 'ESCALATED':
                     ret = await TRACXN_CLIENT.escalate_domain(
@@ -5011,9 +5171,19 @@ async def Extract_AI_Engine_Output(
         terminal_action = classify_terminal_if_action(output_data_if)
         cf_terminal_set = {"DONE", "YES"}
         cf_st_upper = safe_str(cf_if_status).strip().upper()
+        is_vd_profile = False
+        if domain_profile_id and session is not None and (
+            cf_st_upper not in cf_terminal_set or safe_str(if_pf_status).strip().upper() not in ("DONE", "YES")
+        ):
+            is_vd_profile = await _is_virtual_domain_profile(domain, domain_profile_id, session=session, token=token)
+
         if cf_st_upper in cf_terminal_set:
             cf_if_status = "DONE"
             logging.info(f"Smart resume: CF->IF write API already completed ({cf_if_status}) for {domain}")
+        elif is_vd_profile and industry_funnel_id and not terminal_action and final_feed_id:
+            cf_if_status = "DONE"
+            cf_if_time = datetime.datetime.now().strftime("%d/%b/%Y  %H:%M:%S")
+            logging.info(f"Virtual domain {domain} ({domain_profile_id}): skipping CF->IF move (pre-published VD).")
         elif source_funnel_id and industry_funnel_id and not terminal_action and final_feed_id:
             cf_if_status = await WriteAPI_Domain_Funnel_async(domain_profile_id, source_funnel_id, None, None, industry_funnel_id, "MOVED_OUT", comment_text, token, session=session)
             cf_if_time = datetime.datetime.now().strftime("%d/%b/%Y  %H:%M:%S")
@@ -5038,6 +5208,10 @@ async def Extract_AI_Engine_Output(
         if safe_str(if_pf_status).strip().upper() in ("DONE", "YES"):
             if_pf_status = "DONE"
             logging.info(f"Smart resume: IF->PF write API already completed for {domain}")
+        elif is_vd_profile and industry_funnel_id and publish_funnel_id and safe_str(cf_if_status).strip().upper() == "DONE":
+            if_pf_status = "DONE"
+            if_pf_time = datetime.datetime.now().strftime("%d/%b/%Y  %H:%M:%S")
+            logging.info(f"Virtual domain {domain} ({domain_profile_id}): skipping IF->PF move (pre-published VD).")
         elif industry_funnel_id and publish_funnel_id and safe_str(cf_if_status).strip().upper() == "DONE":
             if_pf_status = await WriteAPI_Domain_Funnel_async(domain_profile_id, industry_funnel_id, None, None, publish_funnel_id, if_pf_action, comment_text, token, session=session, is_pf_move=True)
             if_pf_time = datetime.datetime.now().strftime("%d/%b/%Y  %H:%M:%S")
@@ -5057,6 +5231,7 @@ async def Extract_AI_Engine_Output(
                 output_data_if=output_data_if,
                 token=token,
                 session=session,
+                domain_profile_id=domain_profile_id,
             )
 
     # inbetween_sheet.update_acell("B7", dstart + i) #Save point for next execution.
@@ -6395,6 +6570,12 @@ async def Integrated_Extract_domains(
 
     if mode == "full" and EXTRACTING_SHEET_NAME != IF_EXTRACTING_SHEET_NAME:
         try:
+            await resolve_missing_domain_profile_ids_before_run(
+                client, SHEET_ID, EXTRACTING_SHEET_NAME, pf_data, start_row_num=start_row_num
+            )
+        except Exception as dp_err:
+            logging.warning(f"Missing Domain Profile ID pre-resolution skipped: {dp_err}")
+        try:
             await reconcile_unexhausted_feed_rejections_before_run(
                 client, SHEET_ID, EXTRACTING_SHEET_NAME, pf_data, start_row_num=start_row_num
             )
@@ -7659,6 +7840,12 @@ async def Process_Review_Caller(client, mainheaders, SHEET_ID, EXTRACTING_SHEET_
 
     if mode == "full" and EXTRACTING_SHEET_NAME != IF_EXTRACTING_SHEET_NAME:
         try:
+            await resolve_missing_domain_profile_ids_before_run(
+                client, SHEET_ID, EXTRACTING_SHEET_NAME, pf_data, start_row_num=start_row_num
+            )
+        except Exception as dp_err:
+            logging.warning(f"Review missing Domain Profile ID pre-resolution skipped: {dp_err}")
+        try:
             await reconcile_unexhausted_feed_rejections_before_run(
                 client, SHEET_ID, EXTRACTING_SHEET_NAME, pf_data, start_row_num=start_row_num
             )
@@ -7905,16 +8092,27 @@ async def Execute_Phase4_Ingestion_Write_APIs(client, mainheaders, SHEET_ID, EXT
                     terminal_action = classify_terminal_if_action(output_data_if)
 
                     # CF -> IF Write API
+                    is_vd_profile = False
+                    if domain_profile_id and (
+                        cf_st_up not in cf_terminal_set or pf_st_up not in ("DONE", "YES", "MOVED_OUT", "TRUE")
+                    ):
+                        is_vd_profile = await _is_virtual_domain_profile(domain, domain_profile_id, session=session, token=token)
+
                     if cf_st_up in cf_terminal_set:
                         if cf_st_up in ("DONE", "YES", "MOVED", "MOVED_OUT", "TRUE"):
                             cf_if_status = "DONE"
+                    elif is_vd_profile and industry_funnel_id and not terminal_action:
+                        cf_if_status = "DONE"
+                        cf_if_time = datetime.datetime.now().strftime("%d/%b/%Y  %H:%M:%S")
                     elif output_data_if_validation and output_data_if_validation.strip().lower() in ("no", "fail", "failed", "false"):
                         if source_funnel_id and domain_profile_id:
                             cf_if_status = await WriteAPI_Domain_Funnel_async(domain_profile_id, source_funnel_id, filter_group_id, filter_id, source_funnel_id, "MARKED_FOR_LATER", Wrong_Validation_COMMENT, token, session=session)
                             cf_if_time = datetime.datetime.now().strftime("%d/%b/%Y  %H:%M:%S")
                             if cf_if_status == "TRUE":
                                 cf_if_status = "MARKED_FOR_LATER"
-                                tag_status_if = await ensure_domain_hashtags_with_retry(domain, Wrong_Validated_IF_Tag_Name, token=token, session=session)
+                                tag_status_if = await ensure_domain_hashtags_with_retry(
+                                    domain, Wrong_Validated_IF_Tag_Name, token=token, session=session, domain_profile_id=domain_profile_id
+                                )
                     else:
                         if source_funnel_id and industry_funnel_id and domain_profile_id:
                             cf_if_status = await WriteAPI_Domain_Funnel_async(domain_profile_id, source_funnel_id, filter_group_id, filter_id, industry_funnel_id, "MOVED_OUT", comment, token, session=session)
@@ -7931,6 +8129,9 @@ async def Execute_Phase4_Ingestion_Write_APIs(client, mainheaders, SHEET_ID, EXT
                     if_pf_action = "MOVED_OUT"
                     if pf_st_up in ("DONE", "YES", "MOVED_OUT", "TRUE"):
                         if_pf_status = "DONE"
+                    elif is_vd_profile and industry_funnel_id and publish_funnel_id and domain_profile_id:
+                        if_pf_status = "DONE"
+                        if_pf_time = datetime.datetime.now().strftime("%d/%b/%Y  %H:%M:%S")
                     elif industry_funnel_id and publish_funnel_id and domain_profile_id:
                         if_pf_status = await WriteAPI_Domain_Funnel_async(domain_profile_id, industry_funnel_id, None, None, publish_funnel_id, if_pf_action, comment, token, session=session, is_pf_move=True)
                         if_pf_time = datetime.datetime.now().strftime("%d/%b/%Y  %H:%M:%S")
@@ -7953,6 +8154,7 @@ async def Execute_Phase4_Ingestion_Write_APIs(client, mainheaders, SHEET_ID, EXT
                         token=token,
                         session=session,
                         is_moved=is_moved_ingest,
+                        domain_profile_id=domain_profile_id,
                     )
                     cf_done = cf_val in ("DONE", "YES", "MOVED", "MOVED_OUT", "TRUE")
                     pf_done = pf_val in ("DONE", "YES", "MOVED_OUT", "TRUE")

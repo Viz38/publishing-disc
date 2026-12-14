@@ -191,16 +191,29 @@ IE_IDX_PHONE: Final[int] = 19
 IE_IDX_CURATION_STATUS: Final[int] = 20
 IE_IDX_CDP_STATUS: Final[int] = 21
 IE_IDX_STATUS: Final[int] = 22
+IE_IDX_FUNNEL_COMMENTS: Final[int] = 23
 
-IE_STATUS_STYLE_SPECS: Final[Tuple[Tuple[str, Dict[str, float], Dict[str, float]], ...]] = (
+IE_BASE_STATUS_SPECS: Final[Tuple[Tuple[str, Dict[str, float], Dict[str, float]], ...]] = (
     ("Pending", {"red": 0.957, "green": 0.800, "blue": 0.800}, {"red": 0.600, "green": 0.100, "blue": 0.100}),
     ("WIP", {"red": 0.988, "green": 0.898, "blue": 0.804}, {"red": 0.706, "green": 0.373, "blue": 0.024}),
     ("Done", {"red": 0.851, "green": 0.918, "blue": 0.827}, {"red": 0.153, "green": 0.306, "blue": 0.075}),
-    ("Escalated", {"red": 0.918, "green": 0.859, "blue": 0.980}, {"red": 0.357, "green": 0.173, "blue": 0.565}),
+)
+IE_ESCALATED_STATUS_SPEC: Final[Tuple[str, Dict[str, float], Dict[str, float]]] = (
+    "Escalated", {"red": 0.918, "green": 0.859, "blue": 0.980}, {"red": 0.357, "green": 0.173, "blue": 0.565}
+)
+IE_STATUS_STYLE_SPECS: Final[Tuple[Tuple[str, Dict[str, float], Dict[str, float]], ...]] = (
+    IE_BASE_STATUS_SPECS + (IE_ESCALATED_STATUS_SPEC,)
 )
 IE_MANAGER_EXTRA_STATUS_SPECS: Final[Tuple[Tuple[str, Dict[str, float], Dict[str, float]], ...]] = (
     ("Reject", {"red": 0.902, "green": 0.722, "blue": 0.686}, {"red": 0.498, "green": 0.090, "blue": 0.055}),
 )
+
+
+def get_ie_status_specs(include_reject: bool = False) -> Tuple[Tuple[str, Dict[str, float], Dict[str, float]], ...]:
+    """Return status options: Managers get Reject (no Escalated); IEs get Escalated (no Reject)."""
+    if include_reject:
+        return IE_BASE_STATUS_SPECS + IE_MANAGER_EXTRA_STATUS_SPECS
+    return IE_STATUS_STYLE_SPECS
 
 
 def build_ie_status_col_w_requests(
@@ -209,8 +222,8 @@ def build_ie_status_col_w_requests(
     *,
     include_reject: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Build Sheets API requests for Col W dropdown ('Pending'/'WIP'/'Done'/'Escalated'[/'Reject']) and colors."""
-    specs = IE_STATUS_STYLE_SPECS + (IE_MANAGER_EXTRA_STATUS_SPECS if include_reject else ())
+    """Build Sheets API requests for Col W dropdown ('Pending'/'WIP'/'Done'/'Escalated'|'Reject') and colors."""
+    specs = get_ie_status_specs(include_reject=include_reject)
     end_row = max(int(row_count or 0), 3)
     w_range = {
         "sheetId": int(sheet_id),
@@ -433,4 +446,99 @@ def build_console_left_border_requests(sheet_id: int, row_count: int) -> List[Di
         for col_idx in CONSOLE_CLEAR_LEFT_BORDER_COL_INDICES
     )
     return reqs
+
+
+IE_ADDED_CELL_BG_HEX: Final[str] = "#fefefe"
+IE_ADDED_CELL_BG_RGB: Final[Dict[str, float]] = {
+    "red": 254.0 / 255.0,
+    "green": 254.0 / 255.0,
+    "blue": 254.0 / 255.0,
+}
+
+
+def build_ie_added_fill_requests(
+    sheet_id: int,
+    row_number: int,
+    col_indices: Iterable[int],
+) -> List[Dict[str, Any]]:
+    """Build Sheets repeatCell requests marking IE-added data points with #fefefe."""
+    r_idx = int(row_number) - 1
+    if r_idx < 2:
+        return []
+    return [
+        {
+            "repeatCell": {
+                "range": {
+                    "sheetId": int(sheet_id),
+                    "startRowIndex": r_idx,
+                    "endRowIndex": r_idx + 1,
+                    "startColumnIndex": int(col_idx),
+                    "endColumnIndex": int(col_idx) + 1,
+                },
+                "cell": {
+                    "userEnteredFormat": {
+                        "backgroundColor": dict(IE_ADDED_CELL_BG_RGB),
+                    }
+                },
+                "fields": "userEnteredFormat.backgroundColor",
+            }
+        }
+        for col_idx in sorted(set(int(c) for c in col_indices if int(c) >= 0))
+    ]
+
+
+def build_ie_funnel_comments_col_requests(
+    sheet_id: int,
+    row_count: int,
+    col_idx: int,
+    source_header_col_idx: int,
+) -> List[Dict[str, Any]]:
+    """Build Sheets API requests to format manager-only Funnel / Comments column at `col_idx`."""
+    end_row = max(int(row_count or 0), 3)
+    sid = int(sheet_id)
+    c_idx = int(col_idx)
+    src_idx = int(source_header_col_idx)
+    border = {"style": "SOLID_MEDIUM", "colorStyle": {"rgbColor": {"red": 0.0, "green": 0.0, "blue": 0.0}}}
+    return [
+        {
+            "copyPaste": {
+                "source": {"sheetId": sid, "startRowIndex": 0, "endRowIndex": 2, "startColumnIndex": src_idx, "endColumnIndex": src_idx + 1},
+                "destination": {"sheetId": sid, "startRowIndex": 0, "endRowIndex": 2, "startColumnIndex": c_idx, "endColumnIndex": c_idx + 1},
+                "pasteType": "PASTE_FORMAT",
+            }
+        },
+        {
+            "updateCells": {
+                "rows": [
+                    {"values": [{"userEnteredValue": {"stringValue": "Funnel"}}]},
+                    {"values": [{"userEnteredValue": {"stringValue": "Comments"}}]},
+                ],
+                "start": {"sheetId": sid, "rowIndex": 0, "columnIndex": c_idx},
+                "fields": "userEnteredValue",
+            }
+        },
+        {
+            "repeatCell": {
+                "range": {"sheetId": sid, "startRowIndex": 2, "endRowIndex": end_row, "startColumnIndex": c_idx, "endColumnIndex": c_idx + 1},
+                "cell": {"userEnteredFormat": {"wrapStrategy": "WRAP", "verticalAlignment": "BOTTOM", "textFormat": {"fontFamily": "Arial"}}},
+                "fields": "userEnteredFormat(wrapStrategy,verticalAlignment,textFormat)",
+            }
+        },
+        {
+            "updateBorders": {
+                "range": {"sheetId": sid, "startRowIndex": 0, "endRowIndex": end_row, "startColumnIndex": c_idx, "endColumnIndex": c_idx + 1},
+                "left": dict(border),
+                "right": dict(border),
+            }
+        },
+        {
+            "updateDimensionProperties": {
+                "range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": c_idx, "endIndex": c_idx + 1},
+                "properties": {"pixelSize": 220},
+                "fields": "pixelSize",
+            }
+        },
+    ]
+
+
 

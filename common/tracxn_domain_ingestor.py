@@ -484,6 +484,7 @@ class TracxnDomainIngestor:
         ticket_source_url_map: Dict[str, str] = {}
         extra_open_rows: List[Tuple[str, str, str, str]] = []
         extra_open_seen: Set[str] = set()
+        ts1_missing_dp_rows: Dict[str, int] = {}
 
         for tsid in ticket_sheet_ids:
             is_ts1 = (tsid == extra_sheet_id)
@@ -504,7 +505,7 @@ class TracxnDomainIngestor:
                     delay=2,
                     on_rate_limit=refresh_fn,
                 ) or []
-                for er in extra_rows[1:]:
+                for row_idx_1, er in enumerate(extra_rows[1:], start=2):
                     if not er or len(er) <= 2:
                         continue
                     dom_norm = self._clean_ticket_domain(er[2] if len(er) > 2 else "")
@@ -523,16 +524,18 @@ class TracxnDomainIngestor:
                             if sheet_url:
                                 ticket_source_url_map[dom_norm] = sheet_url
 
-                    # Only ingest open unassigned extra domains from TS1 (never TS2 historical DB)
+                    # Collect open unassigned extra domains from TS1 (including missing-DP rows for Tracxn creation)
                     if is_ts1 and is_open and dom_norm not in extra_open_seen:
-                        profile_id = str(er[3] if len(er) > 3 else "").strip()
-                        if (
-                            not profile_id
-                            or " " in profile_id
-                            or len(profile_id) > 40
-                            or profile_id.lower().startswith("request")
-                        ):
-                            continue
+                        raw_profile_id = str(er[3] if len(er) > 3 else "").strip()
+                        has_valid_dp = bool(
+                            raw_profile_id
+                            and " " not in raw_profile_id
+                            and len(raw_profile_id) <= 40
+                            and not raw_profile_id.lower().startswith("request")
+                        )
+                        profile_id = raw_profile_id if has_valid_dp else ""
+                        if not profile_id:
+                            ts1_missing_dp_rows[dom_norm] = row_idx_1
                         extra_open_seen.add(dom_norm)
                         if sheet_url:
                             ticket_source_url_map.setdefault(dom_norm, sheet_url)
@@ -546,7 +549,78 @@ class TracxnDomainIngestor:
                 logger.warning(f"[{s_name}] Failed to fetch tickets from {tsid}: {type(e).__name__}: {e!r}")
 
         self._last_ticket_source_urls = ticket_source_url_map
+        self._last_ts1_missing_dp_rows = ts1_missing_dp_rows
         return ticket_map, extra_open_rows
+
+    def _resolve_and_backfill_extra_rows(
+        self,
+        extra_rows: List[Tuple[str, str, str, str]],
+        extra_sheet_id: str,
+        s_name: str,
+        refresh_fn: Any,
+    ) -> List[Tuple[str, str, str, str]]:
+        """
+        Ensure any TS1 open rows missing a Domain Profile ID are created/resolved on
+        Tracxn first (single-dot or DoubleDot VD), exclude subdomains with an existing
+        parent root domain, and backfill resolved IDs to TS1 Col D & Col F.
+        """
+        if not extra_rows:
+            return extra_rows
+
+        missing_domains = [dom for _tid, dom, pid, _link in extra_rows if dom and not str(pid or "").strip()]
+        if not missing_domains:
+            return extra_rows
+
+        from common.domain_creator import ensure_domains_on_tracxn
+
+        res_map = ensure_domains_on_tracxn(missing_domains, key_manager=self.key_manager)
+        ts1_row_map: Dict[str, int] = dict(getattr(self, "_last_ts1_missing_dp_rows", {}) or {})
+        ts1_updates: List[Dict[str, Any]] = []
+        resolved_rows: List[Tuple[str, str, str, str]] = []
+
+        for ticket_id, dom, pid, platform_link in extra_rows:
+            if str(pid or "").strip():
+                resolved_rows.append((ticket_id, dom, pid, platform_link))
+                continue
+
+            info = res_map.get(dom, {})
+            st = str(info.get("status") or "")
+            new_dp = str(info.get("domain_profile_id") or "").strip()
+
+            if st == "parent_domain_exists":
+                logger.info(f"[{s_name}] Skipping TS1 subdomain '{dom}' (Parent Domain Exists: {info.get('parent_domain')}).")
+                continue
+            if not new_dp:
+                logger.warning(f"[{s_name}] Could not resolve/create Tracxn ID for TS1 domain '{dom}' ({st}: {info.get('error_message')}).")
+                continue
+
+            new_link = f"https://platform.tracxn.com/e/company/companyprofile/{new_dp}/"
+            resolved_rows.append((ticket_id, dom, new_dp, new_link))
+            ts1_row_num = ts1_row_map.get(dom)
+            if ts1_row_num:
+                ts1_updates.append({"range": f"D{ts1_row_num}", "values": [[new_dp]]})
+                ts1_updates.append({"range": f"F{ts1_row_num}", "values": [[new_link]]})
+
+        if ts1_updates and extra_sheet_id:
+            try:
+                ts1_sh = retry_call(
+                    lambda: self.gc.open_by_key(extra_sheet_id),
+                    max_retries=3,
+                    delay=2,
+                    on_rate_limit=refresh_fn,
+                )
+                ts1_ws = ts1_sh.get_worksheet(0)
+                retry_call(
+                    lambda: ts1_ws.batch_update(ts1_updates, value_input_option="USER_ENTERED"),
+                    max_retries=3,
+                    delay=3,
+                    on_rate_limit=refresh_fn,
+                )
+                logger.info(f"[{s_name}] Backfilled {len(ts1_updates) // 2} created/resolved Domain Profile ID(s) into TS1.")
+            except Exception as ts1_err:
+                logger.warning(f"[{s_name}] Failed writing created DP IDs back to TS1: {ts1_err}")
+
+        return resolved_rows
 
     def ingest_domains_for_sheet(
         self,
@@ -901,6 +975,12 @@ class TracxnDomainIngestor:
 
         # 3.5. Pick remaining extra domains from EXTRA_DOMAINS_SHEET_ID that did not come via payloads
         if extra_open_rows:
+            extra_open_rows = self._resolve_and_backfill_extra_rows(
+                extra_rows=extra_open_rows,
+                extra_sheet_id=extra_sheet_id,
+                s_name=s_name,
+                refresh_fn=_refresh_gspread_handles,
+            )
             extra_added = 0
             for ticket_id, dom, profile_id, platform_link in extra_open_rows:
                 if dom in domain_seen:
@@ -921,7 +1001,12 @@ class TracxnDomainIngestor:
         if new_rows_57:
             logger.info(f"[{s_name}] Running post-ingestion verification across {len(new_rows_57)} candidate domains...")
             candidate_domains = [r[1].strip().lower() for r in new_rows_57 if r and len(r) > 1 and r[1]]
-            val_map = batch_validate_domains(candidate_domains)
+            dp_id_map = {
+                r[1].strip().lower(): str(r[2]).strip()
+                for r in new_rows_57
+                if r and len(r) > 2 and r[1] and str(r[2]).strip()
+            }
+            val_map = batch_validate_domains(candidate_domains, domain_profile_ids=dp_id_map)
 
             verified_rows = []
             leaked_purged = 0

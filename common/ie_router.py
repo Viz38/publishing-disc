@@ -14,11 +14,21 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import inspect
 import logging
 import os
 import re
 import time
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple
+
+from common.schema_constants import (
+    IE_IDX_FEED_NAME,
+    IE_IDX_FUNNEL_COMMENTS,
+    IE_IDX_INDUSTRY_NAME,
+    IE_IDX_LD,
+    IE_IDX_SD,
+    build_ie_added_fill_requests,
+)
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
@@ -46,10 +56,17 @@ STATUS_ESCALATED = "Escalated"
 STATUS_REJECT = "Reject"
 
 
+_MANAGER_ROLE_TAG_RE = re.compile(r"\((?:[^)]*\b(?:pm|avp|manager|lead)\b[^)]*)\)", re.IGNORECASE)
+
+
 def extract_manager_emails_from_roster_rows(roster_rows: List[List[Any]]) -> set:
-    """Dynamically collect unique manager emails from Roster Col Q (Manager Mail)."""
+    """Dynamically collect unique manager emails from Roster Col Q (Manager Mail) and Col A role tags."""
     managers = set()
     for row in roster_rows[1:]:
+        col_a = _clean(row[0] if len(row) > 0 else "")
+        col_b = _clean(row[1] if len(row) > 1 else "").lower()
+        if col_b and "@" in col_b and _MANAGER_ROLE_TAG_RE.search(col_a):
+            managers.add(col_b)
         raw_q = _clean(row[16] if len(row) > 16 else "")
         if not raw_q or raw_q == "-" or "@" not in raw_q:
             continue
@@ -734,29 +751,74 @@ async def _apply_escalations_to_managers(
 
 async def _sync_rejected_ie_rows_to_main_sheet(
     agc: Any,
-    rejected_domains: Iterable[str],
+    rejected_items: Iterable[Any],
     now_ist: str,
     main_sheet_id: str = "",
 ) -> int:
-    """Mark manager-rejected domains as Col AJ='Rejected', clear Col AK:AN, and stamp Col F."""
-    dom_set = {_clean(d).lower() for d in (rejected_domains or []) if _clean(d)}
+    """
+    Mark manager-rejected domains as Col AJ='Rejected', clear Col AK:AN, stamp Col F,
+    and snooze them in Tracxn for 180 days with any manager Col X comment.
+    Accepts domain strings or full IE Console row sequences.
+    """
+    rejected_meta: Dict[str, Dict[str, str]] = {}
+    for item in rejected_items or []:
+        if isinstance(item, (list, tuple)):
+            dom = _clean(item[1] if len(item) > 1 else "").lower()
+            dp_id = _clean(item[2] if len(item) > 2 else "")
+            comment = _clean(item[IE_IDX_FUNNEL_COMMENTS] if len(item) > IE_IDX_FUNNEL_COMMENTS else "")
+        else:
+            dom = _clean(item).lower()
+            dp_id = ""
+            comment = ""
+        if dom:
+            rejected_meta[dom] = {"dp_id": dp_id, "comment": comment}
+
     target_main = main_sheet_id or os.getenv("SHEET_ID_1", "").strip() or os.getenv("SHEET1_ID", "").strip() or "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA"
-    if not dom_set or not target_main:
+    if not rejected_meta or not target_main:
         return 0
     sh_main = await _open_by_key_with_failover(agc, target_main)
     ws_main = await sh_main.worksheet(MAIN_CONSOLE_TAB_NAME)
     main_rows = await _ws_get_all_values(ws_main)
     updates: List[Dict[str, Any]] = []
+    snooze_targets: List[Tuple[str, str, str]] = []
     cnt = 0
     for r_i, mr in enumerate(main_rows[2:], start=3):
         dk = _clean(mr[1] if len(mr) > 1 else "").lower()
-        if not dk or dk not in dom_set:
+        if not dk or dk not in rejected_meta:
             continue
+        meta = rejected_meta[dk]
+        prof_id = _clean(mr[2] if len(mr) > 2 else "") or meta["dp_id"]
+        comment_text = meta["comment"] or "Rejected by Manager (180-day snooze)"
+        if prof_id:
+            snooze_targets.append((dk, prof_id, comment_text))
         updates.append({"range": f"AJ{r_i}", "values": [["Rejected"]]})
         updates.append({"range": f"AK{r_i}:AN{r_i}", "values": [["", "", "", ""]]})
         if not _clean(mr[5] if len(mr) > 5 else ""):
             updates.append({"range": f"F{r_i}", "values": [[now_ist]]})
         cnt += 1
+
+    write_apis_enabled = os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() == "true"
+    if write_apis_enabled and snooze_targets:
+        import aiohttp
+        from common.pipeline_engine import TRACXN_CLIENT, TRACXN_KEY_MANAGER, WriteAPI_Domain_Funnel_async
+
+        cf_fid = getattr(TRACXN_CLIENT, "CENTRAL_FUNNEL_ID", "5dc559138787070a80be21ba") if TRACXN_CLIENT else "5dc559138787070a80be21ba"
+        tok = ""
+        if TRACXN_CLIENT is not None and hasattr(TRACXN_CLIENT, "_acquire_token"):
+            tok = await TRACXN_CLIENT._acquire_token()
+        elif TRACXN_KEY_MANAGER is not None and hasattr(TRACXN_KEY_MANAGER, "acquire"):
+            tok = await TRACXN_KEY_MANAGER.acquire()
+
+        async with aiohttp.ClientSession() as http_sess:
+            for dk, prof_id, comment_text in snooze_targets:
+                try:
+                    s_res = await WriteAPI_Domain_Funnel_async(
+                        prof_id, cf_fid, None, None, cf_fid, "SNOOZED", comment_text, tok, session=http_sess, snooze_days="180"
+                    )
+                    logging.info(f"IE Reject Snooze (180d) for {dk} ({prof_id}): {s_res} | comment={comment_text!r}")
+                except Exception as snz_err:
+                    logging.warning(f"IE Reject Snooze error for {dk} ({prof_id}): {snz_err}")
+
     if updates:
         await ws_main.batch_update(updates, value_input_option="USER_ENTERED")
     return cnt
@@ -788,7 +850,9 @@ async def sync_ie_clear_times(
     pending_escalations: List[Tuple[int, str, Any, int, List[Any], Dict[str, Any]]] = []
     pending_rejections: List[Tuple[int, str, Any, int, str]] = []
     ws_by_sid: Dict[str, Any] = {}
+    sh_by_sid: Dict[str, Any] = {}
     updates_by_sid: Dict[str, List[Dict[str, Any]]] = {}
+    fill_reqs_by_sid: Dict[str, List[Dict[str, Any]]] = {}
 
     for entry in all_roster:
         idx = entry["row_number"]
@@ -801,6 +865,7 @@ async def sync_ie_clear_times(
         try:
             target = await _open_by_key_with_failover(agc, sid)
             ws = await target.worksheet(IE_CONSOLE_TAB_NAME)
+            sh_by_sid[sid] = target
             ws_by_sid[sid] = ws
             rows = await _ws_get_all_values(ws)
             for r_num, row in enumerate(rows[2:], 3):
@@ -821,7 +886,7 @@ async def sync_ie_clear_times(
 
                 if col_w == "reject":
                     if entry.get("is_manager"):
-                        pending_rejections.append((idx, sid, ws, r_num, domain))
+                        pending_rejections.append((idx, sid, ws, r_num, row))
                     else:
                         logging.warning(f"IE Sync: Ignoring unauthorized 'Reject' on non-manager sheet {entry['name']} ({sid}) row {r_num}.")
                     continue
@@ -843,12 +908,19 @@ async def sync_ie_clear_times(
 
     if pending_done_items:
         validation_out: Dict[str, Tuple[bool, bool]] = {}
+        ie_added_cols_out: Dict[str, List[int]] = {}
+        sync_kwargs: Dict[str, Any] = {"validation_out": validation_out}
+        _sync_params = inspect.signature(sync_completed_ie_rows_to_main_sheet).parameters.values()
+        if "ie_added_cols_out" in inspect.signature(sync_completed_ie_rows_to_main_sheet).parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in _sync_params
+        ):
+            sync_kwargs["ie_added_cols_out"] = ie_added_cols_out
         await sync_completed_ie_rows_to_main_sheet(
             agc,
             [item[4] for item in pending_done_items],
-            validation_out=validation_out,
+            **sync_kwargs,
         )
-        for idx, sid, _ws, r_num, row, cur_done, comp_done in pending_done_items:
+        for idx, sid, ws_ie, r_num, row, cur_done, comp_done in pending_done_items:
             dkey = _clean(row[1]).lower()
             cur_ok, comp_ok = validation_out.get(dkey, (True, True))
             row_passed = (not cur_done or cur_ok) and (not comp_done or comp_ok)
@@ -856,6 +928,12 @@ async def sync_ie_clear_times(
                 updates_by_sid.setdefault(sid, []).append({"range": f"F{r_num}", "values": [[now_ist]]})
                 cleared_total += 1
                 completed_delta_by_row[idx] = completed_delta_by_row.get(idx, 0) + 1
+                added_cols = ie_added_cols_out.get(dkey, [])
+                ws_sheet_id = getattr(ws_ie, "id", None)
+                if added_cols and ws_sheet_id is not None:
+                    fill_reqs_by_sid.setdefault(sid, []).extend(
+                        build_ie_added_fill_requests(int(ws_sheet_id), r_num, added_cols)
+                    )
             else:
                 updates_by_sid.setdefault(sid, []).append({"range": f"W{r_num}", "values": [[STATUS_PENDING]]})
                 logging.info(
@@ -887,6 +965,14 @@ async def sync_ie_clear_times(
         if upd_list and sid in ws_by_sid:
             await ws_by_sid[sid].batch_update(upd_list, value_input_option="USER_ENTERED")
 
+    for sid, fill_reqs in fill_reqs_by_sid.items():
+        sh = sh_by_sid.get(sid)
+        if fill_reqs and sh is not None and (hasattr(sh, "batch_update") or hasattr(sh, "ss")):
+            try:
+                await _book_batch_update(sh, {"requests": fill_reqs})
+            except Exception as fill_err:
+                logging.warning(f"IE Sync: #fefefe fill mark warning for {sid}: {fill_err}")
+
     if assigned_delta_by_row or completed_delta_by_row:
         await increment_ie_roster_counts(
             agc,
@@ -898,11 +984,60 @@ async def sync_ie_clear_times(
     return cleared_total
 
 
+def _detect_ie_added_cols(
+    orig_m_row: List[str],
+    *,
+    cur_done: bool,
+    comp_done: bool,
+    sd_v: str,
+    ld_v: str,
+    if_name: str,
+    if_id: str,
+    feed_name: str,
+    feed_id: str,
+    cdp_vals: List[str],
+) -> List[int]:
+    """Identify 0-based IE Console data-point column indices added/updated by the IE."""
+    added: List[int] = []
+    if cur_done:
+        orig_feed_rejected = _clean(orig_m_row[20]).lower().startswith("no")
+        if sd_v and sd_v != _clean(orig_m_row[12]):
+            added.append(IE_IDX_SD)
+        if ld_v and ld_v != _clean(orig_m_row[13]):
+            added.append(IE_IDX_LD)
+        if (if_name or if_id) and (
+            orig_feed_rejected
+            or (if_name and if_name != _clean(orig_m_row[15]))
+            or (if_id and if_id != _clean(orig_m_row[16]))
+        ):
+            added.append(IE_IDX_INDUSTRY_NAME)
+        if (feed_name or feed_id) and (
+            orig_feed_rejected
+            or (feed_name and feed_name != _clean(orig_m_row[18]))
+            or (feed_id and feed_id != _clean(orig_m_row[19]))
+        ):
+            added.append(IE_IDX_FEED_NAME)
+
+    if comp_done:
+        for idx_off, val_c in enumerate(cdp_vals[:8]):
+            if not val_c:
+                continue
+            orig_val = (
+                _clean(_sanitize_ie_email(orig_m_row[33]))
+                if idx_off == 6
+                else _clean(orig_m_row[27 + idx_off])
+            )
+            if val_c != orig_val:
+                added.append(12 + idx_off)
+    return sorted(set(added))
+
+
 async def sync_completed_ie_rows_to_main_sheet(
     agc: Any,
     completed_rows: List[List[str]],
     main_sheet_id: str = "",
     validation_out: Optional[Dict[str, Tuple[bool, bool]]] = None,
+    ie_added_cols_out: Optional[Dict[str, List[int]]] = None,
 ) -> int:
     """
     Sync completed IE Console rows back to the main Console sheet and execute
@@ -963,6 +1098,7 @@ async def sync_completed_ie_rows_to_main_sheet(
                 continue
             m_rnum, raw_m_row = domain_to_row[dom]
             m_row = (list(raw_m_row) + [""] * 41)[:41]
+            orig_m_row = list(m_row)
             u_val = _clean(ie_row[20] if len(ie_row) > 20 else "").lower()
             v_val = _clean(ie_row[21] if len(ie_row) > 21 else "").lower()
             w_done = (_clean(ie_row[22] if len(ie_row) > 22 else "").lower() == "done")
@@ -973,21 +1109,37 @@ async def sync_completed_ie_rows_to_main_sheet(
                 raw_v = _clean(ie_row[col_i] if len(ie_row) > col_i else "")
                 return "" if raw_v.lower() in ("manual - pending", "do not update") else raw_v
 
+            sd_v = _ie_val(6) if cur_done else ""
+            ld_v = _ie_val(7) if cur_done else ""
+            if_name = _ie_val(8) if cur_done else ""
+            if_id = _ie_val(9) if cur_done else ""
+            feed_name = _ie_val(10) if cur_done else ""
+            feed_id = _ie_val(11) if cur_done else ""
+            cdp_vals = [_ie_val(c) for c in range(12, 20)] if comp_done else []
+
+            if ie_added_cols_out is not None:
+                ie_added_cols_out[dom] = _detect_ie_added_cols(
+                    orig_m_row,
+                    cur_done=cur_done,
+                    comp_done=comp_done,
+                    sd_v=sd_v,
+                    ld_v=ld_v,
+                    if_name=if_name,
+                    if_id=if_id,
+                    feed_name=feed_name,
+                    feed_id=feed_id,
+                    cdp_vals=cdp_vals,
+                )
+
             if cur_done:
-                sd_v = _ie_val(6)
-                ld_v = _ie_val(7)
                 if sd_v or ld_v:
                     m_row[12] = sd_v or m_row[12]
                     m_row[13] = ld_v or m_row[13]
                     updates.append({"range": f"M{m_rnum}:N{m_rnum}", "values": [[m_row[12], m_row[13]]]})
-                if_name = _ie_val(8)
-                if_id = _ie_val(9)
                 if if_name or if_id:
                     m_row[15] = if_name or m_row[15]
                     m_row[16] = if_id or m_row[16]
                     updates.append({"range": f"P{m_rnum}:Q{m_rnum}", "values": [[m_row[15], m_row[16]]]})
-                feed_name = _ie_val(10)
-                feed_id = _ie_val(11)
                 if feed_name or feed_id:
                     m_row[18] = feed_name or m_row[18]
                     m_row[19] = feed_id or m_row[19]
@@ -1021,6 +1173,7 @@ async def sync_completed_ie_rows_to_main_sheet(
                             TRACXN_CLIENT,
                             TRACXN_KEY_MANAGER,
                             WriteAPI_Domain_Funnel_async,
+                            _is_virtual_domain_profile,
                             _lookup_feed_mapping_row,
                             sync_post_movement_hashtags_async,
                         )
@@ -1059,17 +1212,25 @@ async def sync_completed_ie_rows_to_main_sheet(
                                 pf_id = pf_id_r
                                 updates.append({"range": f"V{m_rnum}:W{m_rnum}", "values": [[m_row[21], m_row[22]]]})
 
+                        sync_comment = _ie_val(IE_IDX_FUNNEL_COMMENTS) or "IE Curation Sync"
+                        is_vd_ie = await _is_virtual_domain_profile(dom, prof_id, session=http_sess, token=tok)
                         if _clean(m_row[23]).lower() != "yes" and ind_fid:
-                            cf_res = await WriteAPI_Domain_Funnel_async(prof_id, cf_fid, "", "", ind_fid, "MOVED_OUT", "IE Curation Sync", tok, session=http_sess)
-                            m_row[23] = "Yes" if cf_res in ("TRUE", "DONE") else "No"
+                            if is_vd_ie:
+                                m_row[23] = "Yes"
+                            else:
+                                cf_res = await WriteAPI_Domain_Funnel_async(prof_id, cf_fid, "", "", ind_fid, "MOVED_OUT", sync_comment, tok, session=http_sess)
+                                m_row[23] = "Yes" if cf_res in ("TRUE", "DONE") else "No"
                         if _clean(m_row[23]).lower() == "yes" and prof_id and _clean(m_row[19]) and TRACXN_CLIENT is not None and hasattr(TRACXN_CLIENT, "associate_feed_to_company"):
                             try:
                                 await TRACXN_CLIENT.associate_feed_to_company(http_sess, prof_id, _clean(m_row[19]), token=tok)
                             except Exception as _fa_err:
                                 logging.warning(f"IE Sync: feed association error for {dom}: {_fa_err}")
                         if _clean(m_row[24]).lower() != "yes" and ind_fid and pf_id:
-                            pf_res = await WriteAPI_Domain_Funnel_async(prof_id, ind_fid, None, None, pf_id, "MOVED_OUT", "IE Curation Sync", tok, session=http_sess, is_pf_move=True)
-                            m_row[24] = "Yes" if pf_res in ("TRUE", "DONE") else "No"
+                            if is_vd_ie:
+                                m_row[24] = "Yes"
+                            else:
+                                pf_res = await WriteAPI_Domain_Funnel_async(prof_id, ind_fid, None, None, pf_id, "MOVED_OUT", sync_comment, tok, session=http_sess, is_pf_move=True)
+                                m_row[24] = "Yes" if pf_res in ("TRUE", "DONE") else "No"
 
                         t_if, t_pf, t_disc, _ = await sync_post_movement_hashtags_async(
                             dom,
@@ -1083,6 +1244,7 @@ async def sync_completed_ie_rows_to_main_sheet(
                             token=tok,
                             session=http_sess,
                             is_moved=(_clean(m_row[23]).lower() == "yes" or _clean(m_row[24]).lower() == "yes"),
+                            domain_profile_id=prof_id,
                         )
                         tags_str = ", ".join(t for t in (t_if, t_pf, t_disc) if t and t.upper() != "FAILED") or _clean(m_row[25])
                         m_row[25] = tags_str
@@ -1098,7 +1260,6 @@ async def sync_completed_ie_rows_to_main_sheet(
                         logging.warning(f"IE Sync: post-curation movement error for {dom}: {api_err}")
 
             if comp_done:
-                cdp_vals = [_ie_val(c) for c in range(12, 20)]  # AB..AI
                 if any(cdp_vals):
                     for idx_off, val_c in enumerate(cdp_vals):
                         if val_c:

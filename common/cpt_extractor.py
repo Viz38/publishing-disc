@@ -2541,53 +2541,71 @@ async def _fetch_existing_record_detail(
     session: aiohttp.ClientSession,
     domain: str,
     token: str = "",
+    domain_profile_id: str = "",
 ) -> Dict[str, Any]:
     """
-    Rotate configured Tracxn tokens to read hashtags, status, and whether `shortDescription`
-    / `description` are already set on Tracxn, plus the working token used.
+    Rotate configured Tracxn tokens to read hashtags, status, virtual-domain flag,
+    and whether `shortDescription` / `description` are already set on Tracxn, plus
+    the working token used. Falls back to `filter: {"id": [domain_profile_id]}`
+    when domain lookup returns empty (e.g. `.vdtrxn` virtual domains).
     """
     tokens = _get_tracxn_write_tokens(token)
     if not tokens:
-        return {"tags": None, "status": "", "has_sd": False, "has_ld": False, "working_token": ""}
+        return {"tags": None, "status": "", "has_sd": False, "has_ld": False, "is_virtual_domain": False, "working_token": ""}
     dom_norm = _norm_domain(domain)
+    dp_clean = str(domain_profile_id or "").strip()
+
+    async def _query_rec(payload_obj: Dict[str, Any], tok: str) -> Optional[Dict[str, Any]]:
+        async with session.post(
+            DOMAINS_EP,
+            json=payload_obj,
+            headers={
+                "Content-Type": "application/json",
+                "X-Request-Source": _XREQ_SRC,
+                "accessToken": tok,
+                "cache-control": "no-cache",
+            },
+            timeout=aiohttp.ClientTimeout(total=12),
+            ssl=False,
+        ) as resp:
+            if resp.status != 200:
+                return None
+            data = await resp.json()
+            recs = data.get("result") or []
+            return (recs[0] or {}) if recs else {}
+
     for tok in tokens:
         try:
-            async with session.post(
-                DOMAINS_EP,
-                json={"filter": {"domain": [dom_norm]}, "dataset": "internal"},
-                headers={
-                    "Content-Type": "application/json",
-                    "X-Request-Source": _XREQ_SRC,
-                    "accessToken": tok,
-                    "cache-control": "no-cache",
-                },
-                timeout=aiohttp.ClientTimeout(total=12),
-                ssl=False,
-            ) as resp:
-                if resp.status != 200:
+            rec = await _query_rec({"filter": {"domain": [dom_norm]}, "dataset": "internal"}, tok)
+            if rec is None:
+                continue
+            if not rec and dp_clean:
+                rec = await _query_rec({"filter": {"id": [dp_clean]}, "dataset": "internal"}, tok)
+                if rec is None:
                     continue
-                data = await resp.json()
-                recs = data.get("result") or []
-                if not recs:
-                    return {"tags": None, "status": "", "has_sd": False, "has_ld": False, "working_token": tok}
-                rec = recs[0] or {}
-                tags = (rec.get("keywords") or {}).get("hashTags") or []
-                clean = [str(t).strip() for t in tags if str(t).strip()] if isinstance(tags, list) else []
-                has_sd = bool(_extract_tracxn_text_field(rec.get("shortDescription")))
-                has_ld = bool(
-                    _extract_tracxn_text_field(rec.get("detailedDescription"))
-                    or _extract_tracxn_text_field(rec.get("description"))
-                )
-                return {
-                    "tags": clean,
-                    "status": str(rec.get("status") or "").strip().upper(),
-                    "has_sd": has_sd,
-                    "has_ld": has_ld,
-                    "working_token": tok,
-                }
+            if not rec:
+                return {"tags": None, "status": "", "has_sd": False, "has_ld": False, "is_virtual_domain": False, "working_token": tok}
+            tags = (rec.get("keywords") or {}).get("hashTags") or []
+            clean = [str(t).strip() for t in tags if str(t).strip()] if isinstance(tags, list) else []
+            has_sd = bool(_extract_tracxn_text_field(rec.get("shortDescription")))
+            has_ld = bool(
+                _extract_tracxn_text_field(rec.get("detailedDescription"))
+                or _extract_tracxn_text_field(rec.get("description"))
+            )
+            rec_dom = str(rec.get("domain") or "").strip().lower()
+            is_vd = bool(rec.get("isVirtualDomain")) or rec_dom.endswith(".vdtrxn")
+            return {
+                "tags": clean,
+                "status": str(rec.get("status") or "").strip().upper(),
+                "has_sd": has_sd,
+                "has_ld": has_ld,
+                "is_virtual_domain": is_vd,
+                "tracxn_domain": rec_dom,
+                "working_token": tok,
+            }
         except Exception:
             continue
-    return {"tags": None, "status": "", "has_sd": False, "has_ld": False, "working_token": ""}
+    return {"tags": None, "status": "", "has_sd": False, "has_ld": False, "is_virtual_domain": False, "working_token": ""}
 
 
 _LAST_RECORD_DETAIL: Dict[Tuple[int, str], Dict[str, Any]] = {}
@@ -2597,12 +2615,13 @@ async def _fetch_existing_record_meta(
     session: aiohttp.ClientSession,
     domain: str,
     token: str = "",
+    domain_profile_id: str = "",
 ) -> Tuple[Optional[List[str]], str]:
     """
     Rotate configured Tracxn tokens to read `(existing_hashtags, current_status)` for `domain`.
     Returns `(None, '')` if all tokens fail so callers never clobber existing hashtags.
     """
-    detail = await _fetch_existing_record_detail(session, domain, token=token)
+    detail = await _fetch_existing_record_detail(session, domain, token=token, domain_profile_id=domain_profile_id)
     if session is not None:
         if len(_LAST_RECORD_DETAIL) > 512:
             _LAST_RECORD_DETAIL.clear()
@@ -2684,11 +2703,15 @@ async def execute_cpt_write_api(
     existing_tags: Optional[List[str]] = None
     has_sd = False
     has_ld = False
+    is_virtual_domain = False
     if not dry_run and session is not None and token:
-        existing_tags, current_status = await _fetch_existing_record_meta(session, domain, token=token)
+        existing_tags, current_status = await _fetch_existing_record_meta(
+            session, domain, token=token, domain_profile_id=domain_profile_id
+        )
         detail = _LAST_RECORD_DETAIL.pop((id(session), dom_norm), {})
         has_sd = bool(detail.get("has_sd"))
         has_ld = bool(detail.get("has_ld"))
+        is_virtual_domain = bool(detail.get("is_virtual_domain"))
         working_tok = str(detail.get("working_token") or "").strip()
         if working_tok:
             token = working_tok
@@ -2698,7 +2721,6 @@ async def execute_cpt_write_api(
 
     hm: Dict[str, Any] = {
         "id": str(domain_profile_id).strip(),
-        "domain": {"value": dom_norm},
         "companyName": {"value": cname_val or None},
         "foundedYear": {"value": fy_val or None},
         "twitterHandle": {"value": tw or None},
@@ -2707,6 +2729,8 @@ async def execute_cpt_write_api(
         "domainEmailList": {"value": {"others": emails or None}},
         "domainPhoneList": {"value": phone_objs or None},
     }
+    if not is_virtual_domain:
+        hm["domain"] = {"value": dom_norm}
     sd_val = str(cdp_data.get("sd") or "").strip()
     ld_val = str(cdp_data.get("ld") or "").strip()
     if sd_val:
@@ -2721,7 +2745,7 @@ async def execute_cpt_write_api(
     elif clean_req_tags and (dry_run or session is None):
         hm["keywords"] = {"value": {"HASHTAGS": clean_req_tags}}
 
-    if current_status == "PUBLISHED" and publish_eligible:
+    if current_status == "PUBLISHED" and publish_eligible and not is_virtual_domain:
         return {"ok": True, "status": "ALREADY_PUBLISHED", "payload": hm}
 
     logo_val = str(cdp_data.get("logo") or "").strip()

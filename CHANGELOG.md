@@ -1,6 +1,182 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-14] Auto-Create Missing Single-Dot & Double-Dot (Virtual) Domains on Tracxn
+Files changed:
+- common/domain_creator.py
+- common/domain_filter_validator.py
+- common/tracxn_domain_ingestor.py
+- common/cpt_extractor.py
+- common/pipeline_engine.py
+- common/ie_router.py
+- Temp_Test/test_domain_creator.py
+Reason:
+1. Added `common/domain_creator.py` (`ensure_domains_on_tracxn` / `ensure_domains_on_tracxn_async`) supporting both single-dot (`domain.count(".") == 1` via `PUT /data/entities/2.0/domain-profile` with `{"domainName": domain, "dataset": "internal"}`) and double-dot / multi-dot (`domain.count(".") > 1` cloning `Temp_Test/DoubleDot/code.gs` with `POST /api/2.2/domains` exact + root-domain checks, `POST /api/4.0/companies` associated VD checks, `Parent Domain Exists` exclusion for subdomains of existing parent domains, `virtualDomainType: {"value": "Company without a domain"}` + `status: {"value": "PUBLISHED"}`, prefix collision retries, and `PUT /data/entities/2.0/company` primary website attachment).
+2. Updated `common/tracxn_domain_ingestor.py` (`_collect_ticket_maps`, `_resolve_and_backfill_extra_rows`, `ingest_domains_for_sheet`) so TS1 open rows missing `Domain Profile ID` are resolved/created on Tracxn, `Parent Domain Exists` subdomains are excluded, and resolved IDs/links are written back to TS1 Col D & Col F; updated `common/domain_filter_validator.py` (`is_domain_leaked`, `batch_validate_domains`) to look up virtual domains by `domainProfileId` fallback and allow unfed pre-published virtual domains while still rejecting `sameAs` and already-tagged feeds.
+3. Updated `common/pipeline_engine.py` (`resolve_missing_domain_profile_ids_before_run`, `_is_virtual_domain_profile`, `Domain_HashTag_async`, `sync_post_movement_hashtags_async`), `common/cpt_extractor.py` (`_fetch_existing_record_detail`, `execute_cpt_write_api`), and `common/ie_router.py` (`sync_completed_ie_rows_to_main_sheet`) to auto-resolve missing Console Col C IDs on startup and route virtual domains cleanly (skipping duplicate `CF->IF` / `IF->PF` re-publishing moves while still running feed association, hashtag sync by profile ID, full SD/LD/CDP writes without `ALREADY_PUBLISHED` short-circuiting or `.vdtrxn` domain overwrite, SS handoff for Type A/B BM/SF, and marking `Published` once all data points are complete).
+Related tests:
+Temp_Test/test_domain_creator.py
+Temp_Test/test_ie_cell_fill_marker.py
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+Temp_Test/test_feed_retry_and_cleanup.py
+Temp_Test/test_or_publish_and_ie_sync.py
+
+## [2026-12-14] 180-Day Reject Snooze + Manager-Only Funnel Comments Column + All 7 Manager Reject Email Scripts
+Files changed:
+- common/schema_constants.py
+- common/pipeline_engine.py
+- common/ie_router.py
+- Temp_Test/clasp_roster/Master_Manager.gs
+- Temp_Test/setup_ie_col_w_dropdown.py
+- Temp_Test/sync_col_n_template.py
+- Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+- Temp_Test/test_master_manager_gs.cjs
+- Temp_Test/clasp_live_6/Code.js (Premlata)
+- Temp_Test/clasp_live_7/Code.js (Rajath bound to 14DI-hWTQsiJhula69U8teuhUqjvMIeLmsH2p056iWg0)
+Reason:
+1. Added `IE_IDX_FUNNEL_COMMENTS = 23` and `build_ie_funnel_comments_col_requests` in `common/schema_constants.py` and added `Funnel / Comments` (`Col X` on `Col O`; `Col AK` on `Col N`) exclusively on the 7 manager sheets (`R2..R8`), leaving all 8 non-manager IEs (`R9..R16`) without comment columns.
+2. Added `snooze_days` parameter (plus Central Funnel recovery fallback on `SNOOZED`) to `WriteAPI_Domain_Funnel_async` (`common/pipeline_engine.py`) and updated `_sync_rejected_ie_rows_to_main_sheet` (`common/ie_router.py`) so rejected domains are snoozed for `180` days via `PUT /data/funnel-action/snooze` with any manager `Col X` comment attached (no `/data/entities/3.0/w/comment` calls), and `Col X` comments also pass through on curation movements (`sync_completed_ie_rows_to_main_sheet`).
+3. Updated `Master_Manager.gs` (`clearCols = Math.max(spec.totalCols, ieSheet.getLastColumn())`) so manager comment columns clear cleanly at 12:00 AM, and deployed `ie_reject_email.gs` to Premlata (`clasp_live_6`) and Rajath (`clasp_live_7`) so all 7 managers have the script.
+Related tests:
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+Temp_Test/test_ie_cell_fill_marker.py
+Temp_Test/test_feed_retry_and_cleanup.py
+Temp_Test/test_or_publish_and_ie_sync.py
+Temp_Test/test_master_manager_gs.cjs
+Temp_Test/test_ie_reject_email_gs.cjs
+
+## [2026-12-14] Separate Reject Email Threads + 7-Manager Reject-Only Dropdowns (Col N & Col O)
+Files changed:
+- common/schema_constants.py
+- common/ie_router.py
+- Temp_Test/ie_reject_email.gs
+- Temp_Test/clasp_live_1..5/Code.js
+- Temp_Test/setup_ie_col_w_dropdown.py
+- Temp_Test/sync_col_n_template.py
+- Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+- Temp_Test/test_ie_reject_email_gs.cjs
+Reason:
+1. Updated `extract_manager_emails_from_roster_rows` (`common/ie_router.py`) and `loadRosterDirectory_` (`Temp_Test/ie_reject_email.gs`) to also recognize `(PM)`, `(AVP ...)`, `(Manager ...)`, and `(Lead ...)` roles from Roster `Col A` alongside `Col Q` (`Manager Mail`), dynamically including all 7 managers (`Pranoy`, `Dharuman`, `Rajath`, `Divya`, `Vijetha`, `Premlata`, `Sayari`).
+2. Updated `get_ie_status_specs` / `build_ie_status_col_w_requests` (`common/schema_constants.py`) so managers receive `['Pending', 'WIP', 'Done', 'Reject']` (removing `'Escalated'`), while IEs receive `['Pending', 'WIP', 'Done', 'Escalated']`; applied across all 15 `Col N` (`FWD Console` `Col AJ`) and 15 `Col O` (`OR Sheets` `Col W`) sheets, including `R6 Vijetha`.
+3. Added `buildRejectEmailSubject_` (`"Open Request - Tag Removal Request - " + domainUrl`) in `Temp_Test/ie_reject_email.gs` and pushed to all 5 manager Apps Script projects (`clasp_live_1`..`clasp_live_5`) so each rejection email creates a separate Gmail thread.
+Related tests:
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+Temp_Test/test_ie_reject_email_gs.cjs
+
+## [2026-12-14] Dual Col N + Col O Support in Master_Manager.gs & Col N Console Template Standardization
+Files changed:
+- Temp_Test/clasp_roster/Master_Manager.gs
+- Temp_Test/test_master_manager_gs.cjs
+- Temp_Test/sync_col_n_template.py
+Reason:
+1. Updated `Master_Manager.gs` (`MM_OR_SPEC` + `MM_FWD_SPEC`) so both `runDailyResetAndHistory()` and `reclaimOutIePendingDomains()` process both `Col N` (`FWD Sheet Link`, 36-col `Console` A..AJ) and `Col O` (`OR Sheets`, 23-col `Console` A..W) sheets per IE—summing `#fefefe` counts into `IE - Assignment History`, clearing all rows on both sheets at 12:00 AM, and reclaiming `Pending`/`WIP` rows for `Out` IEs across both sheets.
+2. Standardized all 14 remaining `Col N` spreadsheets (`R3..R16`) to match `1HurkwskXqHRDPc0NI9PwWBOy_tJJiFaKem9iKE-w6mc` (`Automation Failures - FWD Console - <Name>`, single `'Console'` tab A..AJ preserving `gid=1699589395`, role-based `Col AJ` `Reject` validation from Roster `Col Q`, and updated Roster `Col N` URLs).
+Related tests:
+Temp_Test/test_master_manager_gs.cjs
+
+## [2026-12-14] IE-Added Cell Marker (#fefefe) + Master_Manager.gs Daily History/Reset & Hourly Out-IE Reclamation
+Files changed:
+- common/schema_constants.py
+- common/ie_router.py
+- Temp_Test/test_ie_cell_fill_marker.py
+- Temp_Test/clasp_roster/Master_Manager.gs
+- Temp_Test/test_master_manager_gs.cjs
+Reason:
+1. Added `IE_ADDED_CELL_BG_HEX` (`#fefefe`), `IE_ADDED_CELL_BG_RGB`, and `build_ie_added_fill_requests` in `common/schema_constants.py`, plus `_detect_ie_added_cols` and spreadsheet `repeatCell` marking in `common/ie_router.py` so only IE-updated fields receive the faint `#fefefe` background fill upon passing completion sync.
+2. Created `Master_Manager.gs` as a second script in Roster Apps Script project `1MeNTtVLGSdtMCHVfFJha9CUD0mlWTJIRaKZFC2y57Q7cjcq7peOTA1NF` alongside `Rooster_Reset.js`:
+   - `runDailyResetAndHistory()`: Logs previous IST calendar day counts (`Col C..N` via `#fefefe` cell fills + `Col O..P` from Roster `L:M`) for all 15 IEs into `IE - Assignment History`, unassigns pending rows on Main `Console`, clears all rows/fills on IE sheets (Option A), and resets Roster `L:M` to `0`.
+   - `reclaimOutIePendingDomains()`: Hourly reclamation of `Pending`/`WIP` rows for `Out` IEs (reducing Roster `Col L` while preserving `Col M` and Main `Console` role-selective unassignment), with 15-minute self-rescheduling during `00:xx` IST until `runDailyResetAndHistory()` finishes.
+Related tests:
+Temp_Test/test_ie_cell_fill_marker.py
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+Temp_Test/test_feed_retry_and_cleanup.py
+Temp_Test/test_or_publish_and_ie_sync.py
+Temp_Test/test_master_manager_gs.cjs
+
+## [2026-12-14] Direct Publish for Type C Feeds (No SS BM/SF Wait)
+Files changed:
+- common/ss_handoff.py
+- common/pipeline_engine.py
+- common/ie_router.py
+Reason:
+Added `is_feed_type_c` (`common/ss_handoff.py`) and updated `common/pipeline_engine.py` and `common/ie_router.py` so `Type C` feeds publish directly (`publish_eligible=True`, `Col AJ = "Published"`, `Col F` stamped) without waiting for SS `Col S == "Done"`, while `Type A` and `Type B` continue using the `"Ready to Pub"` -> SS `Col S == "Done"` gate.
+Related tests:
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+Temp_Test/test_feed_retry_and_cleanup.py
+Temp_Test/test_or_publish_and_ie_sync.py
+
+## [2026-12-14] Auto-Mark Type C Rows Done with Closure Timestamp in SS Sheet
+Files changed:
+- common/ss_handoff.py
+- Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+Reason:
+Updated `build_ss_handoff_row` (`common/ss_handoff.py`) so when `Col O` (`Curation Type`) is `Type C`, `Col J` (`Closure at`) is stamped with `shared_ts` and `Col S` (`SS Status`) is set to `"Done"` immediately.
+Related tests:
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+
+## [2026-12-14] Add Tracxn Feed Association (theme-company-association)
+Files changed:
+- common/tracxn_client.py
+- common/pipeline_engine.py
+- common/ie_router.py
+- Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+Reason:
+1. Added `TracxnClient.associate_feed_to_company` (`PUT /data/entities/3.0/w/theme-company-association` with `themeId=feed_id`, `companyId=domain_profile_id`, `status="PUBLISHED"`, `opType="Update"`).
+2. Wired feed association right after `IF -> PF` succeeds in both automated curation (`common/pipeline_engine.py`) and manual IE curation (`common/ie_router.py`).
+Related tests:
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+
+## [2026-12-14] Early SS Handoff After Curation While Waiting for CDP + SS Done to Publish
+Files changed:
+- common/ss_handoff.py
+- common/ie_router.py
+- Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+Reason:
+1. Updated `extract_published_records_from_main_rows` (`common/ss_handoff.py`) and `sync_completed_ie_rows_to_main_sheet` (`common/ie_router.py`) so domains are sent to the SS sheet as soon as Curation (`SD`, `LD`, `Feed`, `Feed ID`) and Tracxn movements (`X`, `Y`, `Z`, `AA`) complete, even if CDP is still pending.
+2. Kept publishing gated in `sync_ss_completed_and_publish` (`Col AJ == "Ready to Pub"` AND SS `Col S == "Done"`) so domains are published only after all three (Curation, CDP, and SS) are complete.
+Related tests:
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+
+## [2026-12-14] SS Handoff Col N (Domain Profile ID) & Col P (tdpId)
+Files changed:
+- common/ss_handoff.py
+- common/ie_router.py
+- Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+Reason:
+1. Updated `build_ss_handoff_row` and `extract_published_records_from_main_rows` (`common/ss_handoff.py`) so `Col N` writes `domain_profile_id` instead of `feed_id`, and `Col P` writes `tdpId` extracted from `businessModelList[0].tdpId` during `fetch_tracxn_curation_types`.
+2. Passed `domain_profile_id` in `newly_published_records` and `pre_published_records` (`common/ie_router.py`).
+Related tests:
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+
+## [2026-12-14] Escalated & Reject Col W Workflows, Dynamic Managers, Sequential Curation->CDP Dispatch, and SS Ready-to-Pub Gate
+Files changed:
+- common/schema_constants.py
+- common/ie_router.py
+- common/ss_handoff.py
+- common/pipeline_engine.py
+- common/tracxn_client.py
+- Temp_Test/setup_ie_col_w_dropdown.py
+- Temp_Test/cleanup_cdp_before_curation.py
+- Temp_Test/ie_reject_email.gs
+- Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+- Temp_Test/test_feed_retry_and_cleanup.py
+- Temp_Test/test_or_publish_and_ie_sync.py
+- Temp_Test/verify_or_engine_audit.py
+Reason:
+1. Cleaned up 8 premature CDP assignments on Salanki Madhuri's IE sheet (`oritur.com`, `pslrating.co`, `bibleverserandomizer.org`, `ceoos.space`, `leipzlg.com`, `trakasllp.gr`, `capability.com.ph`, `falconeyeoverseasconsultancy.com`), updated Roster `L12:M12` (`20:3` -> `12:3`), cleared `Col AN` / restored `Col AL = "Yes"` on Main Console, and fixed stale `Col AK` values across Main Console rows (`R3..R315`) prior to code changes.
+2. Dynamically identified manager sheets from IE Roster `Col Q` (`Manager Mail`) matched against `Col B` (`Mail ID`) in `extract_manager_emails_from_roster_rows` (`common/ie_router.py`) and `Temp_Test/ie_reject_email.gs` (zero hardcoded emails).
+3. Added `"Escalated"` (Light Purple) to `Col W` dropdown on all 15 IE sheets and `"Reject"` (Soft Rose) strictly on dynamically identified manager sheets (`common/schema_constants.py`, `Temp_Test/setup_ie_col_w_dropdown.py`).
+4. Added `"Escalated"` routing in `sync_ie_clear_times` (`common/ie_router.py`): forwards escalated rows to the direct manager only when manager Roster `Col C` is `"In"` (bypassing the 20-domain cap and deduplicating active rows), stamps IE `Col F`, increments IE `Col M` (`+1 Completed`) and manager `Col L` (`+1 Assigned`), and updates Main `Col AM`/`AN`; updated `_count_pending_from_rows` so `"done"`, `"escalated"`, and `"reject"` do not block new batches.
+5. Created `Temp_Test/ie_reject_email.gs` installable `onEdit` trigger for immediate `"Reject"` notification emails using `Session.getActiveUser()`, dynamic Roster name lookup, deduplication, and `REJECT_CC_EMAILS` placeholder; updated `sync_ie_clear_times` and `common/pipeline_engine.py` guards so `"Rejected"` rows are stamped completed on manager sheets, marked `Col AJ = "Rejected"` with `Col AK:AN` cleared on Main Console, and treated as terminal.
+6. Enforced sequential `Curation -> Company Data Points` assignment in `dispatch_manual_curation_batches` (`common/ie_router.py`), `Col U -> "Yes (Manual)"` on Curation completion, and cleared stale `Col AK = "Both"` -> `"Company Data Points"` on automated curation success in `common/pipeline_engine.py`.
+7. Implemented `"Ready to Pub"` -> 5-minute SS `Col S == "Done"` Publish Gate: OR completion (`pipeline_engine.py`, `ie_router.py`) writes Tracxn data with `publish_eligible=False`, sets `Col AJ = "Ready to Pub"` (keeping Main `Col F` blank), and hands off via `common/ss_handoff.py`; `sync_ss_completed_and_publish` checks SS sheet (`OR`, `gid=1080813081`, `Col S == "Done"`) every 5 minutes inside `run_ie_clear_time_monitor` before publishing on Tracxn (`publish_eligible=True`), marking `Col AJ = "Published"`, and stamping Main `Col F`.
+8. Logged `PUT /data/funnel-action/move` `200 OK` response body in `TracxnClient._send_put` (`common/tracxn_client.py`) for TDP ID inspection while keeping `"YES"` return compatibility.
+Related tests:
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+Temp_Test/test_feed_retry_and_cleanup.py
+Temp_Test/test_or_publish_and_ie_sync.py
+Temp_Test/verify_or_engine_audit.py
+
 ## [2026-12-13] Always Overwrite SD/LD in CPT Write API
 Files changed:
 - common/cpt_extractor.py
