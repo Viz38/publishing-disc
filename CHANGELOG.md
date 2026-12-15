@@ -6,7 +6,7 @@ Files changed:
 - common/ss_handoff.py
 - Temp_Test/test_escalated_reject_seq_and_ss_gate.py
 Reason:
-Updated `push_published_domains_to_ss` in `common/ss_handoff.py` to retry `fetch_tracxn_curation_types` 3 times and, for any domain still missing `tdpId`, re-associate its Feed via `TracxnClient.associate_feed_to_company` to generate/capture `tdpId` before writing to the SS sheet.
+Updated `push_published_domains_to_ss` in `common/ss_handoff.py` to retry `fetch_tracxn_curation_types` 3 times and, for any domain still missing `tdpId`, ensure SD/LD are synced via `execute_cpt_write_api` and re-associate its Feed via `TracxnClient.associate_feed_to_company` to generate/capture `tdpId` before writing to the SS sheet.
 Related tests:
 Temp_Test/test_escalated_reject_seq_and_ss_gate.py
 

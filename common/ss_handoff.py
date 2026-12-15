@@ -595,6 +595,20 @@ async def push_published_domains_to_ss(
                         if isinstance(frow, (list, tuple)) and len(frow) >= 4:
                             feed_id = _clean(frow[3])
                     if dp_id and feed_id:
+                        sd_val = _clean(r.get("sd"))
+                        ld_val = _clean(r.get("ld"))
+                        if sd_val or ld_val:
+                            try:
+                                from common.cpt_extractor import execute_cpt_write_api
+                                await execute_cpt_write_api(
+                                    session,
+                                    dom_norm,
+                                    dp_id,
+                                    {"sd": sd_val, "ld": ld_val},
+                                    publish_eligible=False,
+                                )
+                            except Exception as sd_ld_exc:
+                                logger.warning(f"SS Handoff: SD/LD sync warning for '{dom_norm}': {sd_ld_exc}")
                         ok_assoc, tdp_assoc = await _tr_client.associate_feed_to_company(session, dp_id, feed_id)
                         if ok_assoc and tdp_assoc:
                             tdp_ids_by_domain[dom_norm] = tdp_assoc
