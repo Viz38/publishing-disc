@@ -80,21 +80,23 @@ def record_previous_day_mis(date_str: str | None = None) -> dict:
         if tc_status == "SUCCESS" or _col(r, 29):               # Col X == SUCCESS or Col AD raw data
             scraped_websites += 1
 
-        if _col(r, 37) or _col(r, 38):                       # Col AL / AM (SD/LD)
+        if _col(r, 34) or _col(r, 35):                       # Col AI / AJ (SD / LD)
             sd_ld += 1
-        if _col(r, 39) or _col(r, 40):                       # Col AN / AO (IF)
+        if _col(r, 36) or _col(r, 37):                       # Col AK / AL (IF Num / Name)
             industry_pred += 1
-        if _col(r, 44):                                      # Col AS (Feed)
+        if _col(r, 41):                                      # Col AP (Feed Prediction)
             feed_pred += 1
         _skip_vals = {"", "NOT FOUND", "MISMATCH", "NO_DATA", "PARKED_LLM"}
-        if _col(r, 55).upper() not in _skip_vals: company_name += 1
-        if _col(r, 56).upper() not in _skip_vals: fy_found += 1
-        if _col(r, 57).upper() not in _skip_vals: logo_found += 1
-        if _col(r, 58).upper() not in _skip_vals: address_found += 1
-        if _col(r, 59).upper() not in _skip_vals: social_found += 1
-        if _col(r, 60).upper() not in _skip_vals: contact_found += 1
-        if _col(r, 61).upper() == "PUBLISHED" or _col(r, 51).upper() in ("TRUE", "YES", "DONE"):
-            published += 1
+        if _col(r, 52).upper() not in _skip_vals: company_name += 1   # Col BA: Company Name
+        if _col(r, 53).upper() not in _skip_vals: fy_found += 1       # Col BB: FY
+        if _col(r, 54).upper() not in _skip_vals: logo_found += 1     # Col BC: Logo
+        if _col(r, 55).upper() not in _skip_vals: address_found += 1  # Col BD: Address
+        if _col(r, 56).upper() not in _skip_vals or _col(r, 57).upper() not in _skip_vals:
+            social_found += 1                                          # Col BE/BF: Linkedin / Social Media
+        if _col(r, 58).upper() not in _skip_vals or _col(r, 59).upper() not in _skip_vals:
+            contact_found += 1                                         # Col BG/BH: Email / Phone
+        if _col(r, 60).upper() in ("PUBLISHED", "ALREADY_PUBLISHED") or _col(r, 49).upper() in ("TRUE", "YES", "DONE"):
+            published += 1                                             # Col BI / Col AX
 
     row_payload = [
         target_date,
@@ -266,23 +268,22 @@ def sync_data_points_mis(date_str: str | None = None) -> dict:
     for r in ops_ws.get_all_values()[2:]:
         if not _col(r, 0):
             continue
-        pub = _col(r, 61).upper() == "PUBLISHED" or _col(r, 51).upper() in ("TRUE", "YES", "DONE")
+        pub = _col(r, 60).upper() in ("PUBLISHED", "ALREADY_PUBLISHED") or _col(r, 49).upper() in ("TRUE", "YES", "DONE")
         if not pub:
             continue
         auto_counts[0] += 1
-        if _col(r, 55): auto_counts[1] += 1  # Col BD: Company Name
-        if _col(r, 57): auto_counts[2] += 1  # Col BF: Logo
-        if _col(r, 56): auto_counts[3] += 1  # Col BE: FY
-        if _col(r, 58): auto_counts[4] += 1  # Col BG: HQ Location
-        sm = _col(r, 59).lower()            # Col BH: Social Media
-        if "linkedin" in sm:
+        if _col(r, 52): auto_counts[1] += 1  # Col BA: Company Name
+        if _col(r, 54): auto_counts[2] += 1  # Col BC: Logo
+        if _col(r, 53): auto_counts[3] += 1  # Col BB: FY
+        if _col(r, 55): auto_counts[4] += 1  # Col BD: Address / HQ Location
+        if _col(r, 56) or "linkedin" in _col(r, 57).lower():  # Col BE/BF: Linkedin
             auto_counts[5] += 1
+        sm = _col(r, 57).lower()            # Col BF: Social Media
         if any(k in sm for k in ("facebook", "twitter", "x.com", "instagram", "youtube")):
             auto_counts[6] += 1
-        ct = _col(r, 60)                    # Col BI: Contact Details
-        if "@" in ct:
+        if _col(r, 58) or "@" in _col(r, 59):  # Col BG: Email
             auto_counts[7] += 1
-        if any(ch.isdigit() for ch in ct):
+        if _col(r, 59) or any(ch.isdigit() for ch in _col(r, 58)):  # Col BH: Phone
             auto_counts[8] += 1
 
     # 2. Manual counts from IE - Assignment History (gid=94668863) for target_dmy
@@ -469,7 +470,7 @@ def sync_processing_payload_mis(date_str: str | None = None) -> dict:
             s = _ensure(key)
             s[0] += 1  # Processed
 
-            pub = _col(r, 61).upper() == "PUBLISHED" or _col(r, 51).upper() in ("TRUE", "YES", "DONE")
+            pub = _col(r, 60).upper() in ("PUBLISHED", "ALREADY_PUBLISHED") or _col(r, 49).upper() in ("TRUE", "YES", "DONE")
             if pub:
                 s[8] += 1  # Published
                 s[14] += 1  # Others (default until Type A1/A2/B/C is resolved)
@@ -479,7 +480,7 @@ def sync_processing_payload_mis(date_str: str | None = None) -> dict:
             if not col_u:
                 # Pending Backlog: picked from payload but not processed within time
                 continue
-            if_val = (_col(r, 37) + " " + _col(r, 38)).upper()
+            if_val = (_col(r, 36) + " " + _col(r, 37)).upper()
             if col_u == "NOT WORKING":
                 s[2] += 1
             elif col_u == "PARKED":

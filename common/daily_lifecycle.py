@@ -254,14 +254,14 @@ def snapshot_sheet_before_clear(
     cache_map = load_cache_map(cache=local_cache, base_dir=base_dir)
     rows = _read_rows_for_snapshot(base_dir, sync_gc=sync_gc, sheet_id=sheet_id, sheet_name=sheet_name)
     if not rows and cache_map:
-        rows = [[dom] + [""] * 56 for dom in cache_map.keys()]
+        rows = [[dom] + [""] * 66 for dom in cache_map.keys()]
 
     # If rows has fewer items than cache_map, synthesize any missing domains from cache_map into rows
     if cache_map and len(rows) < len(cache_map):
         existing_doms = {str(r[0]).strip().lower() for r in rows if r and str(r[0] or "").strip()}
         for dom in cache_map.keys():
             if dom.strip().lower() not in existing_doms:
-                rows.append([dom] + [""] * 56)
+                rows.append([dom] + [""] * 66)
 
     eligible_recs = extract_eligible_domain_records(rows, cache_map=cache_map)
     gemini_ran_count = count_gemini_ran_from_rows_and_cache(rows, cache_map=cache_map)

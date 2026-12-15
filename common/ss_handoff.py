@@ -321,14 +321,54 @@ def extract_curation_type_from_api_record(
     return ""
 
 
+def extract_bm_sf_from_api_record(api_record: Dict[str, Any]) -> Tuple[str, str, str]:
+    """
+    Extracts `(bm_names_csv, sf_yes_csv, tdp_id)` from a Tracxn `/api/2.2/domains` company record.
+    - `bm_names_csv`: deduplicated `businessModelList[].name` entries joined by `, `
+    - `sf_yes_csv`: deduplicated `specialFlagList` / `specialFlagListInternal` names where value == 'YES'
+    - `tdp_id`: first non-empty `bm['tdpId']` from `businessModelList`
+    """
+    if not isinstance(api_record, dict):
+        return "", "", ""
+
+    bm_names: List[str] = []
+    seen_bm = set()
+    tdp_id = ""
+    for bm in (api_record.get("businessModelList") or []):
+        if not isinstance(bm, dict):
+            continue
+        bname = _clean(bm.get("name"))
+        if bname and bname.lower() not in seen_bm:
+            seen_bm.add(bname.lower())
+            bm_names.append(bname)
+        if not tdp_id and _clean(bm.get("tdpId")):
+            tdp_id = _clean(bm.get("tdpId"))
+
+    sf_names: List[str] = []
+    seen_sf = set()
+    for sf_key in ("specialFlagList", "specialFlagListInternal"):
+        for sf in (api_record.get(sf_key) or []):
+            if not isinstance(sf, dict):
+                continue
+            fname = _clean(sf.get("name"))
+            val = _clean(sf.get("value")).upper()
+            if fname and val == "YES" and fname.lower() not in seen_sf:
+                seen_sf.add(fname.lower())
+                sf_names.append(fname)
+
+    return ", ".join(bm_names), ", ".join(sf_names), tdp_id
+
+
 async def fetch_tracxn_curation_types(
     session: Optional[aiohttp.ClientSession],
     domains_with_feeds: List[Tuple[str, str, str]],
     token: str = "",
     tdp_out: Optional[Dict[str, str]] = None,
+    bm_sf_out: Optional[Dict[str, Tuple[str, str]]] = None,
 ) -> Dict[str, str]:
     """
     Batch-query Tracxn `/api/2.2/domains` for `curationType` (`Type A/B/C`),
+    optionally populating `tdp_out` and `bm_sf_out`,
     falling back to `industry_funnel_map.ALL_FUNNEL_ROWS` for any unmatched feed.
     """
     out: Dict[str, str] = {}
@@ -348,7 +388,7 @@ async def fetch_tracxn_curation_types(
         headers = {
             "accessToken": tok,
             "Content-Type": "application/json",
-            "X-Request-Source": "vishnu.bhagirathan@tracxn.com | Python | SS Handoff | OR Engine",
+            "X-Request-Source": "vishnu.bhagirathan@tracxn.com | Python | SS Handoff | Operations Engine",
         }
         for i in range(0, len(unique_domains), 50):
             batch = unique_domains[i:i + 50]
@@ -368,13 +408,11 @@ async def fetch_tracxn_curation_types(
                             ct = extract_curation_type_from_api_record(rec, feed_id=fid, feed_name=fname)
                             if dom and ct:
                                 out[dom] = ct
-                            if tdp_out is not None and dom and dom not in tdp_out:
-                                bm_list = rec.get("businessModelList") or []
-                                if isinstance(bm_list, list):
-                                    for bm in bm_list:
-                                        if isinstance(bm, dict) and _clean(bm.get("tdpId")):
-                                            tdp_out[dom] = _clean(bm.get("tdpId"))
-                                            break
+                            bm_str, sf_str, rec_tdp = extract_bm_sf_from_api_record(rec)
+                            if tdp_out is not None and dom and dom not in tdp_out and rec_tdp:
+                                tdp_out[dom] = rec_tdp
+                            if bm_sf_out is not None and dom and dom not in bm_sf_out:
+                                bm_sf_out[dom] = (bm_str, sf_str)
             except Exception as exc:
                 logger.warning(f"SS Handoff: Tracxn API curationType lookup failed: {exc}")
 
@@ -446,7 +484,7 @@ def build_ss_handoff_row(
     norm_ctype = _normalize_curation_type(curation_type or rec.get("curation_type"))
     return [
         shared_ts,                              # A: Shared to SS Timestamp
-        "",                                     # B: SS Closure at
+        _clean(rec.get("ss_closure_at")),       # B: SS Closure at
         _clean(rec.get("domain")),              # C: Domain
         _clean(rec.get("domain_profile_id")),   # D: Domain Profile ID
         norm_ctype,                             # E: Curation Type
@@ -454,9 +492,9 @@ def build_ss_handoff_row(
         _clean(rec.get("ld")),                  # G: LD
         _clean(rec.get("feed")),                # H: Feed
         _clean(rec.get("tdp_id")),              # I: TDP ID
-        "",                                     # J: BM
-        "",                                     # K: SF
-        "",                                     # L: SS Status
+        _clean(rec.get("bm")),                  # J: BM
+        _clean(rec.get("sf")),                  # K: SF
+        _clean(rec.get("ss_status")),           # L: SS Status
     ]
 
 
@@ -533,9 +571,12 @@ async def push_published_domains_to_ss(
             session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False))
             close_session = True
         tdp_ids_by_domain: Dict[str, str] = {}
+        bm_sf_by_domain: Dict[str, Tuple[str, str]] = {}
         try:
             dom_feeds = [(_clean(r.get("domain")), _clean(r.get("feed_id")), _clean(r.get("feed"))) for r in pending]
-            curation_types = await fetch_tracxn_curation_types(session, dom_feeds, token=token, tdp_out=tdp_ids_by_domain)
+            curation_types = await fetch_tracxn_curation_types(
+                session, dom_feeds, token=token, tdp_out=tdp_ids_by_domain, bm_sf_out=bm_sf_by_domain
+            )
         finally:
             if close_session:
                 await session.close()
@@ -545,10 +586,16 @@ async def push_published_domains_to_ss(
         for rec in pending:
             dom_norm = _norm_domain(_clean(rec.get("domain")))
             ctype = _clean(rec.get("curation_type")) or curation_types.get(dom_norm, "")
-            rec_with_tdp = dict(rec)
-            if not _clean(rec_with_tdp.get("tdp_id")) and tdp_ids_by_domain.get(dom_norm):
-                rec_with_tdp["tdp_id"] = tdp_ids_by_domain[dom_norm]
-            rows_to_append.append(build_ss_handoff_row(rec_with_tdp, {}, ctype, shared_ts))
+            rec_with_meta = dict(rec)
+            if not _clean(rec_with_meta.get("tdp_id")) and tdp_ids_by_domain.get(dom_norm):
+                rec_with_meta["tdp_id"] = tdp_ids_by_domain[dom_norm]
+            if rec_with_meta.get("auto_bm_sf") and dom_norm in bm_sf_by_domain:
+                api_bm, api_sf = bm_sf_by_domain[dom_norm]
+                if not _clean(rec_with_meta.get("bm")) and api_bm:
+                    rec_with_meta["bm"] = api_bm
+                if not _clean(rec_with_meta.get("sf")) and api_sf:
+                    rec_with_meta["sf"] = api_sf
+            rows_to_append.append(build_ss_handoff_row(rec_with_meta, {}, ctype, shared_ts))
 
         if rows_to_append:
             await ws.append_rows(rows_to_append, value_input_option="USER_ENTERED")

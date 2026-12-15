@@ -205,7 +205,7 @@ class TracxnDomainIngestor:
 
         return {"total_coverage": total_coverage, "items": results[:max_results]}
 
-    def parse_company_to_57col(
+    def parse_company_to_67col(
         self,
         company: Dict[str, Any],
         funnel_name: str,
@@ -217,92 +217,22 @@ class TracxnDomainIngestor:
         payload_str: str,
         added_time_str: str
     ) -> List[Any]:
-        row = [""] * 57
+        from common.schema_constants import build_op_company_row
 
-        domain = company.get("domain", "")
-        row[0] = domain
-        row[1] = funnel_name
-        row[2] = funnel_id
-        row[3] = filter_group_name
-        row[4] = filter_group_id
-        row[5] = filter_name
-        row[6] = filter_id
-        row[7] = payload_str
-        row[8] = company.get("tracxnUrl", "") or f"https://tracxn.com/d/companies/{company.get('id', '')}"
-        row[9] = company.get("domainStatus", "")
-        row[10] = company.get("domainProfileId", "") or company.get("id", "")
-        row[11] = company.get("globalPublishedStatus", "")
-
-        # Published date
-        pub_date = company.get("companyPublishDate") or {}
-        if pub_date and isinstance(pub_date, dict) and "year" in pub_date:
-            try:
-                d = datetime.date(pub_date["year"], pub_date.get("month", 1), pub_date.get("day", 1))
-                row[12] = d.strftime("%d/%b/%Y")
-            except Exception:
-                row[12] = ""
-
-        # Hashtags
-        kws = company.get("keywords", {}) or {}
-        hash_tags = kws.get("hashTags", [])
-        row[13] = ", ".join(hash_tags) if isinstance(hash_tags, list) else str(hash_tags or "-")
-
-        # PS2 Variable and Score
-        ps_list = company.get("publishabilityScoreList", []) or []
-        if ps_list and isinstance(ps_list, list) and len(ps_list) > 0:
-            vars_list = ps_list[0].get("variables", []) or []
-            if vars_list and len(vars_list) > 0:
-                row[14] = vars_list[0].get("source", {}).get("variableName", "")
-                row[15] = str(vars_list[0].get("score", ""))
-
-        # Tracxn Platform (Descriptions + Titles + Headings)
-        wk = company.get("websiteKeywords", {}).get("homePage", {}) or {}
-        head = wk.get("head", {}) or {}
-        body = wk.get("body", {}) or {}
-
-        title = head.get("title", {}).get("currentValue", "")
-        h1_list = body.get("h1", {}).get("value", []) or []
-        h2_list = body.get("h2", {}).get("value", []) or []
-        desc_list = head.get("description", {}).get("value", []) or []
-
-        desc_info = (
-            f"Title :- {title}\n"
-            f"Heading 1 :- {', '.join(h1_list) if isinstance(h1_list, list) else str(h1_list)}\n"
-            f"Heading 2 :- {', '.join(h2_list) if isinstance(h2_list, list) else str(h2_list)}\n"
-            f"Description :- {', '.join(desc_list) if isinstance(desc_list, list) else str(desc_list)}"
+        return build_op_company_row(
+            company=company,
+            funnel_name=funnel_name,
+            funnel_id=funnel_id,
+            filter_group_name=filter_group_name,
+            filter_group_id=filter_group_id,
+            filter_name=filter_name,
+            filter_id=filter_id,
+            payload_str=payload_str,
+            added_time_str=added_time_str,
+            default_crawling_status="",
         )
-        row[16] = desc_info
 
-        # Col 18 (R): Database Added Time
-        row[17] = added_time_str
-
-        # Check if hashtags contain bu_llm_sr_incorrectprediction
-        raw_tags = []
-        if isinstance(hash_tags, list):
-            raw_tags.extend(str(t).strip().lower() for t in hash_tags)
-        elif isinstance(hash_tags, str):
-            raw_tags.extend(t.strip().lower() for t in hash_tags.split(","))
-        c_ht = company.get("hashTags", [])
-        if isinstance(c_ht, list):
-            raw_tags.extend(str(t).strip().lower() for t in c_ht)
-        elif isinstance(c_ht, str):
-            raw_tags.extend(t.strip().lower() for t in c_ht.split(","))
-
-        if any("bu_llm_sr_incorrectprediction" in t for t in raw_tags):
-            detailed_desc = str(company.get("detailedDescription") or "").strip()
-            if detailed_desc and len(detailed_desc) > 10:
-                ld_summary = detailed_desc if detailed_desc.startswith("Domain URL :") else f"Domain URL : {domain}\n\nCompany Description: \n{detailed_desc}"
-                row[20] = "DONE"
-                row[21] = ""
-                row[23] = "SUCCESS"
-                row[29] = "Raw Data Appended - csv only"
-                row[34] = "SUCCESS"
-                row[35] = ld_summary
-            # If detailedDescription is absent/empty, do NOT bypass scraping/summarization!
-            # Domain proceeds through normal flow (live scraping via TC/Waterfall + NIM 70B summarization).
-
-        # Cols 19-57 remain empty strings for downstream processing (unless bypassed above)
-        return row
+    parse_company_to_57col = parse_company_to_67col
 
     def repopulate_clean_domains(
         self,
@@ -520,7 +450,7 @@ class TracxnDomainIngestor:
             if last_row > 2:
                 try:
                     logger.info(f"[{s_name}] Clearing old data from Row 3 to Row {last_row}...")
-                    retry_call(lambda: db_ws.batch_clear([f"A3:BE{last_row}"]), max_retries=3, delay=2)
+                    retry_call(lambda: db_ws.batch_clear([f"A3:BO{last_row}"]), max_retries=3, delay=2)
                     logger.info(f"[{s_name}] Database cleared successfully.")
                 except Exception as ce:
                     logger.critical(f"[{s_name}] 🚨 Database clear failed ({ce})! Sheet appears read-only/too large. Switching to CSV-only mode.")
@@ -784,10 +714,10 @@ class TracxnDomainIngestor:
 
             if not use_csv_only:
                 try:
-                    # Ensure row capacity
+                    # Ensure row & 67-col Operations capacity
                     target_needed_rows = total_new + 10
-                    if db_ws.row_count < target_needed_rows:
-                        retry_call(lambda: db_ws.resize(rows=target_needed_rows, cols=57), max_retries=3, delay=2)
+                    if db_ws.row_count < target_needed_rows or getattr(db_ws, "col_count", 67) < 67:
+                        retry_call(lambda: db_ws.resize(rows=max(db_ws.row_count, target_needed_rows), cols=max(getattr(db_ws, "col_count", 67), 67)), max_retries=3, delay=2)
 
                     # Push in chunks of 500
                     CHUNK_SIZE = 500
@@ -795,7 +725,7 @@ class TracxnDomainIngestor:
                         chunk = new_rows_57[start_idx : start_idx + CHUNK_SIZE]
                         write_start_row = 3 + start_idx
                         write_end_row = write_start_row + len(chunk) - 1
-                        target_range = f"A{write_start_row}:BE{write_end_row}"
+                        target_range = f"A{write_start_row}:BO{write_end_row}"
                         logger.info(f"[{s_name}] Writing chunk {target_range} ({len(chunk)} rows)...")
                         retry_call(lambda: db_ws.update(range_name=target_range, values=chunk), max_retries=3, delay=2)
                         time.sleep(1.5)

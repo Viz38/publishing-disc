@@ -54,6 +54,7 @@ from common import (
     bulk_sync_cache_to_sheet,
     clean_tc_markdown,
 )
+from common.key_manager import get_combined_nim_keys_from_env, get_fleet_sheet_count
 from common.website_classifier import classify_website, TERMINAL_SKIP_STATUSES
 from common.cdp_integration import classify_manual_team_with_reason, is_cdp_ready_for_publish, publish_cdp_to_tracxn_async, run_cdp_for_domain_async
 from common.schema_constants import is_p0_payload
@@ -211,7 +212,8 @@ def configure_engine(sheet_num: int = 1, sheet_dir: str = None, sheet_id: str = 
     host_env = "MAX_WORKERS_5080" if sheet_num <= 2 else "MAX_WORKERS_5321"
     MAX_WORKERS = int(os.getenv(f"MAX_WORKERS_SHEET{sheet_num}", os.getenv(host_env, getattr(settings, "MAX_WORKERS", 10))))
 
-    nim_source = settings.NIM_API_KEYS if (settings and getattr(settings, "NIM_API_KEYS", None)) else None
+    _STAGE_NIM_ROTATORS.clear()
+    nim_source = settings.NIM_API_KEYS if (settings and getattr(settings, "NIM_API_KEYS", None)) else get_combined_nim_keys_from_env()
     NIM_HARDCODED_KEYS = get_sharded_nim_keys(sheet_num, total_sheets=4, keys=nim_source)
     NIM_KEY_MANAGER = NIMKeyManager(list(NIM_HARDCODED_KEYS))
     TOKEN_ROTATOR = NIM_KEY_MANAGER
@@ -1097,6 +1099,11 @@ def _get_stage_nim_rotator(env_var: str, fallback: Optional[NIMKeyManager]) -> O
     if raw:
         keys = [k.strip() for k in raw.split(",") if k.strip()]
         if keys:
+            eff_total = get_fleet_sheet_count()
+            if eff_total > 1 and CURRENT_SHEET_NUM and 1 <= CURRENT_SHEET_NUM <= eff_total:
+                sharded = get_sharded_nim_keys(CURRENT_SHEET_NUM, total_sheets=eff_total, keys=keys)
+                if sharded:
+                    keys = sharded
             mgr = NIMKeyManager(keys)
             _STAGE_NIM_ROTATORS[env_var] = mgr
             return mgr
@@ -5949,7 +5956,7 @@ async def Integrated_Extract_domains(
         expected_cols = 7
     else:
         target_start_col = 18
-        expected_cols = 47
+        expected_cols = OP_SCHEMA_COL_COUNT - 17  # Cols 18..67 (R..BO) = 50 columns
 
     sheet_write_queue = asyncio.Queue(maxsize=2000)
 
@@ -6140,11 +6147,11 @@ async def Integrated_Extract_domains(
             tc_status = safe_str(r[23]).strip().upper() if len(r) > 23 else ""
             tc_s3_md = safe_str(r[26]).strip() if len(r) > 26 else ""
             raw_scraped = safe_str(r[29]).strip() if len(r) > 29 else ""
-            nim_txt = safe_str(r[35]).strip() if len(r) > 35 else ""
-            nim_st = safe_str(r[34]).strip().upper() if len(r) > 34 else ""
+            sd_txt = safe_str(r[OP_IDX_SD]).strip() if len(r) > OP_IDX_SD else ""
+            ld_txt = safe_str(r[OP_IDX_LD]).strip() if len(r) > OP_IDX_LD else ""
 
-            # Tier 0: Valid existing NIM summary ready for Gemini/Tracxn
-            if len(nim_txt) > 20 and nim_st == "SUCCESS" and not nim_txt.startswith("http"):
+            # Tier 0: Valid existing SD + LD summary ready for Gemini/Tracxn
+            if is_valid_sd_ld(sd_txt, ld_txt):
                 presummarized_items.append((idx, r))
             # Tier 1: Truly pre-scraped with usable raw content OR TC succeeded with S3 markdown link ready for NIM
             elif (
@@ -6464,10 +6471,11 @@ async def Integrated_Extract_domains(
                             if final_write_data:
                                 try:
                                     updated_row = list(downstream_row[:17]) + list(final_write_data)
-                                    # Operations 55-col offsets inside final_write_data (R=0 .. BC=37):
-                                    # AZ (CF->IF) = 34, BA (IF->PF) = 35, BB (Hashtags) = 36, BC (Eligible CPT) = 37
-                                    cf_st = str(final_write_data[34]).strip().upper() if len(final_write_data) > 34 else ""
-                                    if_pf_st = str(final_write_data[35]).strip().upper() if len(final_write_data) > 35 else ""
+                                    # Operations 67-col offsets inside final_write_data (R=0 .. BO=49):
+                                    cf_off = OP_IDX_CF_IF_STATUS - 17
+                                    pf_off = OP_IDX_IF_PF_STATUS - 17
+                                    cf_st = str(final_write_data[cf_off]).strip().upper() if len(final_write_data) > cf_off else ""
+                                    if_pf_st = str(final_write_data[pf_off]).strip().upper() if len(final_write_data) > pf_off else ""
                                     already_resolved = (
                                         is_row_tracxn_movement_completed(updated_row) or
                                         (cf_st == "DONE" and if_pf_st == "DONE") or
@@ -6479,7 +6487,12 @@ async def Integrated_Extract_domains(
                                             SHEET_ID, EXTRACTING_SHEET_NAME, write_to_sheet=False
                                         )
                                         if rev_res and not isinstance(rev_res, Exception):
-                                            final_write_data = rev_res
+                                            # Preserve tail columns (BA..BO: CDP / Published / SS Handoff / Manual) beyond slice [:len(rev_res)]
+                                            merged_write = list(final_write_data)
+                                            if len(merged_write) < len(rev_res):
+                                                merged_write.extend([""] * (len(rev_res) - len(merged_write)))
+                                            merged_write[:len(rev_res)] = rev_res
+                                            final_write_data = merged_write
                                 except Exception as rev_err:
                                     logging.warning(f"Domain real-time review warning for {domain}: {rev_err}")
 
@@ -6500,8 +6513,10 @@ async def Integrated_Extract_domains(
 
                             # Live telemetry counter update for resolved domains
                             if final_write_data:
-                                feed_val = final_write_data[27] if len(final_write_data) > 27 else ""
-                                if_val = final_write_data[22] if len(final_write_data) > 22 else ""
+                                feed_off = OP_IDX_FEED_NUM - 17
+                                if_off = OP_IDX_IF_NUM - 17
+                                feed_val = final_write_data[feed_off] if len(final_write_data) > feed_off else ""
+                                if_val = final_write_data[if_off] if len(final_write_data) > if_off else ""
                                 if str(feed_val).strip() or str(if_val).strip():
                                     had_gem_at_start = bool((len(row) > OP_IDX_IF_NUM and safe_str(row[OP_IDX_IF_NUM]).strip()) or (len(row) > OP_IDX_FEED_NUM and safe_str(row[OP_IDX_FEED_NUM]).strip()))
                                     if not had_gem_at_start:
@@ -7650,12 +7665,20 @@ async def _run_pipeline_core(start_row: int = None, mode: str = None, sheet_id: 
                 if tc_st != "SUCCESS" and not raw_d:
                     continue
 
-                nim_st = safe_str(r[34]).strip().upper()
-                nim_sum = safe_str(r[35]).strip()
-                gemini_feed = safe_str(r[43]).strip()
-                write_st = safe_str(r[49]).strip().upper()
+                sd_val = safe_str(r[OP_IDX_SD]).strip() if len(r) > OP_IDX_SD else ""
+                ld_val = safe_str(r[OP_IDX_LD]).strip() if len(r) > OP_IDX_LD else ""
+                gemini_feed = safe_str(r[OP_IDX_FEED_NUM]).strip() if len(r) > OP_IDX_FEED_NUM else ""
+                write_st = safe_str(r[OP_IDX_CF_IF_STATUS]).strip().upper() if len(r) > OP_IDX_CF_IF_STATUS else ""
 
-                if nim_st == "FAILED" or len(nim_sum) <= 10 or not gemini_feed or gemini_feed in ("FAILED", "ERROR") or write_st in ("FALSE", "ERROR", "") or is_row_hashtags_missing(r):
+                if (
+                    sd_val.upper() == "FAILED"
+                    or not is_valid_sd_ld(sd_val, ld_val)
+                    or not gemini_feed
+                    or gemini_feed in ("FAILED", "ERROR")
+                    or write_st in ("FALSE", "ERROR", "")
+                    or not is_row_tracxn_movement_completed(r)
+                    or is_row_hashtags_missing(r)
+                ):
                     failed_candidates += 1
 
             if failed_candidates == 0:
@@ -7690,12 +7713,18 @@ async def _run_pipeline_core(start_row: int = None, mode: str = None, sheet_id: 
             fin_tc_failed = sum(1 for r in pf_final if len(r) > 23 and safe_str(r[23]).strip().upper() == "FAILED")
             fin_tc = min(len(pf_final), fin_tc_scraped + fin_tc_failed)
 
-            fin_nim_succ = sum(1 for r in pf_final if len(r) > 34 and safe_str(r[34]).strip().upper() == "SUCCESS")
-            fin_nim_nocontent = sum(1 for r in pf_final if len(r) > 34 and safe_str(r[34]).strip().upper() in ("NO_CONTENT", "FAILED_NO_CONTENT"))
+            fin_nim_succ = sum(
+                1 for r in pf_final
+                if len(r) > OP_IDX_LD and is_valid_sd_ld(safe_str(r[OP_IDX_SD]), safe_str(r[OP_IDX_LD]))
+            )
+            fin_nim_nocontent = sum(
+                1 for r in pf_final
+                if len(r) > OP_IDX_SD and safe_str(r[OP_IDX_SD]).strip().upper() in ("NO_CONTENT", "FAILED_NO_CONTENT")
+            )
             fin_nim = min(fin_tc_scraped, fin_nim_succ + fin_nim_nocontent)
 
-            fin_gem_if = sum(1 for r in pf_final if len(r) > 37 and safe_str(r[37]).strip())
-            fin_gem_feed = sum(1 for r in pf_final if len(r) > 43 and safe_str(r[43]).strip())
+            fin_gem_if = sum(1 for r in pf_final if len(r) > OP_IDX_IF_NUM and safe_str(r[OP_IDX_IF_NUM]).strip())
+            fin_gem_feed = sum(1 for r in pf_final if len(r) > OP_IDX_FEED_NUM and safe_str(r[OP_IDX_FEED_NUM]).strip())
             fin_gem = min(fin_nim_succ, max(fin_gem_if, fin_gem_feed))
 
             fin_tracxn = min(fin_gem, sum(1 for r in pf_final if is_row_fully_completed(r)))

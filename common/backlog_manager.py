@@ -156,20 +156,20 @@ class BacklogManager:
                 continue
 
             seen.add(norm_d)
-            clean_57 = list(row[:17]) + [""] * 40
+            clean_67 = list(row[:17]) + [""] * 50
             tc_job_id = row[IDX_TC_JOB_ID].strip()
             if tc_job_id:
-                clean_57[IDX_TC_JOB_ID] = tc_job_id
+                clean_67[IDX_TC_JOB_ID] = tc_job_id
             if tc_s == "SUCCESS" or raw_content:
-                clean_57[IDX_TC_STATUS] = "SUCCESS"
+                clean_67[IDX_TC_STATUS] = "SUCCESS"
             if raw_content:
-                clean_57[IDX_RAW_DATA] = "Raw Data Appended - csv only"
+                clean_67[IDX_RAW_DATA] = "Raw Data Appended - csv only"
 
             item = {
                 "domain": dom,
                 "raw_content": raw_content[:49500] if raw_content else "",
                 "tc_job_id": tc_job_id,
-                "row_57": clean_57,
+                "row_57": clean_67,
             }
             if tc_s == "SUCCESS" or raw_content:
                 scraped_pending.append(item)
@@ -183,11 +183,11 @@ class BacklogManager:
     def _build_57_row_from_item(self, item: Dict[str, Any], cache: Any = None) -> List[str]:
         base = item.get("row_57")
         if isinstance(base, list) and len(base) >= 17:
-            row = [str(x) if x is not None else "" for x in base[:57]]
-            if len(row) < 57:
-                row.extend([""] * (57 - len(row)))
+            row = [str(x) if x is not None else "" for x in base[:67]]
+            if len(row) < 67:
+                row.extend([""] * (67 - len(row)))
         else:
-            row = [""] * 57
+            row = [""] * 67
 
         domain = str(item.get("domain", "") or row[0]).strip()
         raw_data = str(item.get("raw_content", "") or "").strip()
@@ -265,15 +265,15 @@ class BacklogManager:
             if append_rows:
                 start_row = last_row + 1
                 end_row = start_row + len(append_rows) - 1
-                if getattr(worksheet, "row_count", 0) < end_row + 5:
-                    worksheet.resize(rows=end_row + 10, cols=57)
+                if getattr(worksheet, "row_count", 0) < end_row + 5 or getattr(worksheet, "col_count", 67) < 67:
+                    worksheet.resize(rows=max(getattr(worksheet, "row_count", 0), end_row + 10), cols=max(getattr(worksheet, "col_count", 67), 67))
                 CHUNK = 500
                 for idx in range(0, len(append_rows), CHUNK):
                     chunk = append_rows[idx : idx + CHUNK]
                     cs = start_row + idx
                     ce = cs + len(chunk) - 1
-                    worksheet.update(range_name=f"A{cs}:BE{ce}", values=chunk)
-                logger.info(f"Appended {len(append_rows)} 57-col carry-over backlog domains to {sheet_name} at row {start_row}")
+                    worksheet.update(range_name=f"A{cs}:BO{ce}", values=chunk)
+                logger.info(f"Appended {len(append_rows)} 67-col carry-over backlog domains to {sheet_name} at row {start_row}")
 
             self.clear_injected(items_to_inject)
             return len(append_rows)

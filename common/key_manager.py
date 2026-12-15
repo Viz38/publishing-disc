@@ -831,6 +831,26 @@ class NIMKeyManager:
         return cls(keys=sharded)
 
 
+def get_combined_nim_keys_from_env() -> List[str]:
+    """
+    Collects deduplicated NIM keys across `NIM_API_KEYS` and Operations stage-specific pools
+    (`NIM_SD_LD_API_KEYS`, `NIM_IF_API_KEYS`, `NIM_FEED_API_KEYS`, `NIM_FEED_GENERATION_API_KEYS`).
+    """
+    env_vars = (
+        "NIM_API_KEYS",
+        "NIM_SD_LD_API_KEYS",
+        "NIM_IF_API_KEYS",
+        "NIM_FEED_API_KEYS",
+        "NIM_FEED_GENERATION_API_KEYS",
+    )
+    return list(dict.fromkeys(
+        k.strip()
+        for env_name in env_vars
+        for k in os.getenv(env_name, "").split(",")
+        if k.strip()
+    ))
+
+
 def get_fleet_sheet_count() -> int:
     """Returns configured number of active fleet sheets from FLEET_SHEETS env (default 4, clamped 1..4)."""
     raw = os.getenv("FLEET_SHEETS", "").strip()

@@ -28,6 +28,11 @@ from common.domain_filter_validator import is_domain_leaked, batch_validate_doma
 from common.daily_lifecycle import get_effective_budget, classify_filter_category
 from common.local_cache import get_now_ist
 from common.dynamic_domain_fetcher import DynamicDomainFetcher
+from common.schema_constants import (
+    OP_TOTAL_SCHEMA_COLUMNS,
+    build_op_company_row,
+    sanitize_precrawl_row_to_op,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("AdvancePreCrawl")
@@ -82,7 +87,7 @@ def retry_call(fn, max_retries=10, delay=5):
             time.sleep(sleep_time)
             delay = min(delay * 2, 60)
 
-def parse_company_to_57col(
+def parse_company_to_67col(
     company: Dict[str, Any],
     filter_group_name: str,
     filter_group_id: str,
@@ -93,83 +98,21 @@ def parse_company_to_57col(
     funnel_id: str,
     added_time_str: str
 ) -> List[str]:
-    row = ["" for _ in range(57)]
-    row[0] = company.get("domain", "")
-    row[1] = funnel_name
-    row[2] = funnel_id
-    row[3] = filter_group_name
-    row[4] = filter_group_id
-    row[5] = filter_name
-    row[6] = filter_id
-    row[7] = payload_str
-    row[8] = company.get("tracxnUrl", "") or f"https://tracxn.com/d/companies/{company.get('id', '')}"
-    row[9] = str(company.get("domainStatus", ""))
-    row[10] = str(company.get("domainProfileId", "") or company.get("id", ""))
-    row[11] = str(company.get("globalPublishedStatus", ""))
-
-    pub_date = company.get("companyPublishDate") or {}
-    if pub_date and isinstance(pub_date, dict) and "year" in pub_date:
-        try:
-            d = datetime.date(pub_date["year"], pub_date.get("month", 1), pub_date.get("day", 1))
-            row[12] = d.strftime("%d/%b/%Y")
-        except Exception:
-            row[12] = ""
-
-    kws = company.get("keywords", {}) or {}
-    hash_tags = kws.get("hashTags", [])
-    row[13] = ", ".join(hash_tags) if isinstance(hash_tags, list) else str(hash_tags or "-")
-
-    ps_list = company.get("publishabilityScoreList", []) or []
-    if ps_list and isinstance(ps_list, list) and len(ps_list) > 0:
-        vars_list = ps_list[0].get("variables", []) or []
-        if vars_list and len(vars_list) > 0:
-            row[14] = vars_list[0].get("source", {}).get("variableName", "")
-            row[15] = str(vars_list[0].get("score", ""))
-
-    wk = company.get("websiteKeywords", {}).get("homePage", {}) or {}
-    head = wk.get("head", {}) or {}
-    body = wk.get("body", {}) or {}
-    title = head.get("title", {}).get("currentValue", "")
-    h1_list = body.get("h1", {}).get("value", []) or []
-    h2_list = body.get("h2", {}).get("value", []) or []
-    desc_list = head.get("description", {}).get("value", []) or []
-
-    desc_info = (
-        f"Title :- {title}\n"
-        f"Heading 1 :- {', '.join(h1_list) if isinstance(h1_list, list) else str(h1_list)}\n"
-        f"Heading 2 :- {', '.join(h2_list) if isinstance(h2_list, list) else str(h2_list)}\n"
-        f"Description :- {', '.join(desc_list) if isinstance(desc_list, list) else str(desc_list)}"
+    return build_op_company_row(
+        company=company,
+        funnel_name=funnel_name,
+        funnel_id=funnel_id,
+        filter_group_name=filter_group_name,
+        filter_group_id=filter_group_id,
+        filter_name=filter_name,
+        filter_id=filter_id,
+        payload_str=payload_str,
+        added_time_str=added_time_str,
+        default_crawling_status="DONE",
     )
-    row[16] = desc_info
-    row[17] = added_time_str
-    row[20] = "DONE"
 
-    # Check if hashtags contain bu_llm_sr_incorrectprediction
-    raw_tags = []
-    if isinstance(hash_tags, list):
-        raw_tags.extend(str(t).strip().lower() for t in hash_tags)
-    elif isinstance(hash_tags, str):
-        raw_tags.extend(t.strip().lower() for t in hash_tags.split(","))
-    c_ht = company.get("hashTags", [])
-    if isinstance(c_ht, list):
-        raw_tags.extend(str(t).strip().lower() for t in c_ht)
-    elif isinstance(c_ht, str):
-        raw_tags.extend(t.strip().lower() for t in c_ht.split(","))
 
-    if any("bu_llm_sr_incorrectprediction" in t for t in raw_tags):
-        detailed_desc = str(company.get("detailedDescription") or "").strip()
-        if detailed_desc and len(detailed_desc) > 10:
-            ld_summary = detailed_desc if detailed_desc.startswith("Domain URL :") else f"Domain URL : {row[0]}\n\nCompany Description: \n{detailed_desc}"
-            row[20] = "DONE"
-            row[21] = ""
-            row[23] = "SUCCESS"
-            row[29] = "Raw Data Appended - csv only"
-            row[34] = "SUCCESS"
-            row[35] = ld_summary
-        # If detailedDescription is absent/empty, do NOT bypass scraping/summarization!
-        # Domain proceeds through normal flow (live scraping via TC/Waterfall + NIM 70B summarization).
-
-    return row
+parse_company_to_57col = parse_company_to_67col
 
 def initialize_fleet_exclusion_pool(gc=None) -> Set[str]:
     from common.fleet_deduplicator import DailyProcessedRegistry, TARGET_SHEETS as FLEET_TARGET_SHEETS
@@ -511,7 +454,9 @@ async def generate_job_ids_for_rows(rows: List[List[str]], concurrency: int = 25
                             continue
 
                         # Skip if scraping bypassed (e.g. bu_llm_sr_incorrectprediction with pre-populated LD summary)
-                        if (len(r) > 23 and r[23] == "SUCCESS") or (len(r) > 34 and r[34] == "SUCCESS" and len(r) > 35 and r[35]):
+                        if (len(r) > 23 and r[23] == "SUCCESS") or (
+                            len(r) > 35 and str(r[35]).strip() and not (len(r) > 21 and str(r[21]).strip())
+                        ):
                             skipped_count += 1
                             continue
 
@@ -598,10 +543,7 @@ def save_precrawl_to_csv(folder: str, rows: List[List[str]]) -> str:
     with open(out_path, "w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
         for r in rows:
-            # Pad to 57 columns
-            if len(r) < 57:
-                r = r + [""] * (57 - len(r))
-            writer.writerow(r[:57])
+            writer.writerow(sanitize_precrawl_row_to_op(r))
 
     logger.info(f"💾 Saved {len(rows)} pre-crawled domains to {out_path} ({os.path.getsize(out_path) / 1024:.1f} KB)")
     try:
@@ -707,9 +649,7 @@ def load_precrawl_to_sheet(sheet_id: str, folder: str, chunk_size: int = 500) ->
         reader = csv.reader(f)
         for r in reader:
             if r and r[0].strip():
-                if len(r) < 57:
-                    r = r + [""] * (57 - len(r))
-                rows_to_load.append(r[:57])
+                rows_to_load.append(sanitize_precrawl_row_to_op(r))
 
     if not rows_to_load:
         logger.warning(f"Pre-crawl file {csv_path} is empty!")
@@ -782,15 +722,17 @@ def load_precrawl_to_sheet(sheet_id: str, folder: str, chunk_size: int = 500) ->
             except Exception:
                 ws = retry_call(lambda: sh.get_worksheet(0), max_retries=2, delay=1)
 
-            # 1. Clear old data from Row 3
+            # 1. Clear old data from Row 3 (all 67 Operations cols A3:BO)
             last_row = ws.row_count
             if last_row > 2:
                 logger.info(f"Clearing old rows from Row 3 to Row {last_row} in CF_IF_Engine_Database...")
-                retry_call(lambda: ws.batch_clear([f"A3:BE{last_row}"]), max_retries=3, delay=2)
+                retry_call(lambda: ws.batch_clear([f"A3:BO{last_row}"]), max_retries=3, delay=2)
 
-            # 2. Ensure sheet has enough rows
+            # 2. Ensure sheet has enough rows & 67 columns
             needed_total_rows = 2 + total_rows
-            if ws.row_count < needed_total_rows:
+            if getattr(ws, "col_count", 0) and ws.col_count < OP_TOTAL_SCHEMA_COLUMNS:
+                retry_call(lambda: ws.resize(rows=max(ws.row_count, needed_total_rows), cols=OP_TOTAL_SCHEMA_COLUMNS), max_retries=3, delay=2)
+            elif ws.row_count < needed_total_rows:
                 add_cnt = needed_total_rows - ws.row_count + 100
                 logger.info(f"Expanding worksheet by {add_cnt} rows...")
                 retry_call(lambda: ws.add_rows(add_cnt), max_retries=3, delay=2)
@@ -801,7 +743,7 @@ def load_precrawl_to_sheet(sheet_id: str, folder: str, chunk_size: int = 500) ->
                 chunk = rows_to_load[i : i + chunk_size]
                 start_r = 3 + i
                 end_r = 2 + i + len(chunk)
-                range_name = f"A{start_r}:BE{end_r}"
+                range_name = f"A{start_r}:BO{end_r}"
                 retry_call(lambda: ws.update(range_name=range_name, values=chunk, value_input_option="USER_ENTERED"), max_retries=3, delay=2)
                 logger.info(f"  Written chunk {i + len(chunk)}/{total_rows} ({range_name})")
                 time.sleep(1.0)

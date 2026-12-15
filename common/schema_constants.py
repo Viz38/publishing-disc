@@ -199,10 +199,122 @@ def is_p0_payload(row: Iterable[Any]) -> bool:
     return False
 
 def pad_row_to_op_schema(row: List[Any], width: int = OP_TOTAL_SCHEMA_COLUMNS) -> List[str]:
+    """Pads or truncates a spreadsheet row to the 67-column Operations schema width."""
     out = [str(c) if c is not None else "" for c in (row or [])]
     if len(out) < width:
         out.extend([""] * (width - len(out)))
     return out[:width]
+
+
+def sanitize_precrawl_row_to_op(row: List[Any]) -> List[str]:
+    """
+    Normalizes a pre-crawled / ingested row (either legacy 57-col or 67-col) to the 67-col
+    Operations schema and strips legacy `'SUCCESS'` status markers from Col AI (SD, idx 34).
+    """
+    out = pad_row_to_op_schema(row, OP_TOTAL_SCHEMA_COLUMNS)
+    if out[34].strip().upper() in ("SUCCESS", "FAILED", "NO_DATA"):
+        out[34] = ""
+    return out
+
+
+def build_op_company_row(
+    company: Dict[str, Any],
+    funnel_name: str,
+    funnel_id: str,
+    filter_group_name: str,
+    filter_group_id: str,
+    filter_name: str,
+    filter_id: str,
+    payload_str: str,
+    added_time_str: str,
+    default_crawling_status: str = "",
+) -> List[str]:
+    """
+    Builds a canonical 67-column Operations row (`A..BO`) from a Tracxn `/api/2.2/domains`
+    company object for both advance pre-crawl and live ingestion.
+    Never writes literal `'SUCCESS'` into Col AI (`SD`, idx 34).
+    """
+    import datetime as _dt
+
+    row = [""] * OP_TOTAL_SCHEMA_COLUMNS
+    domain = str(company.get("domain", "") or "").strip()
+    row[0] = domain
+    row[1] = funnel_name
+    row[2] = funnel_id
+    row[3] = filter_group_name
+    row[4] = filter_group_id
+    row[5] = filter_name
+    row[6] = filter_id
+    row[7] = payload_str
+    row[8] = company.get("tracxnUrl", "") or f"https://tracxn.com/d/companies/{company.get('id', '')}"
+    row[9] = str(company.get("domainStatus", "") or "")
+    row[10] = str(company.get("domainProfileId", "") or company.get("id", "") or "")
+    row[11] = str(company.get("globalPublishedStatus", "") or "")
+
+    pub_date = company.get("companyPublishDate") or {}
+    if pub_date and isinstance(pub_date, dict) and "year" in pub_date:
+        try:
+            d = _dt.date(pub_date["year"], pub_date.get("month", 1), pub_date.get("day", 1))
+            row[12] = d.strftime("%d/%b/%Y")
+        except Exception:
+            row[12] = ""
+
+    kws = company.get("keywords", {}) or {}
+    hash_tags = kws.get("hashTags", [])
+    row[13] = ", ".join(hash_tags) if isinstance(hash_tags, list) else str(hash_tags or "-")
+
+    ps_list = company.get("publishabilityScoreList", []) or []
+    if ps_list and isinstance(ps_list, list) and len(ps_list) > 0:
+        vars_list = ps_list[0].get("variables", []) or []
+        if vars_list and len(vars_list) > 0:
+            row[14] = vars_list[0].get("source", {}).get("variableName", "")
+            row[15] = str(vars_list[0].get("score", ""))
+
+    wk = company.get("websiteKeywords", {}).get("homePage", {}) or {}
+    head = wk.get("head", {}) or {}
+    body = wk.get("body", {}) or {}
+    title = head.get("title", {}).get("currentValue", "")
+    h1_list = body.get("h1", {}).get("value", []) or []
+    h2_list = body.get("h2", {}).get("value", []) or []
+    desc_list = head.get("description", {}).get("value", []) or []
+
+    row[16] = (
+        f"Title :- {title}\n"
+        f"Heading 1 :- {', '.join(h1_list) if isinstance(h1_list, list) else str(h1_list)}\n"
+        f"Heading 2 :- {', '.join(h2_list) if isinstance(h2_list, list) else str(h2_list)}\n"
+        f"Description :- {', '.join(desc_list) if isinstance(desc_list, list) else str(desc_list)}"
+    )
+    row[17] = added_time_str
+    if default_crawling_status:
+        row[20] = default_crawling_status
+
+    raw_tags: List[str] = []
+    if isinstance(hash_tags, list):
+        raw_tags.extend(str(t).strip().lower() for t in hash_tags)
+    elif isinstance(hash_tags, str):
+        raw_tags.extend(t.strip().lower() for t in hash_tags.split(","))
+    c_ht = company.get("hashTags", [])
+    if isinstance(c_ht, list):
+        raw_tags.extend(str(t).strip().lower() for t in c_ht)
+    elif isinstance(c_ht, str):
+        raw_tags.extend(t.strip().lower() for t in c_ht.split(","))
+
+    # Keep Col AI (SD) blank on Operations so SR generates a valid SD+LD pair cleanly.
+    if any("bu_llm_sr_incorrectprediction" in t for t in raw_tags):
+        detailed_desc = str(company.get("detailedDescription") or "").strip()
+        if detailed_desc and len(detailed_desc) > 10:
+            ld_summary = (
+                detailed_desc
+                if detailed_desc.startswith("Domain URL :")
+                else f"Domain URL : {domain}\n\nCompany Description: \n{detailed_desc}"
+            )
+            row[20] = "DONE"
+            row[21] = ""
+            row[23] = "SUCCESS"
+            row[29] = "Raw Data Appended - csv only"
+            row[35] = ld_summary
+
+    return row
 
 def build_ie_added_fill_requests(sheet_id: int, start_row_0idx: int, end_row_0idx: int) -> List[Dict[str, Any]]:
     """Minimal formatting helper for newly appended IE rows."""

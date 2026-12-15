@@ -91,12 +91,12 @@ async def bulk_sync_cache_to_sheet(
         if not (has_summary or has_if or has_feed or has_movement):
             continue
 
-        # Check if sheet row is missing summary or movement
+        # Check if sheet row is missing SD/LD, IF, Feed, or movement (67-col Operations indices)
         sheet_tc_stat = str(r[23]).strip().upper() if len(r) > 23 else ""
         sheet_has_raw = bool(str(r[29]).strip() if len(r) > 29 else "")
         sheet_summary = str(r[35]).strip() if len(r) > 35 else ""
-        sheet_if = str(r[37]).strip() if len(r) > 37 else ""
-        sheet_movement = str(r[49]).strip() if len(r) > 49 else ""
+        sheet_if = str(r[36]).strip() if len(r) > 36 else ""
+        sheet_movement = str(r[48]).strip() if len(r) > 48 else ""
 
         sheet_needs_sync = (
             (has_summary and not sheet_summary) or
@@ -107,11 +107,11 @@ async def bulk_sync_cache_to_sheet(
 
         if sheet_needs_sync:
             hydrated, _ = local_cache.hydrate_row_from_cache(domain, r)
-            full_57 = local_cache.build_57col_write_row(domain, hydrated)
+            full_67 = local_cache.build_57col_write_row(domain, hydrated)
             # Update pf_data in memory immediately so downstream checks see it!
-            pf_data[idx] = full_57
+            pf_data[idx] = full_67
             row_num = start_row_num + idx
-            write_slice = full_57[17:]  # Cols 18-57 (40 columns)
+            write_slice = full_67[17:]  # Cols 18-67 (R..BO, 50 columns)
             pending_updates.append((row_num, write_slice))
 
     if not pending_updates:
@@ -132,7 +132,7 @@ async def bulk_sync_cache_to_sheet(
         try:
             await write_sheet_fn(client, sheet_id, sheet_name, chunk_rows, start_r, start_col=18)
             synced_count += len(chunk_rows)
-            logger.info(f"✨ [Bulk Cache Sync] Flushed chunk {ci}/{len(chunks)} ({len(chunk_rows)} rows: R{start_r}:BE{end_r}) in 1 API call!")
+            logger.info(f"✨ [Bulk Cache Sync] Flushed chunk {ci}/{len(chunks)} ({len(chunk_rows)} rows: R{start_r}:BO{end_r}) in 1 API call!")
             await asyncio.sleep(0.5)
         except Exception as ex:
             logger.error(f"Error flushing bulk cache chunk {ci} (rows {start_r}-{end_r}): {ex}")

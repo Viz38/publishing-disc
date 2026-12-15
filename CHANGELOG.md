@@ -1,6 +1,35 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-15] Main-to-Operations 67-Column Schema Fixes & Moderator Migration Script
+Files changed:
+- common/schema_constants.py
+- common/key_manager.py
+- common/ss_handoff.py
+- common/pipeline_engine.py
+- common/advance_precrawl.py
+- common/tracxn_domain_ingestor.py
+- common/daily_lifecycle.py
+- common/daily_eligible_exporter.py
+- common/backlog_manager.py
+- common/fleet_deduplicator.py
+- common/bulk_sync.py
+- common/upload_local_csv_to_sheet.py
+- common/mis_reporter.py
+- Sheet1/config.py, Sheet2/config.py, Sheet3/config.py, Sheet4/config.py
+- scripts/migrate_main_to_operations.py
+- Temp_Test/test_main_to_operations_migration.py
+Reason:
+1. Fixed remaining legacy 57-col / `:BE` / 64-col references across `Operations` branch modules (including `expected_cols = OP_SCHEMA_COL_COUNT - 17` (`50`), `Process_Review_domain` merge preserving `BA..BO`, `mis_reporter.py` 67-col indices, `daily_eligible_exporter.py` `OP_IDX_*`, `backlog_manager.py` 67-col carryover, `:BO` sheet clear/upload/sync bounds, `Sheet1..4/config.py` Operations `.env` model/key loading, and `pipeline_engine.py` 4-sheet stage NIM key sharding).
+2. Hardened `advance_precrawl.py` and `tracxn_domain_ingestor.py` with `build_op_company_row` / `sanitize_precrawl_row_to_op` so `main`-format `next_day_pre_crawl.csv` batches promote seamlessly onto 67-col `Operations` sheets without writing `"SUCCESS"` into Col AI (`SD`).
+3. Extended `common/ss_handoff.py` (`extract_bm_sf_from_api_record`, `auto_bm_sf`, `ss_closure_at`, `ss_status`) so migrated completed `main` leads can be pushed directly to SS `FWD` with existing Tracxn `BM`/`SF`/`TDP ID` and `SS Status = "Done"`.
+4. Created idempotent `--dry-run`-capable moderator script `scripts/migrate_main_to_operations.py` with OPS template formatting copy, JSON/CSV backups, completed PF-done SS handoff + `Published`/`Done`/`Manual Work = No` marking, "Drop and pick as new" unfinished row handling (`A..AH` + raw cache retained, `AI..BO` cleared), local `discovery_cache.csv`/`local_sheet.csv`/`next_day_pre_crawl.csv` upgrades, and `--check-env` audit.
+Related tests:
+- Temp_Test/test_main_to_operations_migration.py
+- Temp_Test/test_operations_or_port.py
+- Temp_Test/test_operations_sr_integration.py
+- Temp_Test/test_permanent_snapshot_fix.py
+
 ## [2026-12-14] Align .env & .env.ORengine Configs and Rebalance Validated Non-Overlapping NIM Key Pools
 Files changed:
 - .env (local untracked runtime env)
