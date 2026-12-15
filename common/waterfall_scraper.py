@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import re
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse, urldefrag
 import aiohttp
 from bs4 import BeautifulSoup
@@ -341,6 +341,10 @@ class WaterfallScraper:
             async with session.get(
                 url, headers=self.headers, timeout=timeout, allow_redirects=True, ssl=False
             ) as resp:
+                final_url = str(resp.url)
+                self.last_final_url = final_url
+                if self._is_external_redirect(url, final_url):
+                    return None, "Redirecting", None
                 if resp.status == 200:
                     text = await resp.text(errors="replace")
                     if text and text.strip():
@@ -622,3 +626,107 @@ class WaterfallScraper:
         self.last_html = "\n".join(html_sections)
         clubbed = "\n\n".join(sections) if sections else main_text
         return clubbed[: self.max_chars], method
+
+    async def probe_homepage_for_tc(
+        self,
+        session: Optional[aiohttp.ClientSession],
+        domain: str,
+        max_internal_pages: int = 10,
+    ) -> Dict[str, Any]:
+        """
+        Pre-TC homepage probe:
+          - Classifies REDIRECTING, PARKED, or NOT_WORKING before submitting to Tech Crawler.
+          - For WORKING domains, discovers up to `max_internal_pages` (default 10) prioritized
+            internal URLs alongside the homepage so each page is submitted individually to TC.
+        """
+        domain_clean = str(domain or "").strip().lower()
+        if not domain_clean:
+            return {"status": "NOT_WORKING", "final_url": "", "primary_domain": "", "urls": [], "error_reason": "Empty domain"}
+
+        start_url = domain_clean if domain_clean.startswith(("http://", "https://")) else f"https://{domain_clean}"
+        self.last_final_url = ""
+        html, method = await self.fetch(session, start_url)
+
+        if method == "Redirecting":
+            final_url = getattr(self, "last_final_url", "") or ""
+            dest_host = self._root_host(final_url)
+            return {
+                "status": "REDIRECTING",
+                "final_url": final_url or dest_host,
+                "primary_domain": dest_host,
+                "urls": [],
+                "error_reason": f"External redirect to {dest_host or final_url}",
+            }
+
+        if method == "FAILED_DNS":
+            return {
+                "status": "NOT_WORKING",
+                "final_url": "",
+                "primary_domain": "",
+                "urls": [],
+                "error_reason": "Website not working (DNS resolution failed)",
+            }
+
+        if not html and start_url.startswith("https://"):
+            http_fallback = "http://" + start_url[8:]
+            self.last_final_url = ""
+            html, method = await self.fetch(session, http_fallback)
+            if method == "Redirecting":
+                final_url = getattr(self, "last_final_url", "") or ""
+                dest_host = self._root_host(final_url)
+                return {
+                    "status": "REDIRECTING",
+                    "final_url": final_url or dest_host,
+                    "primary_domain": dest_host,
+                    "urls": [],
+                    "error_reason": f"External redirect to {dest_host or final_url}",
+                }
+            if method == "FAILED_DNS":
+                return {
+                    "status": "NOT_WORKING",
+                    "final_url": "",
+                    "primary_domain": "",
+                    "urls": [],
+                    "error_reason": "Website not working (DNS resolution failed)",
+                }
+            if html:
+                start_url = http_fallback
+
+        if not html:
+            return {
+                "status": "NOT_WORKING",
+                "final_url": getattr(self, "last_final_url", "") or start_url,
+                "primary_domain": "",
+                "urls": [],
+                "error_reason": "Website not working (unreachable/empty response)",
+            }
+
+        main_text, inner_links = clean_html_to_text(html, start_url)
+        if is_parked_domain(html, main_text):
+            return {
+                "status": "PARKED",
+                "final_url": getattr(self, "last_final_url", "") or start_url,
+                "primary_domain": "",
+                "urls": [],
+                "error_reason": "Website parked",
+            }
+
+        sub_urls = select_priority_internal_urls(inner_links, start_url, max_pages=max_internal_pages) if inner_links else []
+        urls = [start_url]
+        seen = {start_url.rstrip("/").lower()}
+        for u in sub_urls:
+            uk = u.rstrip("/").lower()
+            if uk not in seen:
+                seen.add(uk)
+                urls.append(u)
+            if len(urls) >= max_internal_pages + 1:
+                break
+
+        return {
+            "status": "WORKING",
+            "final_url": getattr(self, "last_final_url", "") or start_url,
+            "primary_domain": self._root_host(start_url),
+            "urls": urls,
+            "home_html": html,
+            "error_reason": "",
+        }

@@ -124,17 +124,20 @@ class LocalSheetCache:
     """
     CSV_FIELDS = [
         "domain", "enginePickedTime", "engineClearedTime", "engineClearedStatus", "engineTimeTaken",
-        "tc_job_id", "tc_job_gen_time", "tc_status", "tc_final_url", "tc_s3_html",
-        "tc_s3_markdown", "tc_http_status", "tc_signals", "tc_error_code", "tc_error_reason", "scrappingBeautySoup",
+        "tc_job_id", "tc_job_gen_time", "tc_completed_time", "tc_status", "tc_final_url",
+        "tc_s3_html", "tc_s3_markdown", "tc_http_status", "tc_signals", "tc_url",
+        "tc_error_code", "tc_error_reason", "scraping_type", "scrappingBeautySoup", "tc_raw_html",
         "summary_status", "output_data_summery",
         "output_data_if", "output_data_if_name", "output_data_if_id",
         "output_data_if_validation", "output_data_feed",
-        "final_feed_name", "final_feed_id", "final_pub_funnel_name", "final_pub_funnel_id",
+        "final_feed_name", "final_feed_id", "feed_verification", "final_pub_funnel_name", "final_pub_funnel_id",
         "cf_if_status", "cf_if_time", "if_pf_status", "if_pf_time",
         "tag_status_if", "tag_status_pf", "discovery_bq", "gsheet_synced", "updated_at",
         "col_ak_input", "sr_sd", "sr_ld", "combined_hashtags", "eligible_cpt",
         "cdp_company_name", "cdp_fy", "cdp_logo", "cdp_address",
-        "cdp_social_media", "cdp_contact_details", "cdp_published_status", "manual_team", "manual_reason"
+        "cdp_linkedin", "cdp_social_media", "cdp_email", "cdp_phone", "cdp_contact_details",
+        "cdp_published_status", "tdp_id", "ss_handoff", "curation_type",
+        "manual_team", "manual_reason", "curation_sheet", "cdp_sheet", "source"
     ]
 
     def __init__(self, csv_path: Optional[str] = None, cache_dir: Optional[str] = None, filename: str = ".local_cache.csv"):
@@ -310,7 +313,7 @@ class LocalSheetCache:
         rec = self.get(domain)
         if not rec:
             return False
-        has_summary = bool(rec.get("output_data_summery"))
+        has_summary = bool(rec.get("sr_ld") or rec.get("sr_sd") or rec.get("output_data_summery"))
         has_if = bool(rec.get("output_data_if"))
         valid_statuses = {
             "DONE", "YES", "TRUE", "MOVED", "MOVED_OUT",
@@ -340,26 +343,21 @@ class LocalSheetCache:
         if not rec:
             return row, False
 
-        hydrated = list(row)
-        min_len = 57
-        if len(hydrated) < min_len:
-            hydrated = hydrated + [""] * (min_len - len(hydrated))
-        elif len(hydrated) > min_len:
-            hydrated = hydrated[:min_len]
-
-        # Operations 49-col (A..AW, idx 0..48) hydration from discovery cache
+        # Operations 62-col (A..BJ, idx 0..61) hydration from discovery cache
         from common.schema_constants import (
-            COL_ADDRESS, COL_CDP_SHEET, COL_COMPANY_NAME, COL_CURATION_SHEET,
-            COL_CURATION_TYPE, COL_ELIGIBLE_CPT, COL_EMAIL, COL_ENGINE_CLEARED_TIME,
+            COL_ADDRESS, COL_CDP_SHEET, COL_CF_IF_TIME, COL_COMPANY_NAME, COL_CRAWLING_STATUS,
+            COL_CURATION_SHEET, COL_CURATION_TYPE, COL_EMAIL, COL_ENGINE_CLEARED_TIME,
             COL_ENGINE_PICKED_TIME, COL_ERROR_CODE, COL_ERROR_REASON, COL_FEED_ID,
             COL_FEED_NAME, COL_FEED_NUM, COL_FEED_VERIFICATION, COL_FY,
-            COL_HASHTAGS_ADDED, COL_IF_ID, COL_IF_NAME, COL_IF_NUM, COL_LD,
+            COL_HASHTAGS_ADDED, COL_IF_ID, COL_IF_NAME, COL_IF_NUM, COL_IF_PF_TIME, COL_LD,
             COL_LINKEDIN, COL_LOGO, COL_MANUAL_WORK, COL_PHONE,
             COL_PUBLISHED_STATUS, COL_PUBLISH_FUNNEL_ID, COL_PUBLISH_FUNNEL_NAME,
-            COL_SCRAPING_CLEAR_TIME, COL_SCRAPING_PICK_TIME, COL_SCRAPING_STATUS,
-            COL_SCRAPING_TYPE, COL_SD, COL_SOCIAL_MEDIA, COL_SOURCE,
+            COL_RAW_DATA, COL_SD, COL_SOCIAL_MEDIA, COL_TC_COMPLETED_TIME, COL_TC_FINAL_URL,
+            COL_TC_HTTP_STATUS, COL_TC_JOB_GEN_TIME, COL_TC_JOB_ID, COL_TC_S3_HTML,
+            COL_TC_S3_MARKDOWN, COL_TC_SIGNALS, COL_TC_STATUS, COL_TC_URL,
             COL_WRITE_API_PF_STATUS, COL_WRITE_API_STATUS, TOTAL_SCHEMA_COLUMNS,
         )
+        hydrated = list(row)
         if len(hydrated) < TOTAL_SCHEMA_COLUMNS:
             hydrated.extend([""] * (TOTAL_SCHEMA_COLUMNS - len(hydrated)))
         hydrated = hydrated[:TOTAL_SCHEMA_COLUMNS]
@@ -367,10 +365,17 @@ class LocalSheetCache:
         fill_map = (
             (COL_ENGINE_PICKED_TIME, "enginePickedTime"),
             (COL_ENGINE_CLEARED_TIME, "engineClearedTime"),
-            (COL_SCRAPING_PICK_TIME, "tc_job_gen_time"),
-            (COL_SCRAPING_CLEAR_TIME, "tc_completed_time"),
-            (COL_SCRAPING_STATUS, "tc_status"),
-            (COL_SCRAPING_TYPE, "scraping_type"),
+            (COL_CRAWLING_STATUS, "engineClearedStatus"),
+            (COL_TC_JOB_ID, "tc_job_id"),
+            (COL_TC_JOB_GEN_TIME, "tc_job_gen_time"),
+            (COL_TC_STATUS, "tc_status"),
+            (COL_TC_FINAL_URL, "tc_final_url"),
+            (COL_TC_S3_HTML, "tc_s3_html"),
+            (COL_TC_S3_MARKDOWN, "tc_s3_markdown"),
+            (COL_TC_HTTP_STATUS, "tc_http_status"),
+            (COL_TC_SIGNALS, "tc_signals"),
+            (COL_TC_COMPLETED_TIME, "tc_completed_time"),
+            (COL_TC_URL, "tc_url"),
             (COL_ERROR_CODE, "tc_error_code"),
             (COL_ERROR_REASON, "tc_error_reason"),
             (COL_SD, "sr_sd"),
@@ -385,9 +390,10 @@ class LocalSheetCache:
             (COL_PUBLISH_FUNNEL_NAME, "final_pub_funnel_name"),
             (COL_PUBLISH_FUNNEL_ID, "final_pub_funnel_id"),
             (COL_WRITE_API_STATUS, "cf_if_status"),
+            (COL_CF_IF_TIME, "cf_if_time"),
             (COL_WRITE_API_PF_STATUS, "if_pf_status"),
+            (COL_IF_PF_TIME, "if_pf_time"),
             (COL_HASHTAGS_ADDED, "combined_hashtags"),
-            (COL_ELIGIBLE_CPT, "eligible_cpt"),
             (COL_COMPANY_NAME, "cdp_company_name"),
             (COL_FY, "cdp_fy"),
             (COL_LOGO, "cdp_logo"),
@@ -401,11 +407,12 @@ class LocalSheetCache:
             (COL_MANUAL_WORK, "manual_team"),
             (COL_CURATION_SHEET, "curation_sheet"),
             (COL_CDP_SHEET, "cdp_sheet"),
-            (COL_SOURCE, "source"),
         )
         for col_i, key in fill_map:
             if not hydrated[col_i] and rec.get(key):
                 hydrated[col_i] = rec[key]
+        if not hydrated[COL_RAW_DATA] and rec.get("scrappingBeautySoup"):
+            hydrated[COL_RAW_DATA] = "Raw Data Appended - csv only"
 
         # Can directly write if fully completed in CSV but missing in sheet
         can_direct_write = self.is_fully_completed(domain) and (
@@ -437,17 +444,18 @@ class LocalSheetCache:
         record: Optional[Dict[str, Any]] = None,
         cache_instance: Optional[Any] = None
     ) -> List[Any]:
-        """Builds a 49-column (A..AW, idx 0..48) Operations row from hydrated sheet + cache."""
+        """Builds a 62-column (A..BJ, idx 0..61) Operations row from hydrated sheet + cache."""
         from common.schema_constants import (
-            COL_ADDRESS, COL_CDP_SHEET, COL_COMPANY_NAME, COL_CURATION_SHEET,
-            COL_CURATION_TYPE, COL_ELIGIBLE_CPT, COL_EMAIL, COL_ENGINE_CLEARED_TIME,
+            COL_ADDRESS, COL_CDP_SHEET, COL_CF_IF_TIME, COL_COMPANY_NAME, COL_CRAWLING_STATUS,
+            COL_CURATION_SHEET, COL_CURATION_TYPE, COL_EMAIL, COL_ENGINE_CLEARED_TIME,
             COL_ENGINE_PICKED_TIME, COL_ERROR_CODE, COL_ERROR_REASON, COL_FEED_ID,
             COL_FEED_NAME, COL_FEED_NUM, COL_FEED_VERIFICATION, COL_FY,
-            COL_HASHTAGS_ADDED, COL_IF_ID, COL_IF_NAME, COL_IF_NUM, COL_LD,
+            COL_HASHTAGS_ADDED, COL_IF_ID, COL_IF_NAME, COL_IF_NUM, COL_IF_PF_TIME, COL_LD,
             COL_LINKEDIN, COL_LOGO, COL_MANUAL_WORK, COL_PHONE,
             COL_PUBLISHED_STATUS, COL_PUBLISH_FUNNEL_ID, COL_PUBLISH_FUNNEL_NAME,
-            COL_SCRAPING_CLEAR_TIME, COL_SCRAPING_PICK_TIME, COL_SCRAPING_STATUS,
-            COL_SCRAPING_TYPE, COL_SD, COL_SOCIAL_MEDIA, COL_SOURCE,
+            COL_RAW_DATA, COL_SD, COL_SOCIAL_MEDIA, COL_TC_COMPLETED_TIME, COL_TC_FINAL_URL,
+            COL_TC_HTTP_STATUS, COL_TC_JOB_GEN_TIME, COL_TC_JOB_ID, COL_TC_S3_HTML,
+            COL_TC_S3_MARKDOWN, COL_TC_SIGNALS, COL_TC_STATUS, COL_TC_URL,
             COL_WRITE_API_PF_STATUS, COL_WRITE_API_STATUS, TOTAL_SCHEMA_COLUMNS,
         )
         rec = record or (cache_instance.get(domain) if cache_instance else {}) or {}
@@ -457,18 +465,25 @@ class LocalSheetCache:
             in_row = in_row + [""] * (TOTAL_SCHEMA_COLUMNS - len(in_row))
 
         row_out = [""] * TOTAL_SCHEMA_COLUMNS
-        # 1. Input Metadata (Cols A..L / idx 0..11)
-        for i in range(12):
+        # 1. Input Metadata (Cols A..Q / idx 0..16)
+        for i in range(17):
             row_out[i] = in_row[i]
 
-        # 2. Cols M..AW (idx 12..48) mirrored from OR-Engine Col E..AO
+        # 2. Cols R..BJ (idx 17..61)
         write_map = (
             (COL_ENGINE_PICKED_TIME, "enginePickedTime"),
             (COL_ENGINE_CLEARED_TIME, "engineClearedTime"),
-            (COL_SCRAPING_PICK_TIME, "tc_job_gen_time"),
-            (COL_SCRAPING_CLEAR_TIME, "tc_completed_time"),
-            (COL_SCRAPING_STATUS, "tc_status"),
-            (COL_SCRAPING_TYPE, "scraping_type"),
+            (COL_CRAWLING_STATUS, "engineClearedStatus"),
+            (COL_TC_JOB_ID, "tc_job_id"),
+            (COL_TC_JOB_GEN_TIME, "tc_job_gen_time"),
+            (COL_TC_STATUS, "tc_status"),
+            (COL_TC_FINAL_URL, "tc_final_url"),
+            (COL_TC_S3_HTML, "tc_s3_html"),
+            (COL_TC_S3_MARKDOWN, "tc_s3_markdown"),
+            (COL_TC_HTTP_STATUS, "tc_http_status"),
+            (COL_TC_SIGNALS, "tc_signals"),
+            (COL_TC_COMPLETED_TIME, "tc_completed_time"),
+            (COL_TC_URL, "tc_url"),
             (COL_ERROR_CODE, "tc_error_code"),
             (COL_ERROR_REASON, "tc_error_reason"),
             (COL_SD, "sr_sd"),
@@ -483,9 +498,10 @@ class LocalSheetCache:
             (COL_PUBLISH_FUNNEL_NAME, "final_pub_funnel_name"),
             (COL_PUBLISH_FUNNEL_ID, "final_pub_funnel_id"),
             (COL_WRITE_API_STATUS, "cf_if_status"),
+            (COL_CF_IF_TIME, "cf_if_time"),
             (COL_WRITE_API_PF_STATUS, "if_pf_status"),
+            (COL_IF_PF_TIME, "if_pf_time"),
             (COL_HASHTAGS_ADDED, "combined_hashtags"),
-            (COL_ELIGIBLE_CPT, "eligible_cpt"),
             (COL_COMPANY_NAME, "cdp_company_name"),
             (COL_FY, "cdp_fy"),
             (COL_LOGO, "cdp_logo"),
@@ -499,10 +515,10 @@ class LocalSheetCache:
             (COL_MANUAL_WORK, "manual_team"),
             (COL_CURATION_SHEET, "curation_sheet"),
             (COL_CDP_SHEET, "cdp_sheet"),
-            (COL_SOURCE, "source"),
         )
         for col_i, key in write_map:
             row_out[col_i] = rec.get(key) or in_row[col_i] or ""
+        row_out[COL_RAW_DATA] = "Raw Data Appended - csv only" if rec.get("scrappingBeautySoup") else (in_row[COL_RAW_DATA] or "")
 
         return row_out[:TOTAL_SCHEMA_COLUMNS]
 

@@ -150,16 +150,16 @@ class BacklogManager:
                 continue
 
             seen.add(norm_d)
-            clean_49 = list(row[:12]) + [""] * (TOTAL_SCHEMA_COLUMNS - 12)
+            clean_62 = list(row[:17]) + [""] * (TOTAL_SCHEMA_COLUMNS - 17)
             tc_job_id = str(rec.get("tc_job_id") or "").strip()
             if tc_s == "SUCCESS" or raw_content:
-                clean_49[IDX_TC_STATUS] = "SUCCESS"
+                clean_62[IDX_TC_STATUS] = "SUCCESS"
 
             item = {
                 "domain": dom,
                 "raw_content": raw_content[:49500] if raw_content else "",
                 "tc_job_id": tc_job_id,
-                "row_57": clean_49,
+                "row_57": clean_62,
             }
             if tc_s == "SUCCESS" or raw_content:
                 scraped_pending.append(item)
@@ -258,8 +258,8 @@ class BacklogManager:
                     chunk = append_rows[idx : idx + CHUNK]
                     cs = start_row + idx
                     ce = cs + len(chunk) - 1
-                    worksheet.update(range_name=f"A{cs}:AW{ce}", values=chunk)
-                logger.info(f"Appended {len(append_rows)} 49-col carry-over backlog domains to {sheet_name} at row {start_row}")
+                    worksheet.update(range_name=f"A{cs}:BJ{ce}", values=chunk)
+                logger.info(f"Appended {len(append_rows)} 62-col carry-over backlog domains to {sheet_name} at row {start_row}")
 
             self.clear_injected(items_to_inject)
             return len(append_rows)

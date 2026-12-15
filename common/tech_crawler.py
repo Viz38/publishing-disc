@@ -2,7 +2,7 @@ import os
 import time
 import logging
 import asyncio
-from typing import Any, Dict, Optional, Union, Tuple
+from typing import Any, Dict, List, Optional, Union, Tuple
 import aiohttp
 
 logger = logging.getLogger(__name__)
@@ -361,7 +361,7 @@ class TechCrawlerClient:
         home_markdown: str,
         s3_html_url: Optional[str] = None,
         primary_job_id: Optional[str] = None,
-        max_subpages: int = 8,
+        max_subpages: int = 10,
         poll_timeout_sec: float = 45.0,
     ) -> Tuple[str, str]:
         """
@@ -436,4 +436,171 @@ class TechCrawlerClient:
                     seen_prefixes.add(sub_md[:200])
                     sections.append(f"--- PAGE: {sub_u} ---\n{sub_md}")
 
-        return "\n\n".join(sections), ", ".join(job_ids)
+        return "\n\n".join(sections), "\n".join(job_ids)
+
+    @staticmethod
+    def split_job_ids(raw_job_ids: Optional[str]) -> List[str]:
+        """Splits newline- or comma-separated Tech Crawler Job IDs into a clean ordered list."""
+        if not raw_job_ids:
+            return []
+        out: List[str] = []
+        seen = set()
+        for part in str(raw_job_ids).replace(",", "\n").splitlines():
+            jid = part.strip()
+            if jid and jid not in seen:
+                seen.add(jid)
+                out.append(jid)
+        return out
+
+    async def track_multi_jobs_and_aggregate(
+        self,
+        session: aiohttp.ClientSession,
+        raw_job_ids: str,
+        created_timestamp: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """
+        Tracks all newline-separated TC Job IDs for a domain (homepage + up to 10 internal pages).
+        Fetches S3 Markdown (aggregated for SD/LD) and S3 HTML (aggregated for CDP) separately,
+        and returns newline-aligned per-job values for Cols U..AG.
+        """
+        job_ids = self.split_job_ids(raw_job_ids)
+        if not job_ids:
+            return {
+                "all_terminal": True,
+                "any_success": False,
+                "status": "",
+                "job_id": "",
+                "final_url": "",
+                "s3_html": "",
+                "s3_markdown": "",
+                "http_status": "",
+                "signals": "",
+                "url": "",
+                "error_code": "",
+                "error_reason": "",
+                "aggregated_markdown": "",
+                "aggregated_html": "",
+            }
+
+        sem = asyncio.Semaphore(6)
+
+        async def _check_one(jid: str) -> Dict[str, Any]:
+            async with sem:
+                if created_timestamp is not None:
+                    tr = await self.check_job_status_with_cadence(session, jid, created_timestamp)
+                else:
+                    tr = await self.track_job_id(session, jid)
+                st = str(tr.get("status") or "").strip().upper()
+                md_text = ""
+                html_text = ""
+                if st == "SUCCESS":
+                    s3_md = tr.get("s3_markdown") or ""
+                    s3_html = tr.get("s3_html") or ""
+                    if s3_md and is_valid_s3_url(s3_md):
+                        signed_md = await self.get_signed_s3_url(session, s3_md)
+                        if signed_md:
+                            md_text = (await self.fetch_raw_markdown(session, signed_md) or "").strip()
+                    if s3_html and is_valid_s3_url(s3_html):
+                        signed_h = await self.get_signed_s3_url(session, s3_html)
+                        if signed_h:
+                            html_text = (await self.fetch_raw_markdown(session, signed_h) or "").strip()
+                tr["_job_id"] = jid
+                tr["_md_text"] = md_text
+                tr["_html_text"] = html_text
+                return tr
+
+        results = await asyncio.gather(*[_check_one(j) for j in job_ids], return_exceptions=True)
+
+        statuses: List[str] = []
+        final_urls: List[str] = []
+        s3_htmls: List[str] = []
+        s3_mds: List[str] = []
+        http_codes: List[str] = []
+        signals_list: List[str] = []
+        urls_list: List[str] = []
+        err_codes: List[str] = []
+        err_reasons: List[str] = []
+        md_sections: List[str] = []
+        html_sections: List[str] = []
+        seen_md_prefix = set()
+
+        any_processing = False
+        any_success = False
+
+        for idx, res in enumerate(results):
+            jid = job_ids[idx]
+            if isinstance(res, Exception) or not isinstance(res, dict):
+                statuses.append("FAILED")
+                final_urls.append("")
+                s3_htmls.append("")
+                s3_mds.append("")
+                http_codes.append("")
+                signals_list.append("")
+                urls_list.append("")
+                err_codes.append("ERROR")
+                err_reasons.append(str(res)[:160])
+                continue
+
+            st = str(res.get("status") or "").strip().upper()
+            if st == "PROCESSING":
+                any_processing = True
+            if st == "SUCCESS":
+                any_success = True
+            f_url = str(res.get("final_url") or "").strip()
+            statuses.append(st or "FAILED")
+            final_urls.append(f_url)
+            s3_htmls.append(str(res.get("s3_html") or "").strip())
+            s3_mds.append(str(res.get("s3_markdown") or "").strip())
+            http_codes.append(str(res.get("http_status") or "").strip())
+            signals_list.append(str(res.get("signals") or "").strip())
+            urls_list.append(f_url or str(res.get("url") or "").strip())
+            err_codes.append(str(res.get("error_code") or "").strip())
+            err_reasons.append(str(res.get("error_reason") or "").strip())
+
+            md_txt = res.get("_md_text") or ""
+            if md_txt and md_txt[:200] not in seen_md_prefix:
+                seen_md_prefix.add(md_txt[:200])
+                page_label = f_url or jid
+                md_sections.append(f"--- PAGE: {page_label} ---\n{md_txt}")
+            h_txt = res.get("_html_text") or ""
+            if h_txt:
+                html_sections.append(h_txt)
+
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        done_ts_str = _dt.now(_tz(_td(hours=5, minutes=30))).strftime("%d/%b/%Y %H:%M:%S")
+        joined_status = "\n".join(statuses)
+        joined_furl = "\n".join(final_urls)
+        joined_s3h = "\n".join(s3_htmls)
+        joined_s3m = "\n".join(s3_mds)
+        joined_http = "\n".join(http_codes)
+        joined_sig = "\n".join(signals_list)
+        joined_url = "\n".join(urls_list)
+        joined_ec = "\n".join(c for c in err_codes if c) if any(err_codes) else ""
+        joined_er = "\n".join(r for r in err_reasons if r) if any(err_reasons) else ""
+        return {
+            "all_terminal": not any_processing,
+            "any_processing": any_processing,
+            "any_success": any_success,
+            "job_id": "\n".join(job_ids),
+            "status": joined_status,
+            "tc_status": joined_status,
+            "final_url": joined_furl,
+            "tc_final_url": joined_furl,
+            "s3_html": joined_s3h,
+            "tc_s3_html": joined_s3h,
+            "s3_markdown": joined_s3m,
+            "tc_s3_markdown": joined_s3m,
+            "http_status": joined_http,
+            "tc_http_status": joined_http,
+            "signals": joined_sig,
+            "tc_signals": joined_sig,
+            "url": joined_url,
+            "tc_done_url": joined_url,
+            "tc_done_ts": done_ts_str,
+            "error_code": joined_ec,
+            "tc_error_code": joined_ec,
+            "error_reason": joined_er,
+            "tc_error_reason": joined_er,
+            "aggregated_markdown": "\n\n".join(md_sections),
+            "aggregated_html": "\n".join(html_sections),
+        }

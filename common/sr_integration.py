@@ -17,6 +17,7 @@ from common.schema_constants import (
     OP_IDX_ADDRESS,
     OP_IDX_CDP_SHEET,
     OP_IDX_CF_IF_STATUS,
+    OP_IDX_CF_IF_TIME,
     OP_IDX_COMPANY_NAME,
     OP_IDX_CONTACT_DETAILS,
     OP_IDX_CURATION_SHEET,
@@ -24,16 +25,20 @@ from common.schema_constants import (
     OP_IDX_DOMAIN,
     OP_IDX_ELIGIBLE_CPT,
     OP_IDX_EMAIL,
+    OP_IDX_ERROR_CODE,
+    OP_IDX_ERROR_REASON,
     OP_IDX_FEED_ID,
     OP_IDX_FEED_NAME,
     OP_IDX_FEED_NUM,
     OP_IDX_FEED_VERIFICATION,
     OP_IDX_FY,
+    OP_IDX_HASHTAG_INPUT,
     OP_IDX_HASHTAGS_ADDED,
     OP_IDX_IF_ID,
     OP_IDX_IF_NAME,
     OP_IDX_IF_NUM,
     OP_IDX_IF_PF_STATUS,
+    OP_IDX_IF_PF_TIME,
     OP_IDX_LD,
     OP_IDX_LINKEDIN,
     OP_IDX_LOGO,
@@ -41,25 +46,36 @@ from common.schema_constants import (
     OP_IDX_MANUAL_TEAM,
     OP_IDX_MANUAL_WORK,
     OP_IDX_PHONE,
+    OP_IDX_PLATFORM_LINK,
     OP_IDX_PROFILE_ID,
     OP_IDX_PUB_FUNNEL_ID,
     OP_IDX_PUB_FUNNEL_NAME,
     OP_IDX_PUBLISHED_STATUS,
+    OP_IDX_RAW_DATA,
     OP_IDX_SD,
     OP_IDX_SOCIAL_MEDIA,
     OP_IDX_SOURCE,
+    OP_IDX_SS_HANDOFF,
+    OP_IDX_TC_FINAL_URL,
+    OP_IDX_TC_HTTP_STATUS,
+    OP_IDX_TC_JOB_ID,
+    OP_IDX_TC_S3_HTML,
+    OP_IDX_TC_S3_MARKDOWN,
+    OP_IDX_TC_SIGNALS,
+    OP_IDX_TC_STATUS,
+    OP_IDX_TDP_ID,
     OP_SCHEMA_COL_COUNT,
 )
 
-# Extra SR/Pipeline-only legacy index aliases not part of canonical 49-col sheet
-OP_IDX_HASHTAG_INPUT = 13
-OP_IDX_RAW_DATA = 29
-OP_IDX_NIM_STATUS = 34
-OP_IDX_NIM_SUMMARY = 35
-OP_IDX_SUMMARY_INPUT = 36
+# Legacy alias names retained for backward compatibility with older tests/callers
+OP_IDX_NIM_STATUS = OP_IDX_SD
+OP_IDX_NIM_SUMMARY = OP_IDX_LD
+OP_IDX_SUMMARY_INPUT = OP_IDX_LD
 OP_IDX_IF_NAME_2 = OP_IDX_IF_NAME
-OP_IDX_IF_VALIDATION = 43
-OP_IDX_FUNNEL_RECHECK = 50
+OP_IDX_IF_VALIDATION = OP_IDX_FEED_VERIFICATION
+OP_IDX_FUNNEL_RECHECK = OP_IDX_FEED_VERIFICATION
+OP_IDX_IE_ASSIGNED = OP_IDX_CURATION_SHEET
+OP_IDX_MANUAL_STATUS = OP_IDX_MANUAL_WORK
 
 DEFAULT_SR_PROMPTS_SHEET_ID = os.getenv(
     "CONSOLIDATED_PROMPTS_SHEET_ID",
@@ -239,6 +255,9 @@ def parse_consolidated_prompts(
             continue
         if step == "summarization":
             result["discovery"]["summarization"] = prompt
+        elif step in ("sd/ld", "gemini prompt sd ld"):
+            result["sr"]["sd_ld"] = prompt
+            result["sr"]["SD/LD"] = prompt
         elif step == "industry prediction":
             result["discovery"]["industry_prediction"] = prompt
         elif step == "if validation":
@@ -251,10 +270,9 @@ def parse_consolidated_prompts(
             continue
         step = str(r[1] or "").strip()
         prompt = str(r[2] or "").strip()
-        if step and prompt:
+        if step.lower() == "gemini prompt sd ld" and prompt and not result["sr"].get("sd_ld"):
             result["sr"][step] = prompt
-            if step.lower() == "gemini prompt sd ld":
-                result["sr"]["sd_ld"] = prompt
+            result["sr"]["sd_ld"] = prompt
 
     return result
 
@@ -415,6 +433,9 @@ async def sync_sr_profile_descriptions_async(
     """
     Writes SD, LD, and combined hashtags to Tracxn domain-profile API (2.0).
     """
+    if os.getenv("ENABLE_TRACXN_WRITE_APIS", "true").strip().lower() in ("false", "0", "no"):
+        logger.info(f"[DRY-RUN] ENABLE_TRACXN_WRITE_APIS=false — skipping sync_sr_profile_descriptions_async({domain_profile_id})")
+        return False
     if not domain_profile_id or not token or not is_valid_sd_ld(sd, ld):
         return False
 

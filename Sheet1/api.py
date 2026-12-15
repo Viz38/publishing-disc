@@ -305,16 +305,25 @@ async def _daily_5am_ist_watchdog():
                     state["current_task"] = None
                 should_resume, saved_state = EXEC_TRACKER.should_auto_resume()
                 if should_resume and saved_state:
-                    cnt = EXEC_TRACKER.increment_retry_count()
-                    logger.warning(
-                        f"Autonomous Smart Resume triggered by supervisor in 15s (attempt {cnt}/{EXEC_TRACKER.MAX_AUTO_RETRIES})..."
-                    )
-                    req = RunRequest(
-                        start_row=3,
-                        mode=saved_state.get("mode", "full"),
-                        sheet_id=saved_state.get("sheet_id", settings.CF_SHEET_ID)
-                    )
-                    asyncio.create_task(_delayed_smart_resume(req, 15))
+                    saved_sid = (saved_state.get("sheet_id") or "").strip()
+                    current_sid = (settings.CF_SHEET_ID or "").strip()
+                    if saved_sid and current_sid and saved_sid != current_sid:
+                        logger.warning(
+                            f"🔄 [Option A Cutover] Configured CF_SHEET_ID changed ({saved_sid} -> {current_sid}). "
+                            "Skipping supervisor auto-resume on legacy sheet."
+                        )
+                        EXEC_TRACKER.record_user_stop()
+                    else:
+                        cnt = EXEC_TRACKER.increment_retry_count()
+                        logger.warning(
+                            f"Autonomous Smart Resume triggered by supervisor in 15s (attempt {cnt}/{EXEC_TRACKER.MAX_AUTO_RETRIES})..."
+                        )
+                        req = RunRequest(
+                            start_row=3,
+                            mode=saved_state.get("mode", "full"),
+                            sheet_id=settings.CF_SHEET_ID
+                        )
+                        asyncio.create_task(_delayed_smart_resume(req, 15))
 
             await asyncio.sleep(15)
         except Exception as e:
@@ -335,20 +344,22 @@ async def _delayed_smart_resume(req: RunRequest, delay_sec: int):
     await run_pipeline_task(req)
 
 async def _manual_ie_monitor_loop():
-    """Detached 5-minute loop syncing completed IE rows and dispatching <=20-domain batches."""
+    """Detached 5-minute loop syncing completed P0 IE clear times (Roster Col N / 37-col IE sheets)."""
     await asyncio.sleep(15)
     try:
-        from common.manual_router import run_manual_ie_monitor_async
-        await run_manual_ie_monitor_async(interval_seconds=300)
+        from common.ie_router import run_ie_clear_time_monitor
+        from common.pipeline_engine import get_gspread_client
+        agc = await get_gspread_client()
+        await run_ie_clear_time_monitor(agc, interval_seconds=300)
     except Exception as err:
         logger.error(f"❌ [Manual IE Monitor] Stopped unexpectedly: {err}", exc_info=True)
 
 
 async def _auto_migrate_ops_49col_on_startup(target_sheet_id: str = "") -> None:
-    """Runs idempotent 49-col A..AW Operations sheet migration off the event loop."""
+    """Runs idempotent 62-col A..BJ Operations sheet schema check off the event loop."""
     def _sync_migrate() -> None:
         from common.pipeline_engine import get_gspread_client_General
-        from common.schema_constants import ensure_operations_49col_schema
+        from common.schema_constants import ensure_operations_62col_schema
         sid = target_sheet_id or getattr(settings, "CF_SHEET_ID", "")
         tab = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
         if not sid:
@@ -356,11 +367,23 @@ async def _auto_migrate_ops_49col_on_startup(target_sheet_id: str = "") -> None:
         gc = get_gspread_client_General()
         sh = gc.open_by_key(sid)
         ws = sh.worksheet(tab)
-        ensure_operations_49col_schema(ws)
+        asyncio.run(ensure_operations_62col_schema(ws))
     try:
         await asyncio.to_thread(_sync_migrate)
     except Exception as mig_err:
-        logger.warning(f"Startup 49-col migration preflight skipped/deferred: {mig_err}")
+        logger.warning(f"Startup 62-col migration preflight skipped/deferred: {mig_err}")
+
+
+async def _startup_precrawl_check() -> None:
+    """Auto-upgrades legacy next_day_pre_crawl.csv to 62-col and resumes incomplete Job ID generation."""
+    await asyncio.sleep(8)
+    try:
+        from common.advance_precrawl import resume_incomplete_precrawl_if_needed
+        folder_name = os.path.basename(BASE_DIR)
+        sheet_num = int(folder_name.replace("Sheet", "")) if folder_name.startswith("Sheet") and folder_name[5:].isdigit() else 1
+        await resume_incomplete_precrawl_if_needed(sheet_num, folder_name)
+    except Exception as pc_err:
+        logger.warning(f"Startup pre-crawl upgrade/resume check skipped: {pc_err}")
 
 
 @app.on_event("startup")
@@ -368,22 +391,32 @@ async def startup_event():
     asyncio.create_task(_auto_migrate_ops_49col_on_startup())
     asyncio.create_task(_daily_5am_ist_watchdog())
     asyncio.create_task(_manual_ie_monitor_loop())
+    asyncio.create_task(_startup_precrawl_check())
 
     # Check if previous execution died due to desktop shutdown / power cut / reboot
     should_resume, saved_state = EXEC_TRACKER.should_auto_resume()
     if should_resume and saved_state:
-        cnt = EXEC_TRACKER.increment_retry_count()
-        logger.warning(
-            f"🚨 System Startup: Detected external termination (desktop shutdown/infra failure) "
-            f"from previous execution (PID {saved_state.get('active_pid')}, started {saved_state.get('start_time_ist')}). "
-            f"Autonomous Smart Resume initiating in 10 seconds (attempt {cnt}/{EXEC_TRACKER.MAX_AUTO_RETRIES})..."
-        )
-        req = RunRequest(
-            start_row=3,
-            mode=saved_state.get("mode", "full"),
-            sheet_id=saved_state.get("sheet_id", settings.CF_SHEET_ID)
-        )
-        asyncio.create_task(_delayed_smart_resume(req, 10))
+        saved_sid = (saved_state.get("sheet_id") or "").strip()
+        current_sid = (settings.CF_SHEET_ID or "").strip()
+        if saved_sid and current_sid and saved_sid != current_sid:
+            logger.warning(
+                f"🔄 [Option A Cutover] System Startup detected .env CF_SHEET_ID change "
+                f"({saved_sid} -> {current_sid}). Skipping auto-resume on legacy sheet and resetting execution state."
+            )
+            EXEC_TRACKER.record_user_stop()
+        else:
+            cnt = EXEC_TRACKER.increment_retry_count()
+            logger.warning(
+                f"🚨 System Startup: Detected external termination (desktop shutdown/infra failure) "
+                f"from previous execution (PID {saved_state.get('active_pid')}, started {saved_state.get('start_time_ist')}). "
+                f"Autonomous Smart Resume initiating in 10 seconds (attempt {cnt}/{EXEC_TRACKER.MAX_AUTO_RETRIES})..."
+            )
+            req = RunRequest(
+                start_row=3,
+                mode=saved_state.get("mode", "full"),
+                sheet_id=settings.CF_SHEET_ID
+            )
+            asyncio.create_task(_delayed_smart_resume(req, 10))
 
 security = HTTPBearer()
 
@@ -585,13 +618,14 @@ def _get_status_response():
             raw_tokens = [settings.Tracxn_API_Token]
         active_tc = len(raw_tokens) if raw_tokens else 30
 
+    from common.key_manager import get_combined_nim_keys_from_env
+    combined_nim_keys = get_combined_nim_keys_from_env()
     active_nim = prog.get("active_nim_keys", 0)
     if not active_nim and state["status"] in ("running", "stopping"):
-        nim_keys = [k.strip() for k in os.getenv("NIM_API_KEYS", "").split(",") if k.strip()]
         from common import get_fleet_sheet_count, get_sharded_nim_keys
         svc_name = getattr(settings, "SERVICE_NAME", "")
         shard_idx = 2 if ("CF-2" in svc_name or "Sheet2" in BASE_DIR) else (4 if ("Filter-V2" in svc_name or "Sheet4" in BASE_DIR) else (3 if ("CF-3" in svc_name or "Sheet3" in BASE_DIR) else 1))
-        sharded = get_sharded_nim_keys(shard_idx, total_sheets=get_fleet_sheet_count(), keys=nim_keys)
+        sharded = get_sharded_nim_keys(shard_idx, total_sheets=get_fleet_sheet_count(), keys=combined_nim_keys)
         active_nim = len(sharded) if sharded else 8
     
     active_workers_count = prog.get("active_workers", 48 if state["status"] in ("running", "stopping") else 0)
@@ -710,7 +744,7 @@ def _get_status_response():
         "active_tc_keys": active_tc,
         "total_tc_keys": prog.get("total_tc_keys", 13),
         "active_nim_keys": active_nim,
-        "total_nim_keys": len([k for k in os.getenv("NIM_API_KEYS", "").split(",") if k.strip()]) or 37,
+        "total_nim_keys": len(combined_nim_keys) or 37,
         "workers_per_phase": workers_phase,
         "active_workers": active_workers_count,
         "cpu_percent": cpu_pct,

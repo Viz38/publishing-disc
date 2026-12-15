@@ -62,7 +62,7 @@ def upload_csv_to_sheet(sheet_id: str, csv_path: str, sheet_num: int, chunk_size
         chunk = rows_to_upload[i:i + chunk_size]
         start_row = 3 + i
         end_row = start_row + len(chunk) - 1
-        range_str = f"A{start_row}:AW{end_row}"
+        range_str = f"A{start_row}:BJ{end_row}"
 
         retry_call(lambda: ws.update(chunk, range_name=range_str), max_retries=8, delay=4)
         elapsed = time.time() - start_time

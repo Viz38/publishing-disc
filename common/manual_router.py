@@ -72,6 +72,7 @@ from common.schema_constants import (
     COL_WRITE_API_STATUS,
     TOTAL_SCHEMA_COLUMNS,
     col_letter,
+    is_p0_payload,
 )
 from common.sr_integration import (
     is_operations_row_eligible_for_cpt,
@@ -81,9 +82,9 @@ from common.sr_integration import (
 
 logger = logging.getLogger("ManualRouter")
 
-SOURCE_SHEET_ID = os.getenv("SHEET1_ID", "1IWXqnR52IzpFewE0QS0tlJFT65nJE_fmIoJs8ps9nZo").strip()
+SOURCE_SHEET_ID = os.getenv("SHEET1_ID", "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg").strip()
 SOURCE_TAB_NAME = os.getenv("CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database").strip()
-CONFIG_SHEET_ID = "1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU"
+CONFIG_SHEET_ID = os.getenv("MANUAL_ROSTER_SHEET_ID", "1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU").strip()
 CONFIG_TAB_NAME = "IE - Assignment Schedule"
 BULK_TAB_GID = 241524115
 HISTORY_TAB_GID = 94668863
@@ -159,10 +160,10 @@ def route_manual_failures_to_ies(
     ie_list: List[Dict[str, Any]] = []
     for idx, r in enumerate(ie_rows, 2):
         email = _col(r, 1)
-        can_disc = _col(r, 2).lower() == "yes"
-        can_cpt = _col(r, 3).lower() == "yes"
-        is_in = _col(r, 4).lower() != "out"
-        sid = _extract_sheet_id(_col(r, 7))
+        is_in = _col(r, 2).lower() != "out"
+        can_disc = _col(r, 3).lower() == "yes"
+        can_cpt = _col(r, 4).lower() == "yes"
+        sid = _extract_sheet_id(_col(r, 13)) or _extract_sheet_id(_col(r, 7))
         ie_list.append({
             "row_num": idx,
             "email": email,
@@ -242,6 +243,8 @@ def route_manual_failures_to_ies(
             for i, c in enumerate((list(row) + [""] * TOTAL_SCHEMA_COLUMNS)[:TOTAL_SCHEMA_COLUMNS])
         ]
         if _col(padded, COL_PUBLISHED_STATUS).upper() in ("PUBLISHED", "ALREADY_PUBLISHED"):
+            continue
+        if not is_p0_payload(padded):
             continue
         team = _col(padded, COL_MANUAL_WORK)
         if team in ("Discovery - Manual", "SR - Manual") and d_low not in seen_disc_cand:

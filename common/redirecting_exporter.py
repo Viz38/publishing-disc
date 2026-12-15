@@ -1,0 +1,199 @@
+"""
+Batch exporter for external-redirecting domains detected pre-TC.
+
+Writes deduplicated rows (`Filter Group Name`, `Sub Filter Name`, `Primary Domain`,
+`Primary Domain Profile ID`, `Redirecting Domain`, `Redirecting Domain Profile ID`)
+to `REDIRECTING_SHEET_ID` (`1oEkrld6mwUbJFl6ZBkFry-2WBh3t2ZBnFIdAsqUhDPY`, `gid=0`)
+in batches of 10 rows, resolving Primary Domain Profile IDs in batches of 25 via
+Tracxn `POST https://platform.tracxn.com/api/2.2/domains/`.
+"""
+
+import logging
+import os
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence
+from urllib.parse import urlparse
+
+import requests
+
+from common.tracxn_domain_ingestor import get_gspread_client, retry_call
+
+logger = logging.getLogger("RedirectingExporter")
+
+TRACXN_DOMAINS_V22_URL = "https://platform.tracxn.com/api/2.2/domains/"
+TRACXN_REQUEST_SOURCE = (
+    "vishnu.bhagirathan@tracxn.com | Python | Redirecting Domain Lookup | Discovery-Engine"
+)
+
+
+def get_redirecting_sheet_id() -> str:
+    return os.getenv(
+        "REDIRECTING_SHEET_ID", "1oEkrld6mwUbJFl6ZBkFry-2WBh3t2ZBnFIdAsqUhDPY"
+    ).strip()
+
+
+def get_redirecting_sheet_gid() -> int:
+    try:
+        return int(os.getenv("REDIRECTING_SHEET_GID", "0").strip() or "0")
+    except ValueError:
+        return 0
+
+
+def normalize_host(url_or_domain: str) -> str:
+    u = str(url_or_domain or "").strip().lower()
+    if not u:
+        return ""
+    if "://" in u:
+        u = urlparse(u).netloc or u
+    u = u.split("/")[0].split("?")[0].split(":")[0]
+    if u.startswith("www."):
+        u = u[4:]
+    return u
+
+
+def lookup_primary_domain_profile_ids(
+    domains: Sequence[str],
+    tokens: Optional[Sequence[str]] = None,
+    batch_size: int = 25,
+) -> Dict[str, str]:
+    """
+    Batch-queries Tracxn v2.2 `/api/2.2/domains/` (25 domains per request) to
+    resolve `Primary Domain Profile ID` for each destination host.
+    """
+    if tokens is None:
+        raw_pool = (
+            os.getenv("TRACXN_ACCESS_TOKENS", "")
+            or os.getenv("TRACXN_API_TOKENS", "")
+            or os.getenv("TRACXN_API_TOKEN", "")
+        )
+        tok_list = [t.strip() for t in raw_pool.replace("\n", ",").split(",") if t.strip()]
+    else:
+        tok_list = [str(t).strip() for t in tokens if str(t).strip()]
+
+    unique = sorted({normalize_host(d) for d in domains if normalize_host(d) and "." in normalize_host(d)})
+    if not tok_list or not unique:
+        return {}
+
+    out: Dict[str, str] = {}
+    tok_idx = 0
+    step = max(1, min(int(batch_size), 50))
+    for i in range(0, len(unique), step):
+        batch = unique[i : i + step]
+        for attempt in range(min(3, len(tok_list))):
+            tok = tok_list[(tok_idx + attempt) % len(tok_list)]
+            try:
+                resp = requests.post(
+                    TRACXN_DOMAINS_V22_URL,
+                    headers={
+                        "accessToken": tok,
+                        "Content-Type": "application/json",
+                        "X-Request-Source": TRACXN_REQUEST_SOURCE,
+                    },
+                    json={"dataset": "tracxn", "filter": {"domain": batch}, "size": len(batch)},
+                    timeout=30,
+                )
+                if resp.status_code == 200:
+                    for item in resp.json().get("result", []):
+                        d = normalize_host(item.get("domain", ""))
+                        pid = str(item.get("id") or "").strip()
+                        if d and pid:
+                            out[d] = pid
+                    break
+                if resp.status_code in (401, 403, 429):
+                    continue
+                logger.warning(f"Redirecting lookup HTTP {resp.status_code}: {resp.text[:160]}")
+                break
+            except Exception as exc:
+                logger.warning(f"Redirecting Tracxn lookup failed: {exc}")
+                break
+        tok_idx += 1
+    return out
+
+
+def push_redirecting_domains_to_sheet(
+    records: Sequence[Dict[str, str]],
+    gc: Any = None,
+    sheet_id: Optional[str] = None,
+    gid: Optional[int] = None,
+    profile_id_lookup_fn: Optional[Callable[[List[str]], Dict[str, str]]] = None,
+    batch_size: int = 10,
+    sleep_sec: float = 1.5,
+) -> int:
+    """
+    Deduplicates redirecting domain records against existing Col E entries in
+    the Redirecting sheet and appends new rows (`A..F`) in batches of `batch_size`.
+    """
+    target_sid = (sheet_id or get_redirecting_sheet_id()).strip()
+    target_gid = get_redirecting_sheet_gid() if gid is None else gid
+    if not records or not target_sid:
+        return 0
+
+    clean_batch: List[Dict[str, str]] = []
+    seen_local: set = set()
+    for rec in records:
+        src = normalize_host(rec.get("redirecting_domain", ""))
+        dest = normalize_host(rec.get("primary_domain", ""))
+        if not src or not dest or src == dest or src in seen_local:
+            continue
+        seen_local.add(src)
+        clean_batch.append({
+            "filter_group_name": str(rec.get("filter_group_name") or "").strip(),
+            "sub_filter_name": str(rec.get("sub_filter_name") or "").strip(),
+            "primary_domain": dest,
+            "primary_profile_id": str(rec.get("primary_profile_id") or "").strip(),
+            "redirecting_domain": src,
+            "redirecting_profile_id": str(rec.get("redirecting_profile_id") or "").strip(),
+        })
+    if not clean_batch:
+        return 0
+
+    client = gc or get_gspread_client()
+    sh = retry_call(lambda: client.open_by_key(target_sid))
+    ws_list = retry_call(lambda: sh.worksheets())
+    ws = next((w for w in ws_list if getattr(w, "id", None) == target_gid), None) or sh.get_worksheet(0)
+    existing = retry_call(lambda: ws.get_all_values())
+
+    existing_src = {
+        normalize_host(r[4])
+        for r in existing[2:]
+        if len(r) > 4 and str(r[4] or "").strip()
+    }
+    pending = [r for r in clean_batch if r["redirecting_domain"] not in existing_src]
+    if not pending:
+        return 0
+
+    missing_primary = [r["primary_domain"] for r in pending if not r["primary_profile_id"]]
+    if missing_primary:
+        lookup_fn = profile_id_lookup_fn or lookup_primary_domain_profile_ids
+        resolved_pids = lookup_fn(missing_primary) or {}
+        for r in pending:
+            if not r["primary_profile_id"]:
+                r["primary_profile_id"] = str(resolved_pids.get(r["primary_domain"], "") or "").strip()
+
+    rows_out: List[List[str]] = [
+        [
+            r["filter_group_name"],
+            r["sub_filter_name"],
+            r["primary_domain"],
+            r["primary_profile_id"],
+            r["redirecting_domain"],
+            r["redirecting_profile_id"],
+        ]
+        for r in pending
+    ]
+
+    start_row = max(3, len(existing) + 1)
+    written = 0
+    step = max(1, int(batch_size))
+    for i in range(0, len(rows_out), step):
+        chunk = rows_out[i : i + step]
+        r_start = start_row + i
+        r_end = r_start + len(chunk) - 1
+        rng = f"A{r_start}:F{r_end}"
+        retry_call(lambda r=rng, c=chunk: ws.update(range_name=r, values=c, value_input_option="USER_ENTERED"))
+        written += len(chunk)
+        if sleep_sec > 0 and (i + step) < len(rows_out):
+            time.sleep(sleep_sec)
+
+    logger.info(f"Exported {written} redirecting domain(s) to {target_sid} (gid={target_gid}).")
+    return written

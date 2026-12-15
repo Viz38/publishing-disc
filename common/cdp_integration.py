@@ -174,20 +174,22 @@ def is_cdp_ready_for_publish(
     cf_if_status: str,
     if_pf_status: str,
     hashtags_added: str,
-    eligible_cpt: str,
-    cdp_res: Dict[str, str],
+    eligible_cpt: str = "Yes",
+    cdp_res: Optional[Dict[str, str]] = None,
 ) -> bool:
     """
-    Returns True only when all 7 conditions for Published Status == 'READY' hold:
-      1. Industry (AN) and Feed (AS) present
-      2. Valid SD (AL), LD (AM), and Publishing Funnel (AW)
-      3. CF->IF Movement (AZ) == DONE
-      4. IF->PF Movement (BA) == DONE
-      5. Hashtags Added (BB) non-empty
-      6. Eligible for CPT? (BC) == Yes
-      7. Company Name (BD) valid AND >= 2 of (FY, Logo, Address) valid
+    Returns True only when all Discovery Actions AND Company Data Points publishing rules hold:
+      1. Industry and Feed present
+      2. Valid SD, LD, and Publishing Funnel
+      3. CF->IF Movement == DONE
+      4. IF->PF Movement == DONE
+      5. Hashtags Added non-empty
+      6. Company Name valid AND >= 2 of (Founded Year, Address, LinkedIn) valid
     """
     from common.sr_integration import is_valid_sd_ld
+
+    if cdp_res is None:
+        cdp_res = {}
 
     if not str(if_num or "").strip() or not str(feed_num or "").strip():
         return False
@@ -201,7 +203,7 @@ def is_cdp_ready_for_publish(
         return False
     if not str(hashtags_added or "").strip():
         return False
-    if str(eligible_cpt or "").strip().lower() != "yes":
+    if eligible_cpt and str(eligible_cpt).strip().lower() == "no":
         return False
 
     invalid = {"", "-", VAL_NOT_FOUND, VAL_MISMATCH}
@@ -209,12 +211,12 @@ def is_cdp_ready_for_publish(
     if cn.upper() in invalid:
         return False
     fy_val = str(cdp_res.get("fy") or "").strip()
-    logo_val = str(cdp_res.get("logo") or "").strip()
     addr_val = str(cdp_res.get("address") or "").strip()
+    li_val = str(cdp_res.get("linkedin") or "").strip()
     other_valid = sum([
         1 if (fy_val.upper() not in invalid and bool(_YEAR_RE.fullmatch(fy_val))) else 0,
-        1 if (logo_val.upper() not in invalid and logo_val.startswith(("http://", "https://"))) else 0,
         1 if (addr_val.upper() not in invalid and len(addr_val) >= 3) else 0,
+        1 if (li_val.upper() not in invalid and "linkedin.com/" in li_val.lower()) else 0,
     ])
     return other_valid >= 2
 
@@ -230,11 +232,11 @@ def classify_manual_team_with_reason(
     feed_verification: str = "",
 ) -> Tuple[str, str]:
     """
-    Returns (team, reason) for Col BK and Col BL on failure:
+    Returns (team, reason) for Col BH (Manual Work to be done) on P0 domains:
       - ('Discovery - Manual', <reason>)
       - ('SR - Manual', <reason>)
       - ('CPT - Manual', <reason>)
-      - ('', '') (no failure)
+      - ('', '') (no failure or redirecting)
     """
     from common.sr_integration import is_valid_sd_ld
 
@@ -243,14 +245,14 @@ def classify_manual_team_with_reason(
     if_up = str(if_num or "").strip().upper()
     feed_up = str(feed_num or "").strip().upper()
 
+    if u_up == "REDIRECTION":
+        return "", ""
     if u_up == "NOT WORKING":
         return "Discovery - Manual", "Website not working (DNS/HTTP unreachable)"
     if u_up == "PARKED":
         return "Discovery - Manual", "Website parked"
-    if u_up == "REDIRECTION":
-        return "Discovery - Manual", "Website redirects to external domain"
     if not x_up.startswith("SUCCESS"):
-        return "Discovery - Manual", f"Unable to scrape website (Col Q: {col_x or 'empty'})"
+        return "Discovery - Manual", f"Unable to scrape website (Status: {col_x or 'empty'})"
     if not if_up or if_up in ("ESCALATED", "MARKED_IRRELEVANT", "SNOOZED", "FAILED"):
         return "Discovery - Manual", f"Industry Prediction failure/escalated ({if_num or 'empty'})"
     if not feed_up or feed_up in ("ESCALATED", "FAILED"):
@@ -263,22 +265,21 @@ def classify_manual_team_with_reason(
 
     invalid = {"", "-", VAL_NOT_FOUND, VAL_MISMATCH}
     cn = str(cdp_res.get("company_name") or "").strip().upper()
-    missing_fields = [
-        label
-        for k, label in (
-            ("fy", "FY"),
-            ("logo", "Logo"),
-            ("address", "Address"),
-            ("social_media", "Social Media"),
-            ("contact_details", "Contact Details"),
-        )
-        if str(cdp_res.get(k) or "").strip().upper() in invalid
-    ]
-    found_count = 5 - len(missing_fields)
+    fy_val = str(cdp_res.get("fy") or "").strip()
+    addr_val = str(cdp_res.get("address") or "").strip()
+    li_val = str(cdp_res.get("linkedin") or "").strip()
+    missing_core = []
+    if fy_val.upper() in invalid or not _YEAR_RE.fullmatch(fy_val):
+        missing_core.append("FY")
+    if addr_val.upper() in invalid or len(addr_val) < 3:
+        missing_core.append("Address")
+    if li_val.upper() in invalid or "linkedin.com/" not in li_val.lower():
+        missing_core.append("Linkedin")
+    found_core = 3 - len(missing_core)
     if cn in invalid:
-        return "CPT - Manual", f"Missing Company Name; missing CDP: {', '.join(missing_fields)}"
-    if found_count < 2:
-        return "CPT - Manual", f"Only {found_count}/5 secondary CDP fields found; missing: {', '.join(missing_fields)}"
+        return "CPT - Manual", f"Missing Company Name; missing core CDP: {', '.join(missing_core)}"
+    if found_core < 2:
+        return "CPT - Manual", f"Only {found_core}/3 core CDP fields found; missing: {', '.join(missing_core)}"
 
     return "", ""
 

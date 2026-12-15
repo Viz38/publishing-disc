@@ -37,10 +37,10 @@ def build_fleet_nodes() -> Dict[int, Dict[str, Any]]:
     fleet_count = get_fleet_sheet_count()
     fleet_domain = os.getenv("FLEET_DOMAIN", "rajath.world").strip() or "rajath.world"
     defaults = {
-        1: {"name": "Sheet 1 (CF-1)", "port": 8769, "host": f"5080-sheet1.{fleet_domain}", "folder": "Sheet1", "id": "1IWXqnR52IzpFewE0QS0tlJFT65nJE_fmIoJs8ps9nZo"},
-        2: {"name": "Sheet 2 (CF-2)", "port": 8770, "host": f"5080-sheet2.{fleet_domain}", "folder": "Sheet2", "id": "1QGraMZOJjc-EIZlt_CieOVpr1jxw6tLa_QnWgWHou5I"},
-        3: {"name": "Sheet 3 (CF-3)", "port": 8771, "host": f"5321-sheet3.{fleet_domain}", "folder": "Sheet3", "id": "1MHdkFCsoAY0V7ix_pJ5SpWFq3EFpJEug2ntJk1FkEl8"},
-        4: {"name": "Sheet 4 (Filter-V2)", "port": 8772, "host": f"5321-sheet4.{fleet_domain}", "folder": "Sheet4", "id": "1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM"},
+        1: {"name": "Sheet 1 (FWD Engine 1)", "port": 8769, "host": f"5080-sheet1.{fleet_domain}", "folder": "Sheet1", "id": os.getenv("SHEET1_ID", "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg").strip()},
+        2: {"name": "Sheet 2 (FWD Engine 2)", "port": 8770, "host": f"5080-sheet2.{fleet_domain}", "folder": "Sheet2", "id": os.getenv("SHEET2_ID", "1PxCnjnDPBhgwSz53hs3mXMXdSkHB3LqDM_oZe00Cy00").strip()},
+        3: {"name": "Sheet 3 (FWD Engine 3)", "port": 8771, "host": f"5321-sheet3.{fleet_domain}", "folder": "Sheet3", "id": os.getenv("SHEET3_ID", "1rjLjNxnwwAkU5u2pH42bCOXRN-aSoIpac7c-Ffdd2dg").strip()},
+        4: {"name": "Sheet 4 (FWD Engine 4)", "port": 8772, "host": f"5321-sheet4.{fleet_domain}", "folder": "Sheet4", "id": os.getenv("SHEET4_ID", "1rAtY-yHOv2by40hHlqybf3RiMOxuizukoIpAeXyYsls").strip()},
         5: {"name": "Testing Fleet Sheet 1", "port": 8769, "host": f"9048-sheet1.{fleet_domain}", "folder": "Sheet1", "id": "1XT_GlvBf2BGO4cEiskpUsK2Fzc5PzB-tcRHFMubDXbk"},
     }
     nodes: Dict[int, Dict[str, Any]] = {}

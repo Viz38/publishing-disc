@@ -112,11 +112,11 @@ async def bulk_sync_cache_to_sheet(
 
         if sheet_needs_sync:
             hydrated, _ = local_cache.hydrate_row_from_cache(domain, r)
-            full_49 = local_cache.build_57col_write_row(domain, hydrated)
+            full_62 = local_cache.build_57col_write_row(domain, hydrated)
             # Update pf_data in memory immediately so downstream checks see it!
-            pf_data[idx] = full_49
+            pf_data[idx] = full_62
             row_num = start_row_num + idx
-            write_slice = full_49[12:]  # Cols M..AW (37 columns)
+            write_slice = full_62[17:]  # Cols R..BJ (45 columns)
             pending_updates.append((row_num, write_slice))
 
     if not pending_updates:
@@ -135,9 +135,9 @@ async def bulk_sync_cache_to_sheet(
         end_r = chunk[-1][0]
         chunk_rows = [x[1] for x in chunk]
         try:
-            await write_sheet_fn(client, sheet_id, sheet_name, chunk_rows, start_r, start_col=13)
+            await write_sheet_fn(client, sheet_id, sheet_name, chunk_rows, start_r, start_col=18)
             synced_count += len(chunk_rows)
-            logger.info(f"✨ [Bulk Cache Sync] Flushed chunk {ci}/{len(chunks)} ({len(chunk_rows)} rows: M{start_r}:AW{end_r}) in 1 API call!")
+            logger.info(f"✨ [Bulk Cache Sync] Flushed chunk {ci}/{len(chunks)} ({len(chunk_rows)} rows: R{start_r}:BJ{end_r}) in 1 API call!")
             await asyncio.sleep(0.5)
         except Exception as ex:
             logger.error(f"Error flushing bulk cache chunk {ci} (rows {start_r}-{end_r}): {ex}")

@@ -25,7 +25,7 @@ class BulkSheetPusher:
         batch_size: int = 50,
         start_row: int = 3,
         max_cell_len: int = 49000,
-        schema_cols: int = 49,
+        schema_cols: int = 62,
         start_col: Optional[int] = None
     ):
         self.csv_path = csv_path
@@ -35,7 +35,7 @@ class BulkSheetPusher:
         self.start_row = start_row
         self.max_cell_len = max_cell_len
         self.schema_cols = schema_cols
-        self.start_col = start_col if start_col is not None else (1 if schema_cols in (49, 57) else 4)
+        self.start_col = start_col if start_col is not None else (1 if schema_cols in (49, 57, 62) else 4)
 
     def load_records(self) -> List[Dict[str, str]]:
         """Loads non-empty records from the CSV file."""
@@ -53,8 +53,8 @@ class BulkSheetPusher:
 
     def build_sheet_row(self, record: Dict[str, str], is_cf_sheet: bool = True) -> List[Any]:
         """Converts a CSV cache record into an optimized 57-col or 70-col Google Sheet row."""
-        if self.schema_cols in (49, 57):
-            dummy_row = [""] * 49
+        if self.schema_cols in (49, 57, 62):
+            dummy_row = [""] * 62
             full_row = LocalSheetCache.build_57col_write_row(
                 record.get("domain", ""),
                 dummy_row,

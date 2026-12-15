@@ -1,6 +1,66 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Production Upgrade Hardening: Legacy 49/57/67-Col CSV Auto-Converter, Option A Sheet Cutover, Partial Pre-Crawl Resume & API/Script Fixes
+Files changed:
+- `common/schema_constants.py`
+- `common/advance_precrawl.py`
+- `common/daily_lifecycle.py`
+- `common/dashboard_metrics.py`
+- `common/pipeline_engine.py`
+- `common/sr_integration.py`
+- `Sheet1/api.py`, `Sheet2/api.py`, `Sheet3/api.py`, `Sheet4/api.py`
+- `control.sh`
+- `pyproject.toml`
+Reason:
+1. Added deterministic `convert_legacy_row_to_62col()` and atomic `auto_upgrade_csv_to_62col()` so legacy 49-col, 57-col, and 67-col `next_day_pre_crawl.csv` / `local_sheet.csv` files auto-convert cleanly to canonical 62-col (`A..BJ`) without column shifting (hydrating 49-col `tc_job_id` from `discovery_cache.csv`).
+2. Enforced Option A clean sheet cutover across `Sheet1..4/api.py`: `.env` `CF_SHEET_ID` always wins over stale `.execution_state.json` `sheet_id` on startup and supervisor auto-resume (skipping legacy-sheet auto-resume and resetting execution state when `CF_SHEET_ID` changes).
+3. Fixed `Sheet1..4/api.py` startup async schema check (`asyncio.run(ensure_operations_62col_schema(ws))`), wired `Sheet1/api.py` to `common.ie_router.run_ie_clear_time_monitor` (replacing legacy `common.manual_router`), added startup `resume_incomplete_precrawl_if_needed()` to upgrade/resume partial `next_day_pre_crawl.csv` Job IDs, synced `ONE_SHOT_MODE` across `Sheet2..4/api.py`, and fixed `/discovery/status` `total_nim_keys`/`active_nim_keys` to use `get_combined_nim_keys_from_env()`.
+4. Fixed `common/advance_precrawl.py` (`LocalSheetCache` CSV file path instead of directory, pre-save + `save_folder=folder` 500-row checkpointing in `run_precrawl_for_sheet`, `count_precrawl_pending_jobs`, and 62-col rollover conversion) and `common/daily_lifecycle.py` (`TOTAL_SCHEMA_COLUMNS - 1` synthetic rows).
+5. Fixed `common/pipeline_engine.py` redirecting exporter calls (`asyncio.to_thread(push_redirecting_domains_to_sheet, ...)` without invalid `session=` kwarg), `probe_homepage_for_tc` contract (`"REDIRECTING"` + `"urls"`), and strict `ENABLE_TRACXN_WRITE_APIS=false` dry-run guards across `WriteAPI_Domain_Funnel[_async]`, `Domain_HashTag[_async]`, `Domain_HashTag_Remove_async`, and `common/sr_integration.py` `sync_sr_profile_descriptions_async`.
+6. Updated `control.sh` to source `.env` BEFORE building `ALL_SHEET_IDS` with new `FWD Engine 1..4` defaults, and synced missing runtime dependencies (`google-api-python-client`, `lxml`, `tld`, `pyyaml`, `zstandard`, `websockets`) into `pyproject.toml`.
+Related tests:
+- `Temp_Test/test_upgrade_backward_compat.py` (9/9 passed)
+- `Temp_Test/test_operations_62col_e2e.py` (13/13 passed)
+- `Temp_Test/test_operations_sr_integration.py` (9/9 passed)
+- `Temp_Test/test_website_classifier.py` (6/6 passed)
+- `Temp_Test/test_permanent_snapshot_fix.py` (4/4 passed)
+- `Temp_Test/run_local_operations_dry_run.py` (3/3 live sample domains passed end-to-end with `ENABLE_TRACXN_WRITE_APIS=false`)
+
+## [2026-12-16] Full Operations Branch Alignment: 62-Col FWD Engine 1..4 Schema, LD-Only Predictions, Multi-Page TC (HTML/MD Split), CPT Extractor, 14-Col SS Console & P0-Only Roster Routing
+Files changed:
+- `.env` (local env — gitignored)
+- `Sheet1/config.py`, `Sheet2/config.py`, `Sheet3/config.py`, `Sheet4/config.py`
+- `common/schema_constants.py`
+- `common/sr_integration.py`
+- `common/local_cache.py`
+- `common/budget_allocator.py`
+- `common/redirecting_exporter.py` (new)
+- `common/waterfall_scraper.py`
+- `common/tech_crawler.py`
+- `common/tracxn_domain_ingestor.py`
+- `common/advance_precrawl.py`
+- `common/cdp_integration.py`
+- `common/cpt_extractor.py` (restored & wired)
+- `common/pipeline_engine.py`
+- `common/ss_handoff.py` (restored & updated to 14-col `Console`)
+- `common/ie_router.py` (restored & aligned to 62-col + P0-only Col N)
+- `common/manual_router.py`
+- `common/bulk_sync.py`, `common/bulk_pusher.py`, `common/backlog_manager.py`
+- `common/fleet_deduplicator.py`, `common/fleet_orchestrator.py`, `common/mis_reporter.py`, `common/upload_local_csv_to_sheet.py`
+- `scripts/migrate_main_to_operations.py` (restored & updated to 62-col)
+Reason:
+1. Aligned the entire Operations branch to the canonical 62-column (`A..BJ`) `FWD Engine 1..4` schema (`1rAOTa...`, `1PxCnj...`, `1rjLjN...`, `1rAtY-...`) and env-only Master Budget sheet (`PAYLOAD_BUDGET_SHEET_ID` = `1eVKXWn...`, `Production Budget Allocation`, `gid=141654944`).
+2. Added pre-TC `WaterfallScraper.probe_homepage_for_tc(..., max_internal_pages=10)` to classify Redirecting/Parked/Not Working before TC, export external redirecting domains to `1oEkrld...` in batches of 10 with Primary Domain Profile IDs queried via `platform.tracxn.com/api/2.2/domains/` in batches of 25, and submit homepage + up to 10 internal pages to TC with newline-aligned `Cols U..AG` and separate Markdown (for SD/LD) vs HTML (for CDP) aggregation.
+3. Wired `.env`-driven stage models & separate sharded NIM key pools (`NIM_SD_LD_API_KEYS` `thinking=false`, `NIM_IF_API_KEYS` `thinking=true`, `NIM_FEED_API_KEYS` `thinking=true`), LD-only Industry/Feed/Feed Check predictions, single-pass Feed Check (`FEED_CHECK_SPECIFIC_MODEL` / `FEED_CHECK_GENERAL_MODEL`, `TEMP=0`, no recheck), and strict 4-field Discovery Actions gate (`Industry`, `Feed`+FeedCheck, `SD`, `LD`).
+4. Wired parallel HTML-based `common/cpt_extractor.py` (`extract_company_data_points` + `execute_cpt_write_api`): always persists fetched CDP points (`publish_eligible=False`, including on Feed Check == `No`), publishes (`publish_eligible=True`, `Col BF = "Published"`) when Discovery Actions are done AND `Company Name` + >=2 of `[FY, Address, Linkedin]` are present, and pushes to the 14-column (`A..N`) SS `Console` sheet (`1aUrcs...`, `gid=0`).
+5. Enforced P0-only manual curation routing to Roster Col N (`1zdO4I...`, `gid=462483284`) 37-col `Console` tabs (`Col BI` Curation Sheet / `Col BJ` CDP Sheet), dropping non-P0 Feed Check `No` rows cleanly and applying non-P0 Tracxn snoozes (Parked 90d, Not Working 90d, Unable to scrape 30d; Redirecting untouched).
+Related tests:
+- `Temp_Test/test_operations_62col_e2e.py` (13/13 passed)
+- `Temp_Test/test_operations_sr_integration.py` (9/9 passed)
+- `Temp_Test/test_website_classifier.py` (6/6 passed)
+- `Temp_Test/test_permanent_snapshot_fix.py` (4/4 passed)
+
 ## [2026-12-16] Migrate Operations Branch to 49-Column Schema (`A..AW`), Auto-Migration, Single-Pass Feed Check & Non-Blocking Log Tailing
 Files changed:
 - `common/schema_constants.py`

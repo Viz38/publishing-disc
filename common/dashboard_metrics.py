@@ -18,6 +18,7 @@ from common.schema_constants import (
     COL_WRITE_API_PF_STATUS,
     COL_WRITE_API_STATUS,
     TOTAL_SCHEMA_COLUMNS,
+    convert_legacy_row_to_62col,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,10 +57,7 @@ def normalize_domain(domain: Any) -> str:
 
 
 def _pad_57(row: Sequence[Any]) -> List[str]:
-    out = [str(x) if x is not None else "" for x in row[:TOTAL_SCHEMA_COLUMNS]]
-    if len(out) < TOTAL_SCHEMA_COLUMNS:
-        out.extend([""] * (TOTAL_SCHEMA_COLUMNS - len(out)))
-    return out
+    return convert_legacy_row_to_62col(row)
 
 
 def hydrate_row_from_cache(

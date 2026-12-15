@@ -210,22 +210,6 @@ ensure_system_dependencies() {
 ensure_system_dependencies
 
 
-ALL_FOLDERS=("Sheet1" "Sheet2" "Sheet3" "Sheet4")
-ALL_PORTS=(${SHEET1_PORT:-8769} ${SHEET2_PORT:-8770} ${SHEET3_PORT:-8771} ${SHEET4_PORT:-8772})
-ALL_NAMES=("discovery-cf1" "discovery-cf2" "discovery-cf3" "discovery-filterv2")
-ALL_TITLES=("CF-1" "CF-2" "CF-3" "Filter-V2")
-ALL_SHEET_IDS=(
-    "${SHEET1_ID:-${CF_SHEET_ID:-1IWXqnR52IzpFewE0QS0tlJFT65nJE_fmIoJs8ps9nZo}}"
-    "${SHEET2_ID:-1QGraMZOJjc-EIZlt_CieOVpr1jxw6tLa_QnWgWHou5I}"
-    "${SHEET3_ID:-1MHdkFCsoAY0V7ix_pJ5SpWFq3EFpJEug2ntJk1FkEl8}"
-    "${SHEET4_ID:-1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM}"
-)
-FOLDERS=("${ALL_FOLDERS[@]}")
-PORTS=("${ALL_PORTS[@]}")
-NAMES=("${ALL_NAMES[@]}")
-TITLES=("${ALL_TITLES[@]}")
-SHEET_IDS=("${ALL_SHEET_IDS[@]}")
-
 GREEN='\033[0;32m'
 BLUE='\033[0;34m'
 YELLOW='\033[1;33m'
@@ -241,7 +225,7 @@ get_python() {
     echo ""
 }
 
-# Load environment variables from .env
+# Load environment variables from .env BEFORE evaluating port & sheet ID defaults
 if [ -f "$BASE_DIR/.env" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
         [[ "$line" =~ ^[[:space:]]*# ]] && continue
@@ -267,6 +251,22 @@ if [ -f "$BASE_DIR/.env" ]; then
         export GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON
     fi
 fi
+
+ALL_FOLDERS=("Sheet1" "Sheet2" "Sheet3" "Sheet4")
+ALL_PORTS=(${SHEET1_PORT:-8769} ${SHEET2_PORT:-8770} ${SHEET3_PORT:-8771} ${SHEET4_PORT:-8772})
+ALL_NAMES=("discovery-cf1" "discovery-cf2" "discovery-cf3" "discovery-filterv2")
+ALL_TITLES=("FWD-1" "FWD-2" "FWD-3" "FWD-4")
+ALL_SHEET_IDS=(
+    "${SHEET1_ID:-${CF_SHEET_ID:-1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg}}"
+    "${SHEET2_ID:-1PxCnjnDPBhgwSz53hs3mXMXdSkHB3LqDM_oZe00Cy00}"
+    "${SHEET3_ID:-1rjLjNxnwwAkU5u2pH42bCOXRN-aSoIpac7c-Ffdd2dg}"
+    "${SHEET4_ID:-1rAtY-yHOv2by40hHlqybf3RiMOxuizukoIpAeXyYsls}"
+)
+FOLDERS=("${ALL_FOLDERS[@]}")
+PORTS=("${ALL_PORTS[@]}")
+NAMES=("${ALL_NAMES[@]}")
+TITLES=("${ALL_TITLES[@]}")
+SHEET_IDS=("${ALL_SHEET_IDS[@]}")
 
 PYTHON_CMD=$(get_python)
 CURRENT_USER=$(whoami)

@@ -31,10 +31,10 @@ def build_target_sheets() -> List[Dict[str, Any]]:
     from common.key_manager import get_fleet_sheet_count
     fleet_count = get_fleet_sheet_count()
     defaults = [
-        {"num": 1, "id": "1IWXqnR52IzpFewE0QS0tlJFT65nJE_fmIoJs8ps9nZo", "name": "Sheet 1 (CF-1)"},
-        {"num": 2, "id": "1QGraMZOJjc-EIZlt_CieOVpr1jxw6tLa_QnWgWHou5I", "name": "Sheet 2 (CF-2)"},
-        {"num": 3, "id": "1MHdkFCsoAY0V7ix_pJ5SpWFq3EFpJEug2ntJk1FkEl8", "name": "Sheet 3 (CF-3)"},
-        {"num": 4, "id": "1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM", "name": "Sheet 4 (Filter-V2)"},
+        {"num": 1, "id": os.getenv("SHEET1_ID", "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg").strip(), "name": "Sheet 1 (FWD Engine 1)"},
+        {"num": 2, "id": os.getenv("SHEET2_ID", "1PxCnjnDPBhgwSz53hs3mXMXdSkHB3LqDM_oZe00Cy00").strip(), "name": "Sheet 2 (FWD Engine 2)"},
+        {"num": 3, "id": os.getenv("SHEET3_ID", "1rjLjNxnwwAkU5u2pH42bCOXRN-aSoIpac7c-Ffdd2dg").strip(), "name": "Sheet 3 (FWD Engine 3)"},
+        {"num": 4, "id": os.getenv("SHEET4_ID", "1rAtY-yHOv2by40hHlqybf3RiMOxuizukoIpAeXyYsls").strip(), "name": "Sheet 4 (FWD Engine 4)"},
     ]
     out: List[Dict[str, Any]] = []
     for item in defaults[:fleet_count]:
@@ -625,7 +625,7 @@ def clean_and_deduplicate_all_sheets(
                 # Blanks Col A and Col U so engine skips row and never creates TC job ID
                 clear_ranges = []
                 for row_num, dom, reason in s_dups:
-                    clear_ranges.append(f"A{row_num}:AW{row_num}")
+                    clear_ranges.append(f"A{row_num}:BJ{row_num}")
                     logger.info(f"  - Purging Row {row_num}: '{dom}' ({reason})")
 
                 # In gspread, batch_clear accepts a list of range strings

@@ -26,12 +26,28 @@ from common.storage_cleaner import clean_old_storage
 from common.gsheet_circuit_breaker import is_csv_only_mode, set_csv_only_mode, is_doc_too_large_error
 from common.domain_filter_validator import is_domain_leaked, batch_validate_domains
 from common.daily_lifecycle import get_effective_budget, classify_filter_category
-from common.local_cache import get_now_ist, LocalSheetCache
+from common.local_cache import get_now_ist, is_5am_ist_cutoff, is_pid_alive, LocalSheetCache
+from common.dashboard_metrics import load_cache_map
 from common.dynamic_domain_fetcher import DynamicDomainFetcher
 from common.schema_constants import (
+    COL_CRAWLING_STATUS,
+    COL_DOMAIN_PROFILE_ID,
+    COL_ERROR_REASON,
+    COL_FILTER_GROUP_NAME,
+    COL_FILTER_NAME,
     COL_SCRAPING_PICK_TIME,
     COL_SCRAPING_STATUS,
     COL_SCRAPING_TYPE,
+    COL_TC_FINAL_URL,
+    COL_TC_JOB_GEN_TIME,
+    COL_TC_JOB_ID,
+    COL_TC_STATUS,
+    COL_TC_URL,
+    TOTAL_SCHEMA_COLUMNS,
+    auto_upgrade_csv_to_62col,
+    build_op_company_row,
+    convert_legacy_row_to_62col,
+    sanitize_precrawl_row_to_op,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
@@ -40,10 +56,10 @@ logger = logging.getLogger("AdvancePreCrawl")
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
 
 TARGET_SHEETS = [
-    {"num": 1, "id": os.getenv("SHEET1_ID", "1IWXqnR52IzpFewE0QS0tlJFT65nJE_fmIoJs8ps9nZo"), "name": "Sheet 1 (CF-1)", "folder": "Sheet1"},
-    {"num": 2, "id": os.getenv("SHEET2_ID", "1QGraMZOJjc-EIZlt_CieOVpr1jxw6tLa_QnWgWHou5I"), "name": "Sheet 2 (CF-2)", "folder": "Sheet2"},
-    {"num": 3, "id": os.getenv("SHEET3_ID", "1MHdkFCsoAY0V7ix_pJ5SpWFq3EFpJEug2ntJk1FkEl8"), "name": "Sheet 3 (CF-3)", "folder": "Sheet3"},
-    {"num": 4, "id": os.getenv("SHEET4_ID", "1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM"), "name": "Sheet 4 (Filter-V2)", "folder": "Sheet4"},
+    {"num": 1, "id": (os.getenv("SHEET1_ID") or "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg").strip(), "name": "Sheet 1 (FWD-1)", "folder": "Sheet1"},
+    {"num": 2, "id": (os.getenv("SHEET2_ID") or "1PxCnjnDPBhgwSz53hs3mXMXdSkHB3LqDM_oZe00Cy00").strip(), "name": "Sheet 2 (FWD-2)", "folder": "Sheet2"},
+    {"num": 3, "id": (os.getenv("SHEET3_ID") or "1rjLjNxnwwAkU5u2pH42bCOXRN-aSoIpac7c-Ffdd2dg").strip(), "name": "Sheet 3 (FWD-3)", "folder": "Sheet3"},
+    {"num": 4, "id": (os.getenv("SHEET4_ID") or "1rAtY-yHOv2by40hHlqybf3RiMOxuizukoIpAeXyYsls").strip(), "name": "Sheet 4 (FWD-4)", "folder": "Sheet4"},
 ]
 
 FUNNELS = [
@@ -78,7 +94,7 @@ def retry_call(fn, max_retries=10, delay=5):
             time.sleep(sleep_time)
             delay = min(delay * 2, 60)
 
-def parse_company_to_57col(
+def parse_company_to_62col(
     company: Dict[str, Any],
     filter_group_name: str,
     filter_group_id: str,
@@ -87,52 +103,23 @@ def parse_company_to_57col(
     payload_str: str,
     funnel_name: str,
     funnel_id: str,
-    added_time_str: str
+    added_time_str: str,
 ) -> List[str]:
-    from common.schema_constants import (
-        COL_SCRAPING_STATUS,
-        COL_SCRAPING_TYPE,
-        COL_SOURCE,
-        TOTAL_SCHEMA_COLUMNS,
+    return build_op_company_row(
+        company=company,
+        funnel_name=funnel_name,
+        funnel_id=funnel_id,
+        filter_group_name=filter_group_name,
+        filter_group_id=filter_group_id,
+        filter_name=filter_name,
+        filter_id=filter_id,
+        payload_str=payload_str,
+        added_time_str=added_time_str,
     )
-    row = ["" for _ in range(TOTAL_SCHEMA_COLUMNS)]
-    row[0] = company.get("domain", "")
-    row[1] = funnel_name
-    row[2] = funnel_id
-    row[3] = filter_group_name
-    row[4] = filter_group_id
-    row[5] = filter_name
-    row[6] = filter_id
-    row[7] = payload_str
-    row[8] = company.get("tracxnUrl", "") or f"https://tracxn.com/d/companies/{company.get('id', '')}"
-    row[9] = str(company.get("domainStatus", ""))
-    row[10] = str(company.get("domainProfileId", "") or company.get("id", ""))
-    row[11] = str(company.get("globalPublishedStatus", ""))
-    row[COL_SOURCE] = filter_name or "CF Pre-Crawl"
 
-    # Check if hashtags contain bu_llm_sr_incorrectprediction
-    kws = company.get("keywords", {}) or {}
-    hash_tags = kws.get("hashTags", [])
-    raw_tags = []
-    if isinstance(hash_tags, list):
-        raw_tags.extend(str(t).strip().lower() for t in hash_tags)
-    elif isinstance(hash_tags, str):
-        raw_tags.extend(t.strip().lower() for t in hash_tags.split(","))
-    c_ht = company.get("hashTags", [])
-    if isinstance(c_ht, list):
-        raw_tags.extend(str(t).strip().lower() for t in c_ht)
-    elif isinstance(c_ht, str):
-        raw_tags.extend(t.strip().lower() for t in c_ht.split(","))
 
-    if any("bu_llm_sr_incorrectprediction" in t for t in raw_tags):
-        detailed_desc = str(company.get("detailedDescription") or "").strip()
-        if detailed_desc and len(detailed_desc) > 10:
-            row[COL_SCRAPING_STATUS] = "SUCCESS"
-            row[COL_SCRAPING_TYPE] = "Tracxn Desc"
-        # If detailedDescription is absent/empty, do NOT bypass scraping/summarization!
-        # Domain proceeds through normal flow (live scraping via TC/Waterfall + NIM 70B summarization).
-
-    return row
+parse_company_to_57col = parse_company_to_62col
+parse_company_to_67col = parse_company_to_62col
 
 def initialize_fleet_exclusion_pool(gc=None) -> Set[str]:
     from common.fleet_deduplicator import DailyProcessedRegistry, TARGET_SHEETS as FLEET_TARGET_SHEETS
@@ -434,15 +421,34 @@ def fetch_domains_for_sheet(
     logger.info(f"Fetched {len(new_rows_57)} unique domains for sheet {sheet_id}")
     return new_rows_57
 
-async def generate_job_ids_for_rows(rows: List[List[str]], concurrency: int = 25, save_folder: Optional[str] = None) -> List[List[str]]:
+async def generate_job_ids_for_rows(
+    rows: List[List[str]],
+    concurrency: int = 25,
+    save_folder: Optional[str] = None,
+    max_internal_pages: int = 10,
+) -> List[List[str]]:
     """
-    Submits domains to Tracxn Tech Crawler API concurrently to create Job IDs.
-    Populates Col O (Pick Time), Col Q ('PROCESSING'/'FAILED'), Col R ('Tech Crawler'), and persists tc_job_id in LocalSheetCache.
-    Skips rows where a valid Job ID is already present, and periodically persists progress if save_folder is passed.
+    Pre-TC homepage classification + multi-page Tech Crawler job generation:
+      1. Runs WaterfallScraper.probe_homepage_for_tc() on each homepage first to classify
+         REDIRECTING, PARKED, or NOT_WORKING before TC submission.
+      2. External REDIRECTING domains are skipped from TC and exported in batches of 10
+         to REDIRECTING_SHEET_ID (`1oEkrld...`).
+      3. PARKED / NOT_WORKING domains are skipped from TC with error reason recorded.
+      4. WORKING domains submit homepage + up to `max_internal_pages` (10) internal pages
+         individually to TC, recording all Job IDs newline-joined in Col U (`COL_TC_JOB_ID`)
+         with aligned TimeStamp (`Col V`), Status (`Col W`), and URL (`Col AE`).
     """
+    from common.waterfall_scraper import WaterfallScraper
+    from common.redirecting_exporter import push_redirecting_domains_to_sheet
+
     token_manager = TracxnKeyManager()
     tc_client = TechCrawlerClient(token_rotator=token_manager)
-    precrawl_cache = LocalSheetCache(os.path.join(BASE_DIR, save_folder)) if save_folder else None
+    precrawl_cache = (
+        LocalSheetCache(os.path.join(BASE_DIR, save_folder, "discovery_cache.csv"))
+        if save_folder
+        else None
+    )
+    redirecting_records: List[Dict[str, str]] = []
 
     connector = aiohttp.TCPConnector(limit=concurrency + 10, ttl_dns_cache=300)
     timeout = aiohttp.ClientTimeout(total=35)
@@ -459,6 +465,7 @@ async def generate_job_ids_for_rows(rows: List[List[str]], concurrency: int = 25
     async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
         async def _worker():
             nonlocal created_count, failed_count, skipped_count
+            wf_scraper = WaterfallScraper()
             while True:
                 try:
                     item = queue.get_nowait()
@@ -467,61 +474,133 @@ async def generate_job_ids_for_rows(rows: List[List[str]], concurrency: int = 25
 
                 try:
                     idx, r = item
+                    r = convert_legacy_row_to_62col(r)
+                    rows[idx] = r
                     domain = r[0].strip() if r and r[0] else ""
                     if domain:
+                        existing_jid = str(r[COL_TC_JOB_ID] or "").strip()
                         cached_rec = precrawl_cache.get_record(domain) if precrawl_cache else None
-                        cached_jid = str((cached_rec or {}).get("tc_job_id") or "").strip()
-                        # Skip if already populated with a valid Tech Crawler Job ID
-                        if cached_jid and cached_jid.startswith("bu-daily_render_"):
+                        cached_jid = existing_jid or str((cached_rec or {}).get("tc_job_id") or "").strip()
+                        if cached_jid and "bu-daily_render_" in cached_jid:
                             skipped_count += 1
                             continue
 
-                        # Skip if scraping bypassed
-                        if len(r) > COL_SCRAPING_STATUS and r[COL_SCRAPING_STATUS] == "SUCCESS":
+                        if str(r[COL_TC_STATUS] or "").strip().upper() in ("SUCCESS", "PARKED", "NOT WORKING", "REDIRECTION"):
                             skipped_count += 1
                             continue
 
-                        await asyncio.sleep(0.04)  # Small pacing
+                        await asyncio.sleep(0.04)
                         try:
-                            job_id = await tc_client.generate_job_id(session, domain)
+                            probe = await wf_scraper.probe_homepage_for_tc(
+                                session, domain, max_internal_pages=max_internal_pages
+                            )
+                            p_status = probe.get("status", "NOT_WORKING")
                             gen_time = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
-                            if job_id:
-                                r[COL_SCRAPING_PICK_TIME] = gen_time
-                                r[COL_SCRAPING_STATUS] = "PROCESSING"
-                                r[COL_SCRAPING_TYPE] = "Tech Crawler"
+
+                            if p_status == "REDIRECTING":
+                                dest_dom = str(probe.get("primary_domain") or "").strip()
+                                r[COL_CRAWLING_STATUS] = "DONE"
+                                r[COL_TC_JOB_GEN_TIME] = gen_time
+                                r[COL_TC_STATUS] = "REDIRECTION"
+                                r[COL_TC_FINAL_URL] = dest_dom or str(probe.get("final_url") or "")
+                                r[COL_ERROR_REASON] = str(probe.get("error_reason") or f"External redirect to {dest_dom}")
+                                redirecting_records.append({
+                                    "filter_group_name": str(r[COL_FILTER_GROUP_NAME] or "").strip(),
+                                    "sub_filter_name": str(r[COL_FILTER_NAME] or "").strip(),
+                                    "primary_domain": dest_dom,
+                                    "redirecting_domain": domain,
+                                    "redirecting_profile_id": str(r[COL_DOMAIN_PROFILE_ID] or "").strip(),
+                                })
                                 if precrawl_cache:
                                     precrawl_cache.save_record(domain, {
-                                        "tc_job_id": job_id,
-                                        "tc_job_gen_time": gen_time,
-                                        "tc_status": "PROCESSING",
+                                        "engineClearedStatus": "DONE",
+                                        "tc_status": "REDIRECTION",
+                                        "tc_final_url": r[COL_TC_FINAL_URL],
+                                        "tc_error_reason": r[COL_ERROR_REASON],
+                                    })
+                                skipped_count += 1
+                                continue
+
+                            if p_status in ("PARKED", "NOT_WORKING"):
+                                label = "PARKED" if p_status == "PARKED" else "NOT WORKING"
+                                r[COL_CRAWLING_STATUS] = "DONE"
+                                r[COL_TC_JOB_GEN_TIME] = gen_time
+                                r[COL_TC_STATUS] = label
+                                r[COL_TC_FINAL_URL] = str(probe.get("final_url") or "")
+                                r[COL_ERROR_REASON] = str(probe.get("error_reason") or label)
+                                if precrawl_cache:
+                                    precrawl_cache.save_record(domain, {
+                                        "engineClearedStatus": "DONE",
+                                        "tc_status": label,
+                                        "tc_final_url": r[COL_TC_FINAL_URL],
+                                        "tc_error_reason": r[COL_ERROR_REASON],
+                                    })
+                                failed_count += 1
+                                continue
+
+                            # WORKING: submit homepage + up to 10 discovered internal pages individually to TC
+                            urls_to_crawl = probe.get("urls") or [f"https://{domain}"]
+                            job_ids: List[str] = []
+                            gen_times: List[str] = []
+                            job_statuses: List[str] = []
+                            job_urls: List[str] = []
+                            for page_u in urls_to_crawl[: max_internal_pages + 1]:
+                                jid = await tc_client.generate_job_id(session, page_u)
+                                t_now = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
+                                if jid:
+                                    job_ids.append(jid)
+                                    gen_times.append(t_now)
+                                    job_statuses.append("PROCESSING")
+                                    job_urls.append(page_u)
+
+                            if job_ids:
+                                r[COL_CRAWLING_STATUS] = "DONE"
+                                r[COL_TC_JOB_ID] = "\n".join(job_ids)
+                                r[COL_TC_JOB_GEN_TIME] = "\n".join(gen_times)
+                                r[COL_TC_STATUS] = "\n".join(job_statuses)
+                                r[COL_TC_URL] = "\n".join(job_urls)
+                                if precrawl_cache:
+                                    precrawl_cache.save_record(domain, {
+                                        "engineClearedStatus": "DONE",
+                                        "tc_job_id": r[COL_TC_JOB_ID],
+                                        "tc_job_gen_time": r[COL_TC_JOB_GEN_TIME],
+                                        "tc_status": r[COL_TC_STATUS],
+                                        "tc_url": r[COL_TC_URL],
                                         "scraping_type": "Tech Crawler",
                                     })
                                 created_count += 1
                             else:
-                                r[COL_SCRAPING_PICK_TIME] = gen_time
-                                r[COL_SCRAPING_STATUS] = "FAILED"
-                                r[COL_SCRAPING_TYPE] = "Tech Crawler"
+                                r[COL_CRAWLING_STATUS] = "DONE"
+                                r[COL_TC_JOB_GEN_TIME] = gen_time
+                                r[COL_TC_STATUS] = "FAILED"
+                                r[COL_ERROR_REASON] = "Tech Crawler job generation failed"
                                 failed_count += 1
                         except Exception as e:
-                            logger.debug(f"Error generating job ID for {domain}: {e}")
+                            logger.debug(f"Error probing/generating job IDs for {domain}: {e}")
                             failed_count += 1
 
                         done = created_count + failed_count + skipped_count
                         if done % 500 == 0 or done == total:
-                            logger.info(f"Tech Crawler Job ID Generation Progress: {done}/{total} ({created_count} OK, {failed_count} FAIL, {skipped_count} ALREADY PRESENT)")
+                            logger.info(f"Pre-TC & Multi-Page Job ID Progress: {done}/{total} ({created_count} OK, {failed_count} FAIL, {skipped_count} SKIP/REDIR)")
                             if save_folder and done % 500 == 0:
                                 save_precrawl_to_csv(save_folder, rows)
                 finally:
                     queue.task_done()
 
-        # Bounded worker pool: exactly `concurrency` workers running concurrently
         workers = [asyncio.create_task(_worker()) for _ in range(concurrency)]
         await queue.join()
         for w in workers:
             w.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
 
-    logger.info(f"✅ Tech Crawler Job ID Generation Complete: {created_count} Job IDs created, {failed_count} failed out of {total}")
+    if redirecting_records:
+        try:
+            pushed = await asyncio.to_thread(push_redirecting_domains_to_sheet, redirecting_records)
+            logger.info(f"Exported {pushed}/{len(redirecting_records)} redirecting domains to Redirecting sheet.")
+        except Exception as re_err:
+            logger.warning(f"Redirecting sheet export warning: {re_err}")
+
+    logger.info(f"✅ Pre-TC & Multi-Page Job ID Generation Complete: {created_count} OK, {failed_count} failed, {skipped_count} skipped/redirecting out of {total}")
     return rows
 
 def spawn_advance_precrawl_subprocess(folder: str, sheet_num: int, budget: int = 15000) -> int:
@@ -570,10 +649,7 @@ def save_precrawl_to_csv(folder: str, rows: List[List[str]]) -> str:
         writer = csv.writer(f)
         for r in rows:
             # Pad to 49 columns
-            from common.schema_constants import TOTAL_SCHEMA_COLUMNS
-            if len(r) < TOTAL_SCHEMA_COLUMNS:
-                r = r + [""] * (TOTAL_SCHEMA_COLUMNS - len(r))
-            writer.writerow(r[:TOTAL_SCHEMA_COLUMNS])
+            writer.writerow(sanitize_precrawl_row_to_op(r))
 
     logger.info(f"💾 Saved {len(rows)} pre-crawled domains to {out_path} ({os.path.getsize(out_path) / 1024:.1f} KB)")
     try:
@@ -607,11 +683,14 @@ async def run_precrawl_for_sheet(target: Dict[str, Any], budget: Optional[int] =
         logger.warning(f"No domains fetched for {name}!")
         return 0
 
-    # 2. Concurrently generate Job IDs
-    logger.info(f"2. Concurrently generating Tech Crawler Job IDs for {len(rows)} domains...")
-    rows_with_jobs = await generate_job_ids_for_rows(rows, concurrency=25)
+    # Persist fetched domains before TC job generation so interrupted runs can cleanly resume
+    save_precrawl_to_csv(folder, rows)
 
-    # 3. Save to local CSV
+    # 2. Concurrently generate Job IDs (checkpointing every 500 rows to next_day_pre_crawl.csv)
+    logger.info(f"2. Concurrently generating Tech Crawler Job IDs for {len(rows)} domains...")
+    rows_with_jobs = await generate_job_ids_for_rows(rows, concurrency=25, save_folder=folder)
+
+    # 3. Save final rows to local CSV
     save_precrawl_to_csv(folder, rows_with_jobs)
 
     elapsed = time.time() - t0
@@ -666,6 +745,80 @@ async def run_full_advance_precrawl(budget_per_sheet: Optional[int] = None):
 def get_precrawl_csv_path(folder: str) -> str:
     return os.path.join(BASE_DIR, folder, "next_day_pre_crawl.csv")
 
+
+def count_precrawl_pending_jobs(csv_path: str) -> int:
+    """
+    Counts rows in `next_day_pre_crawl.csv` that still need pre-TC probing / TC Job ID
+    generation (i.e., non-empty domain, no `bu-daily_render_` Job ID in Col U, and no
+    terminal pre-TC status in Col W).
+    """
+    if not csv_path or not os.path.exists(csv_path) or os.path.getsize(csv_path) == 0:
+        return 0
+    terminal_statuses = {"SUCCESS", "PARKED", "NOT WORKING", "REDIRECTION", "FAILED"}
+    pending = 0
+    try:
+        with open(csv_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+            for r in csv.reader(f):
+                if not r or not str(r[0] or "").strip():
+                    continue
+                norm = convert_legacy_row_to_62col(r)
+                jid = str(norm[COL_TC_JOB_ID] or "").strip()
+                st = str(norm[COL_TC_STATUS] or "").strip().upper()
+                if ("bu-daily_render_" in jid) or (st in terminal_statuses):
+                    continue
+                pending += 1
+    except Exception as e:
+        logger.warning(f"Failed counting pending pre-crawl jobs in {csv_path}: {e}")
+    return pending
+
+
+async def resume_incomplete_precrawl_if_needed(sheet_num: int, folder: str) -> int:
+    """
+    Startup backward-compatibility & partial-prefetch resume hook:
+      1. If `<folder>/next_day_pre_crawl.csv` exists in a legacy 49/57/67-col layout,
+         atomically auto-upgrades it in-place to the canonical 62-col (`A..BJ`) layout
+         (hydrating `tc_job_id` from `discovery_cache.csv` when available).
+      2. If any staged rows still lack TC Job IDs (e.g. desktop restarted mid-way through
+         background Job ID generation) and no pre-crawl subprocess is already running,
+         resumes background Job ID generation for only the pending rows.
+    Returns the number of pending rows scheduled for resume (0 if complete or skipped).
+    """
+    csv_path = get_precrawl_csv_path(folder)
+    if not os.path.exists(csv_path) or os.path.getsize(csv_path) == 0:
+        return 0
+
+    sheet_dir = os.path.join(BASE_DIR, folder)
+    cache_map = load_cache_map(base_dir=sheet_dir)
+    upgraded, total_rows = auto_upgrade_csv_to_62col(csv_path, cache_map=cache_map)
+    if upgraded:
+        logger.info(f"🔄 [Startup Pre-Crawl] Upgraded {csv_path} ({total_rows} rows) to 62-col schema.")
+
+    if is_5am_ist_cutoff():
+        logger.info(f"⏰ [Startup Pre-Crawl] Inside cutoff window; deferring partial pre-crawl resume for {folder}.")
+        return 0
+
+    pid_path = os.path.join(sheet_dir, ".precrawl.pid")
+    if os.path.exists(pid_path):
+        try:
+            with open(pid_path, "r", encoding="utf-8") as pf:
+                existing_pid = int(pf.read().strip())
+            if is_pid_alive(existing_pid):
+                logger.info(f"ℹ️ [Startup Pre-Crawl] Pre-crawl subprocess PID {existing_pid} already running for {folder}.")
+                return 0
+        except Exception:
+            pass
+
+    pending = count_precrawl_pending_jobs(csv_path)
+    if pending > 0:
+        logger.info(
+            f"🚀 [Startup Pre-Crawl] Detected {pending}/{total_rows} staged domains missing TC Job IDs "
+            f"in {csv_path}. Resuming background Job ID generation for {folder}..."
+        )
+        from common.fleet_orchestrator import dispatch_job_generation_task
+        await dispatch_job_generation_task(sheet_num)
+    return pending
+
+
 def load_precrawl_to_sheet(sheet_id: str, folder: str, chunk_size: int = 500) -> int:
     csv_path = get_precrawl_csv_path(folder)
     if not os.path.exists(csv_path):
@@ -673,16 +826,16 @@ def load_precrawl_to_sheet(sheet_id: str, folder: str, chunk_size: int = 500) ->
         return 0
 
     sheet_dir = os.path.join(BASE_DIR, folder)
+    cache_map = load_cache_map(base_dir=sheet_dir)
+    auto_upgrade_csv_to_62col(csv_path, cache_map=cache_map)
     logger.info(f"Loading advance pre-crawled domains from {csv_path} (folder={folder}, sheet_id={sheet_id})...")
     rows_to_load = []
-    with open(csv_path, "r", encoding="utf-8") as f:
+    with open(csv_path, "r", encoding="utf-8", errors="replace") as f:
         reader = csv.reader(f)
         for r in reader:
             if r and r[0].strip():
-                from common.schema_constants import TOTAL_SCHEMA_COLUMNS
-                if len(r) < TOTAL_SCHEMA_COLUMNS:
-                    r = r + [""] * (TOTAL_SCHEMA_COLUMNS - len(r))
-                rows_to_load.append(r[:TOTAL_SCHEMA_COLUMNS])
+                dom_k = r[0].strip().lower()
+                rows_to_load.append(sanitize_precrawl_row_to_op(r, cache_rec=cache_map.get(dom_k)))
 
     if not rows_to_load:
         logger.warning(f"Pre-crawl file {csv_path} is empty!")
@@ -755,19 +908,19 @@ def load_precrawl_to_sheet(sheet_id: str, folder: str, chunk_size: int = 500) ->
             except Exception:
                 ws = retry_call(lambda: sh.get_worksheet(0), max_retries=2, delay=1)
 
-            # Auto-migrate 57/64/67-col sheet to 49-col A..AW before clearing/loading
+            # Auto-migrate 49/57/64/67-col sheet to 62-col A..BJ before clearing/loading
             import asyncio
-            from common.schema_constants import TOTAL_SCHEMA_COLUMNS, ensure_operations_49col_schema
+            from common.schema_constants import TOTAL_SCHEMA_COLUMNS, ensure_operations_62col_schema
             try:
-                asyncio.run(ensure_operations_49col_schema(ws))
+                asyncio.run(ensure_operations_62col_schema(ws))
             except Exception as mig_err:
-                logger.warning(f"49-col schema check warning in advance_precrawl: {mig_err}")
+                logger.warning(f"62-col schema check warning in advance_precrawl: {mig_err}")
 
             # 1. Clear old data from Row 3
             last_row = ws.row_count
             if last_row > 2:
                 logger.info(f"Clearing old rows from Row 3 to Row {last_row} in CF_IF_Engine_Database...")
-                retry_call(lambda: ws.batch_clear([f"A3:AW{last_row}"]), max_retries=3, delay=2)
+                retry_call(lambda: ws.batch_clear([f"A3:BJ{last_row}"]), max_retries=3, delay=2)
 
             # 2. Ensure sheet has enough rows
             needed_total_rows = 2 + total_rows
@@ -782,7 +935,7 @@ def load_precrawl_to_sheet(sheet_id: str, folder: str, chunk_size: int = 500) ->
                 chunk = rows_to_load[i : i + chunk_size]
                 start_r = 3 + i
                 end_r = 2 + i + len(chunk)
-                range_name = f"A{start_r}:AW{end_r}"
+                range_name = f"A{start_r}:BJ{end_r}"
                 retry_call(lambda: ws.update(range_name=range_name, values=chunk, value_input_option="USER_ENTERED"), max_retries=3, delay=2)
                 logger.info(f"  Written chunk {i + len(chunk)}/{total_rows} ({range_name})")
                 time.sleep(1.0)

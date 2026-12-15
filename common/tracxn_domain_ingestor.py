@@ -35,24 +35,24 @@ SCOPES = [
 TARGET_SHEETS = [
     {
         "sheet_num": 1,
-        "sheet_id": "1IWXqnR52IzpFewE0QS0tlJFT65nJE_fmIoJs8ps9nZo",
-        "name": "Discovery Operations - Engine 1"
+        "sheet_id": (os.getenv("SHEET1_ID") or "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg").strip(),
+        "name": "FWD Engine 1 - Processing Team",
     },
     {
         "sheet_num": 2,
-        "sheet_id": "1QGraMZOJjc-EIZlt_CieOVpr1jxw6tLa_QnWgWHou5I",
-        "name": "Discovery Operations - Engine 2"
+        "sheet_id": (os.getenv("SHEET2_ID") or "1PxCnjnDPBhgwSz53hs3mXMXdSkHB3LqDM_oZe00Cy00").strip(),
+        "name": "FWD Engine 2 - Processing Team",
     },
     {
         "sheet_num": 3,
-        "sheet_id": "1MHdkFCsoAY0V7ix_pJ5SpWFq3EFpJEug2ntJk1FkEl8",
-        "name": "Discovery Operations - Engine 3"
+        "sheet_id": (os.getenv("SHEET3_ID") or "1rjLjNxnwwAkU5u2pH42bCOXRN-aSoIpac7c-Ffdd2dg").strip(),
+        "name": "FWD Engine 3 - Processing Team",
     },
     {
         "sheet_num": 4,
-        "sheet_id": "1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM",
-        "name": "Discovery Operations - Engine 4"
-    }
+        "sheet_id": (os.getenv("SHEET4_ID") or "1rAtY-yHOv2by40hHlqybf3RiMOxuizukoIpAeXyYsls").strip(),
+        "name": "FWD Engine 4 - Processing Team",
+    },
 ]
 
 FUNNELS = [
@@ -61,25 +61,57 @@ FUNNELS = [
 ]
 
 TRACXN_API_URL = "https://platform.tracxn.com/api/2.2/domains"
+_use_backup_sa = False
 
-def get_gspread_client():
-    creds_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
-    if not creds_json:
-        creds_json = os.getenv("GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON")
-    creds_dict = json.loads(creds_json)
+
+def _parse_sa_json(raw: str) -> Dict[str, Any]:
+    s = str(raw or "").strip()
+    if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
+        s = s[1:-1].strip()
+    data = json.loads(s)
+    if "private_key" in data and isinstance(data["private_key"], str):
+        data["private_key"] = data["private_key"].replace("\\n", "\n")
+    return data
+
+
+def get_gspread_client(use_backup: Optional[bool] = None):
+    global _use_backup_sa
+    primary = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    backup = os.getenv("GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON", "").strip()
+    pick_backup = _use_backup_sa if use_backup is None else use_backup
+    chosen = (backup or primary) if pick_backup else (primary or backup)
+    creds_dict = _parse_sa_json(chosen)
     creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
     return gspread.authorize(creds)
 
-def retry_call(fn, max_retries=10, delay=5):
+
+def rotate_gspread_service_account() -> bool:
+    global _use_backup_sa
+    primary = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    backup = os.getenv("GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON", "").strip()
+    if primary and backup:
+        _use_backup_sa = not _use_backup_sa
+        logger.warning(f"Rotating Google Service Account (use_backup={_use_backup_sa})")
+        return True
+    return False
+
+
+def retry_call(fn, max_retries=10, delay=5, on_rate_limit=None):
     for attempt in range(1, max_retries + 1):
         try:
             return fn()
         except Exception as e:
             err_str = str(e)
-            if attempt == max_retries:
+            is_perm = isinstance(e, PermissionError) or any(c in err_str for c in ("[403]", "[404]", "PERMISSION_DENIED", "NOT_FOUND"))
+            if is_perm or attempt == max_retries:
                 raise
             sleep_time = delay
             if "Quota exceeded" in err_str or "429" in err_str:
+                if on_rate_limit:
+                    try:
+                        on_rate_limit()
+                    except Exception:
+                        pass
                 sleep_time = max(delay, 25)
                 logger.warning(f"Rate limit / 429 hit (attempt {attempt}/{max_retries}). Sleeping {sleep_time}s...")
             else:
@@ -178,7 +210,7 @@ class TracxnDomainIngestor:
 
         return {"total_coverage": total_coverage, "items": results[:max_results]}
 
-    def parse_company_to_57col(
+    def parse_company_to_62col(
         self,
         company: Dict[str, Any],
         funnel_name: str,
@@ -188,54 +220,24 @@ class TracxnDomainIngestor:
         filter_name: str,
         filter_id: str,
         payload_str: str,
-        added_time_str: str
+        added_time_str: str,
     ) -> List[Any]:
-        from common.schema_constants import (
-            COL_SCRAPING_STATUS,
-            COL_SCRAPING_TYPE,
-            COL_SOURCE,
-            TOTAL_SCHEMA_COLUMNS,
+        from common.schema_constants import build_op_company_row
+
+        return build_op_company_row(
+            company=company,
+            funnel_name=funnel_name,
+            funnel_id=funnel_id,
+            filter_group_name=filter_group_name,
+            filter_group_id=filter_group_id,
+            filter_name=filter_name,
+            filter_id=filter_id,
+            payload_str=payload_str,
+            added_time_str=added_time_str,
         )
-        row = [""] * TOTAL_SCHEMA_COLUMNS
 
-        domain = company.get("domain", "")
-        row[0] = domain
-        row[1] = funnel_name
-        row[2] = funnel_id
-        row[3] = filter_group_name
-        row[4] = filter_group_id
-        row[5] = filter_name
-        row[6] = filter_id
-        row[7] = payload_str
-        row[8] = company.get("tracxnUrl", "") or f"https://tracxn.com/d/companies/{company.get('id', '')}"
-        row[9] = company.get("domainStatus", "")
-        row[10] = company.get("domainProfileId", "") or company.get("id", "")
-        row[11] = company.get("globalPublishedStatus", "")
-        row[COL_SOURCE] = filter_name or "CF Ingestion"
-
-        # Check if hashtags contain bu_llm_sr_incorrectprediction
-        kws = company.get("keywords", {}) or {}
-        hash_tags = kws.get("hashTags", [])
-        raw_tags = []
-        if isinstance(hash_tags, list):
-            raw_tags.extend(str(t).strip().lower() for t in hash_tags)
-        elif isinstance(hash_tags, str):
-            raw_tags.extend(t.strip().lower() for t in hash_tags.split(","))
-        c_ht = company.get("hashTags", [])
-        if isinstance(c_ht, list):
-            raw_tags.extend(str(t).strip().lower() for t in c_ht)
-        elif isinstance(c_ht, str):
-            raw_tags.extend(t.strip().lower() for t in c_ht.split(","))
-
-        if any("bu_llm_sr_incorrectprediction" in t for t in raw_tags):
-            detailed_desc = str(company.get("detailedDescription") or "").strip()
-            if detailed_desc and len(detailed_desc) > 10:
-                row[COL_SCRAPING_STATUS] = "SUCCESS"
-                row[COL_SCRAPING_TYPE] = "Tracxn Desc"
-            # If detailedDescription is absent/empty, do NOT bypass scraping/summarization!
-            # Domain proceeds through normal flow (live scraping via TC/Waterfall + NIM 70B summarization).
-
-        return row
+    parse_company_to_57col = parse_company_to_62col
+    parse_company_to_67col = parse_company_to_62col
 
     def repopulate_clean_domains(
         self,
@@ -462,7 +464,7 @@ class TracxnDomainIngestor:
             if last_row > 2:
                 try:
                     logger.info(f"[{s_name}] Clearing old data from Row 3 to Row {last_row}...")
-                    retry_call(lambda: db_ws.batch_clear([f"A3:AW{last_row}"]), max_retries=3, delay=2)
+                    retry_call(lambda: db_ws.batch_clear([f"A3:BJ{last_row}"]), max_retries=3, delay=2)
                     logger.info(f"[{s_name}] Database cleared successfully.")
                 except Exception as ce:
                     logger.critical(f"[{s_name}] 🚨 Database clear failed ({ce})! Sheet appears read-only/too large. Switching to CSV-only mode.")
@@ -485,10 +487,10 @@ class TracxnDomainIngestor:
 
         cross_sheet_seen = set()
         main_sheets = [
-            {"id": "1IWXqnR52IzpFewE0QS0tlJFT65nJE_fmIoJs8ps9nZo", "name": "Main Sheet 1 (CF-1)"},
-            {"id": "1QGraMZOJjc-EIZlt_CieOVpr1jxw6tLa_QnWgWHou5I", "name": "Main Sheet 2 (CF-2)"},
-            {"id": "1MHdkFCsoAY0V7ix_pJ5SpWFq3EFpJEug2ntJk1FkEl8", "name": "Main Sheet 3 (CF-3)"},
-            {"id": "1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM", "name": "Main Sheet 4 (Filter-V2)"},
+            {"id": os.getenv("SHEET1_ID", "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg").strip(), "name": "Main Sheet 1 (FWD Engine 1)"},
+            {"id": os.getenv("SHEET2_ID", "1PxCnjnDPBhgwSz53hs3mXMXdSkHB3LqDM_oZe00Cy00").strip(), "name": "Main Sheet 2 (FWD Engine 2)"},
+            {"id": os.getenv("SHEET3_ID", "1rjLjNxnwwAkU5u2pH42bCOXRN-aSoIpac7c-Ffdd2dg").strip(), "name": "Main Sheet 3 (FWD Engine 3)"},
+            {"id": os.getenv("SHEET4_ID", "1rAtY-yHOv2by40hHlqybf3RiMOxuizukoIpAeXyYsls").strip(), "name": "Main Sheet 4 (FWD Engine 4)"},
         ]
         seen_sids = {s_id}
         all_other_sheets = []
@@ -738,7 +740,7 @@ class TracxnDomainIngestor:
                         chunk = new_rows_57[start_idx : start_idx + CHUNK_SIZE]
                         write_start_row = 3 + start_idx
                         write_end_row = write_start_row + len(chunk) - 1
-                        target_range = f"A{write_start_row}:AW{write_end_row}"
+                        target_range = f"A{write_start_row}:BJ{write_end_row}"
                         logger.info(f"[{s_name}] Writing chunk {target_range} ({len(chunk)} rows)...")
                         retry_call(lambda: db_ws.update(range_name=target_range, values=chunk), max_retries=3, delay=2)
                         time.sleep(1.5)

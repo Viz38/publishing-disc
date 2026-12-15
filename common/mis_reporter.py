@@ -12,7 +12,7 @@ from typing import List
 import requests
 from common.pipeline_engine import get_gspread_client_General
 
-OPERATIONS_SHEET_ID = "1UX93IIAloSeGB-pIedxQnHZgR-aCQRtGLqCmq-QsXiA"
+OPERATIONS_SHEET_ID = os.getenv("SHEET1_ID", "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg").strip()
 OPERATIONS_TAB = "CF_IF_Engine_Database"
 MIS_SHEET_ID = "1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0"
 LONGLIST_TAB = "Longlist"
