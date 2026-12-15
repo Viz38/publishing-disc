@@ -508,6 +508,20 @@ async def _run_feed_verification_check(
             fc_model = os.getenv("FEED_CHECK_GENERAL_MODEL", "gemini-3.1-flash-lite")
         if not fc_prompt:
             return ""
+        feed_def = ""
+        try:
+            fmap = (_RUN_CACHE.get("feed_mappings") or {}).get("FeedNameFunnelMap") or {}
+            frow = fmap.get(final_feed_name.strip()) or fmap.get(f_key)
+            if isinstance(frow, (list, tuple)) and len(frow) > 7 and frow[7] is not None:
+                feed_def = str(frow[7]).strip()
+        except Exception:
+            feed_def = ""
+        fc_prompt = (
+            fc_prompt
+            .replace("XXX", domain or "")
+            .replace("ZZZ", feed_def)
+            .replace("YYY", summary_text or "")
+        )
         fc_url = f"https://generativelanguage.googleapis.com/v1beta/models/{fc_model}:generateContent?key={settings.GEMINI_TOKEN}"
         fc_payload = {
             "system_instruction": {"parts": [{"text": fc_prompt}]},

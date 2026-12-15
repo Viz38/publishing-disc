@@ -1,6 +1,15 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-15] Substitute XXX, YYY, ZZZ Placeholders in Feed Check Prompts
+Files changed:
+- common/pipeline_engine.py
+- Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+Reason:
+Updated `_run_feed_verification_check` in `common/pipeline_engine.py` to substitute `XXX` (domain), `ZZZ` (feed definition from `FeedNameFunnelMap`), and `YYY` (company summary / RawData / Extract) in both `AllFeeds` and feed-specific `Feed Check - Prompts`.
+Related tests:
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+
 ## [2026-12-15] Require Non-Empty tdpId with Retries in SS Handoff
 Files changed:
 - common/ss_handoff.py
