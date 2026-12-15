@@ -548,17 +548,43 @@ def carryover_legacy_today_rows_if_empty(
     if not legacy_sid or legacy_sid == target_sheet_id:
         return 0
 
+    import time as _time
+
+    def _call_with_429_backoff(fn, label: str = "gsheet"):
+        for attempt in range(1, 6):
+            try:
+                return fn()
+            except Exception as err:
+                if "429" in str(err) or "Quota exceeded" in str(err):
+                    wait_s = min(65.0, 12.0 * attempt)
+                    logger.warning(f"⏳ [Legacy Carryover] 429 quota hit during {label} (attempt {attempt}/5); sleeping {wait_s:.0f}s...")
+                    _time.sleep(wait_s)
+                    continue
+                raise
+        return fn()
+
     if sync_gc is None:
-        from common.pipeline_engine import get_gspread_client_General
-        sync_gc = get_gspread_client_General()
+        from common.pipeline_engine import get_gspread_client_General, get_gspread_client_General_Backup
+        sync_gc = get_gspread_client_General_Backup() or get_gspread_client_General()
 
-    target_ss = sync_gc.open_by_key(target_sheet_id)
+    def _open_with_failover(sid: str):
+        try:
+            return _call_with_429_backoff(lambda: sync_gc.open_by_key(sid), f"open({sid[:8]})")
+        except Exception as err:
+            from common.pipeline_engine import get_gspread_client_General
+            fallback_gc = get_gspread_client_General()
+            if fallback_gc and fallback_gc is not sync_gc:
+                logger.warning(f"[Legacy Carryover] Switching SA client for {sid[:8]} after: {err}")
+                return _call_with_429_backoff(lambda: fallback_gc.open_by_key(sid), f"open_fb({sid[:8]})")
+            raise
+
+    target_ss = _open_with_failover(target_sheet_id)
     try:
-        target_ws = target_ss.worksheet(tab_name)
+        target_ws = _call_with_429_backoff(lambda: target_ss.worksheet(tab_name), "target.worksheet")
     except Exception:
-        target_ws = target_ss.get_worksheet(0)
+        target_ws = _call_with_429_backoff(lambda: target_ss.get_worksheet(0), "target.ws0")
 
-    existing_vals = target_ws.get_all_values()
+    existing_vals = _call_with_429_backoff(lambda: target_ws.get_all_values(), "target.get_all_values")
     has_existing_domains = any(
         r and str(r[0] or "").strip() for r in (existing_vals[2:] if len(existing_vals) > 2 else [])
     )
@@ -567,13 +593,13 @@ def carryover_legacy_today_rows_if_empty(
             mf.write(f"skipped_non_empty:{get_cycle_date_ist(get_now_ist())}\n")
         return 0
 
-    legacy_ss = sync_gc.open_by_key(legacy_sid)
+    legacy_ss = _open_with_failover(legacy_sid)
     try:
-        legacy_ws = legacy_ss.worksheet(tab_name)
+        legacy_ws = _call_with_429_backoff(lambda: legacy_ss.worksheet(tab_name), "legacy.worksheet")
     except Exception:
-        legacy_ws = legacy_ss.get_worksheet(0)
+        legacy_ws = _call_with_429_backoff(lambda: legacy_ss.get_worksheet(0), "legacy.ws0")
 
-    legacy_vals = legacy_ws.get_all_values()
+    legacy_vals = _call_with_429_backoff(lambda: legacy_ws.get_all_values(), "legacy.get_all_values")
     raw_legacy_rows = [
         r for r in (legacy_vals[2:] if len(legacy_vals) > 2 else [])
         if r and str(r[0] or "").strip()
@@ -591,18 +617,22 @@ def carryover_legacy_today_rows_if_empty(
     needed_rows = 2 + len(converted_rows)
     if getattr(target_ws, "row_count", 0) < needed_rows:
         try:
-            target_ws.add_rows(needed_rows - target_ws.row_count + 100)
+            _call_with_429_backoff(lambda: target_ws.add_rows(needed_rows - target_ws.row_count + 100), "target.add_rows")
         except Exception as add_err:
             logger.warning(f"Could not pre-expand {target_sheet_id} rows: {add_err}")
 
-    import time as _time
     for i in range(0, len(converted_rows), chunk_size):
         chunk = converted_rows[i : i + chunk_size]
         r_start = 3 + i
         r_end = 2 + i + len(chunk)
-        target_ws.update(range_name=f"A{r_start}:BJ{r_end}", values=chunk, value_input_option="USER_ENTERED")
+        _call_with_429_backoff(
+            lambda rs=r_start, re_=r_end, ch=chunk: target_ws.update(
+                range_name=f"A{rs}:BJ{re_}", values=ch, value_input_option="USER_ENTERED"
+            ),
+            f"target.update(A{r_start}:BJ{r_end})",
+        )
         if i + chunk_size < len(converted_rows):
-            _time.sleep(1.0)
+            _time.sleep(1.2)
 
     cycle_date = set_waterfall_only_today(base_dir)
     with open(marker_path, "w", encoding="utf-8") as mf:

@@ -1,6 +1,16 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Add 429 Backoff, Backup Service Account Failover & Staggered Startup to Legacy Carryover & IE Monitor
+Files changed:
+- `common/daily_lifecycle.py`
+- `Sheet1/api.py`, `Sheet2/api.py`, `Sheet3/api.py`, `Sheet4/api.py`
+Reason:
+Added Google Sheets 429 retry/backoff and `GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON` failover to `carryover_legacy_today_rows_if_empty()`, routed `Sheet1/api.py` IE Clear Time Monitor through the backup service account (with 45s initial delay), and staggered `_startup_legacy_today_carryover()` delays (4s/16s/28s/40s) across Sheets 1–4 to prevent concurrent 429 quota bursts on boot.
+Related tests:
+- `Temp_Test/test_legacy_today_waterfall_carryover.py` (4/4 passed)
+- Full Operations suite (47/47 passed)
+
 ## [2026-12-16] One-Time Legacy Today Carryover (Date-Scoped Waterfall-Only Mode) & Async IE Monitor Fix
 Files changed:
 - `common/daily_lifecycle.py`

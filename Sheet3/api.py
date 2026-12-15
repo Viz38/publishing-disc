@@ -370,7 +370,7 @@ async def _startup_precrawl_check() -> None:
 
 async def _startup_legacy_today_carryover() -> None:
     """One-time transition: carries over today's legacy sheet rows into empty FWD sheet (Waterfall-Only today)."""
-    await asyncio.sleep(3)
+    await asyncio.sleep(28)
     try:
         from common.daily_lifecycle import carryover_legacy_today_rows_if_empty
         folder_name = os.path.basename(BASE_DIR)

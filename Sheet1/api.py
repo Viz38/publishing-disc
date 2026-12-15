@@ -345,11 +345,11 @@ async def _delayed_smart_resume(req: RunRequest, delay_sec: int):
 
 async def _manual_ie_monitor_loop():
     """Detached 5-minute loop syncing completed P0 IE clear times (Roster Col N / 37-col IE sheets)."""
-    await asyncio.sleep(15)
+    await asyncio.sleep(45)
     try:
         from common.ie_router import run_ie_clear_time_monitor
-        from common.pipeline_engine import get_gspread_client
-        agc = await get_gspread_client()
+        from common.pipeline_engine import get_gspread_client, get_gspread_client_backup
+        agc = await get_gspread_client_backup() or await get_gspread_client()
         await run_ie_clear_time_monitor(agc, interval_seconds=300)
     except Exception as err:
         logger.error(f"❌ [Manual IE Monitor] Stopped unexpectedly: {err}", exc_info=True)
@@ -388,7 +388,7 @@ async def _startup_precrawl_check() -> None:
 
 async def _startup_legacy_today_carryover() -> None:
     """One-time transition: carries over today's legacy sheet rows into empty FWD sheet (Waterfall-Only today)."""
-    await asyncio.sleep(3)
+    await asyncio.sleep(4)
     try:
         from common.daily_lifecycle import carryover_legacy_today_rows_if_empty
         folder_name = os.path.basename(BASE_DIR)
