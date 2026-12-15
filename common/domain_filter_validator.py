@@ -45,18 +45,22 @@ def is_domain_leaked(item: Dict[str, Any]) -> Tuple[bool, str]:
             if clean_val and clean_val not in ("no", "false", "null", "none", "t_null", ""):
                 return True, "sameAs"
 
-    # 2. Criteria 2: status == "PUBLISHED"
-    st = str(item.get("status") or "").strip().upper()
-    if st == "PUBLISHED":
-        return True, "status_published"
+    dom_val = str(item.get("domain") or "").strip().lower()
+    is_vd = bool(item.get("isVirtualDomain")) or dom_val.endswith(".vdtrxn")
 
-    gst = str(item.get("globalPublishedStatus") or "").strip().upper()
-    if gst == "PUBLISHED":
-        return True, "status_published"
+    # 2. Criteria 2: status == "PUBLISHED" (skip for virtual domains created pre-published without feeds)
+    if not is_vd:
+        st = str(item.get("status") or "").strip().upper()
+        if st == "PUBLISHED":
+            return True, "status_published"
 
-    cst = str(item.get("companyPublishStatus") or "").strip().upper()
-    if cst == "PUBLISHED":
-        return True, "status_published"
+        gst = str(item.get("globalPublishedStatus") or "").strip().upper()
+        if gst == "PUBLISHED":
+            return True, "status_published"
+
+        cst = str(item.get("companyPublishStatus") or "").strip().upper()
+        if cst == "PUBLISHED":
+            return True, "status_published"
 
     # 3. Criteria 3: feedNames is not empty or blank / feeds assigned / discovery processed
     # Check feedNames list
@@ -141,17 +145,24 @@ def is_domain_published_or_sameas(item: Dict[str, Any]) -> Tuple[bool, str]:
 def _apply_validation_items(
     items: List[Dict[str, Any]],
     results: Dict[str, Tuple[bool, str]],
-    returned_domains: Set[str]
+    returned_domains: Set[str],
+    id_to_domain: Optional[Dict[str, str]] = None,
 ) -> None:
     """Applies leak evaluation across returned profiles without clearing an already-flagged domain."""
     for item in items:
         dom = (item.get("domain") or item.get("name") or "").strip().lower()
-        if dom not in results:
+        target_key = dom if dom in results else ""
+        if not target_key and id_to_domain:
+            pid = str(item.get("domainProfileId") or item.get("id") or "").strip()
+            mapped = id_to_domain.get(pid, "")
+            if mapped in results:
+                target_key = mapped
+        if not target_key:
             continue
-        returned_domains.add(dom)
+        returned_domains.add(target_key)
         is_l, reason = is_domain_leaked(item)
-        if is_l and not results[dom][0]:
-            results[dom] = (True, reason)
+        if is_l and not results[target_key][0]:
+            results[target_key] = (True, reason)
 
 
 def _get_key_manager_or_token(token: Optional[str]):
@@ -180,12 +191,14 @@ def _build_tracxn_headers(tok: str) -> Dict[str, str]:
 def batch_validate_domains(
     domains: List[str],
     token: Optional[str] = None,
-    chunk_size: int = 25
+    chunk_size: int = 25,
+    domain_profile_ids: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Tuple[bool, str]]:
     """
     Synchronously batch-validates a list of domain names against Tracxn API.
     Paginates multi-profile results, rotates API keys on throttling/errors, queries 'tracxn'
-    first with 'internal' fallback for any missing domains, and preserves sticky leak flags.
+    first with 'internal' fallback for any missing domains (and optional ID fallback for virtual
+    domains), and preserves sticky leak flags.
     Returns mapping: domain -> (is_leaked, reason).
     """
     if not domains:
@@ -194,12 +207,15 @@ def batch_validate_domains(
     clean_domains = list(dict.fromkeys(d.strip().lower() for d in domains if d and d.strip()))
     results: Dict[str, Tuple[bool, str]] = {d: (False, "") for d in clean_domains}
     km, static_token = _get_key_manager_or_token(token)
+    norm_dp_map = {str(k).strip().lower(): str(v).strip() for k, v in (domain_profile_ids or {}).items() if k and v}
+    id_to_domain = {v: k for k, v in norm_dp_map.items()}
 
-    def _query_dataset(chunk: List[str], dataset: str) -> Set[str]:
+    def _query_dataset(chunk: List[str], dataset: str, by_id: bool = False) -> Set[str]:
         seen: Set[str] = set()
         offset = 0
+        filt_key = "id" if by_id else "domain"
         while True:
-            payload = {"dataset": dataset, "filter": {"domain": chunk}, "from": offset, "size": 100}
+            payload = {"dataset": dataset, "filter": {filt_key: chunk}, "from": offset, "size": 100}
             fetched_page = False
             for _ in range(5):
                 tok = km.get_next_token() if km else static_token
@@ -216,7 +232,7 @@ def batch_validate_domains(
                         data = resp.json()
                         items = data.get("result", [])
                         total = data.get("total_count", len(items))
-                        _apply_validation_items(items, results, seen)
+                        _apply_validation_items(items, results, seen, id_to_domain=id_to_domain if by_id else None)
                         fetched_page = True
                         if not items or offset + len(items) >= total:
                             return seen
@@ -236,8 +252,16 @@ def batch_validate_domains(
         chunk = clean_domains[i:i + chunk_size]
         seen_tracxn = _query_dataset(chunk, "tracxn")
         missing = [d for d in chunk if d not in seen_tracxn]
+        seen_internal: Set[str] = set()
         if missing:
-            _query_dataset(missing, "internal")
+            seen_internal = _query_dataset(missing, "internal")
+        still_missing_ids = [
+            norm_dp_map[d]
+            for d in missing
+            if d not in seen_internal and d in norm_dp_map
+        ]
+        if still_missing_ids:
+            _query_dataset(still_missing_ids, "internal", by_id=True)
 
     return results
 

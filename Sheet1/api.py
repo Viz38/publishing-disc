@@ -344,8 +344,28 @@ async def _manual_ie_monitor_loop():
         logger.error(f"❌ [Manual IE Monitor] Stopped unexpectedly: {err}", exc_info=True)
 
 
+async def _auto_migrate_ops_49col_on_startup(target_sheet_id: str = "") -> None:
+    """Runs idempotent 49-col A..AW Operations sheet migration off the event loop."""
+    def _sync_migrate() -> None:
+        from common.pipeline_engine import get_gspread_client_General
+        from common.schema_constants import ensure_operations_49col_schema
+        sid = target_sheet_id or getattr(settings, "CF_SHEET_ID", "")
+        tab = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
+        if not sid:
+            return
+        gc = get_gspread_client_General()
+        sh = gc.open_by_key(sid)
+        ws = sh.worksheet(tab)
+        ensure_operations_49col_schema(ws)
+    try:
+        await asyncio.to_thread(_sync_migrate)
+    except Exception as mig_err:
+        logger.warning(f"Startup 49-col migration preflight skipped/deferred: {mig_err}")
+
+
 @app.on_event("startup")
 async def startup_event():
+    asyncio.create_task(_auto_migrate_ops_49col_on_startup())
     asyncio.create_task(_daily_5am_ist_watchdog())
     asyncio.create_task(_manual_ie_monitor_loop())
 

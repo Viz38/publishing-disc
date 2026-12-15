@@ -5,7 +5,11 @@ from typing import List, Optional, Tuple
 from urllib.parse import urljoin, urlparse, urldefrag
 import aiohttp
 from bs4 import BeautifulSoup
-from common.raw_data_cleaner import clean_waterfall_html_dom, clean_waterfall_text
+from common.raw_data_cleaner import (
+    clean_waterfall_html_dom,
+    clean_waterfall_text,
+    extract_head_metadata_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +35,7 @@ try:
 except ImportError:
     PLAYWRIGHT_AVAILABLE = False
 
-# Global semaphore to limit concurrent browser instances per process
+# Global semaphores to limit concurrent browser instances per process
 _camoufox_semaphore = asyncio.Semaphore(2)
 _playwright_semaphore = asyncio.Semaphore(2)
 
@@ -144,6 +148,9 @@ def clean_html_to_text(html: str, base_url: str) -> Tuple[str, List[str]]:
     except Exception:
         return "", []
 
+    # Extract head metadata (<title>, meta description, JSON-LD) BEFORE DOM pruning
+    head_meta = extract_head_metadata_text(soup)
+
     # Extract internal links BEFORE DOM pruning so nav/footer links (About, Products, Privacy, T&C) are preserved
     links: List[str] = []
     base_host = _normalize_host(urlparse(base_url).netloc)
@@ -168,6 +175,9 @@ def clean_html_to_text(html: str, base_url: str) -> Tuple[str, List[str]]:
     text = re.sub(r"\s+", " ", text).strip()
     # Apply text post-filtering for UI artifacts and footer legal text
     text = clean_waterfall_text(text)
+
+    if len(text) < 200 and head_meta:
+        text = f"{head_meta} {text}".strip() if head_meta.lower() not in text.lower() else text
 
     return text, links
 
@@ -243,6 +253,8 @@ def is_parked_domain(html: str, text: str) -> bool:
         "the domain is available for sale",
         "registered at namecheap",
         "domain is registered and protected",
+        "parked domain",
+        "domain name on hostinger",
     )
 
     if len(text_lower) < 2000:
@@ -255,17 +267,15 @@ def is_parked_domain(html: str, text: str) -> bool:
 
 class WaterfallScraper:
     """
-    Progressive Multi-Tier Scraper:
+    Progressive Multi-Tier Scraper modeled after Tracxn Scraper - Waterfall:
     Tier 0: Fast async HTTP via aiohttp + BeautifulSoup
     Tier 1: Scrapling anti-bot fetcher fallback
     Tier 2: Camoufox basic headless browser
     Tier 3: Camoufox full stealth browser
-    Tier 4: Headless Playwright Chromium fallback
     """
 
     def __init__(self, max_chars: int = 48000):
         self.max_chars = max_chars
-        self.last_html: str = ""
         self.headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -276,45 +286,32 @@ class WaterfallScraper:
             "Accept-Language": "en-US,en;q=0.9",
         }
 
+        self.last_html = ""
+
     @staticmethod
     def _root_host(url_or_host: str) -> str:
-        s = (url_or_host or "").strip()
-        if "://" in s:
-            host = urlparse(s).netloc
-        else:
-            host = s.split("/")[0]
-        return _normalize_host(host)
+        return _normalize_host(urlparse(url_or_host if "://" in url_or_host else f"https://{url_or_host}").netloc)
 
     @staticmethod
     def _is_external_redirect(orig_url: str, final_url: str) -> bool:
-        if not final_url or final_url.startswith(("about:", "chrome-error:")):
+        orig_host = WaterfallScraper._root_host(orig_url)
+        final_host = WaterfallScraper._root_host(final_url)
+        if not orig_host or not final_host or orig_host == final_host:
             return False
-        h1 = WaterfallScraper._root_host(orig_url)
-        h2 = WaterfallScraper._root_host(final_url)
-        if not h1 or not h2 or h1 == h2:
-            return False
-        if h2.endswith("." + h1) or h1.endswith("." + h2):
+        if final_host.endswith("." + orig_host) or orig_host.endswith("." + final_host):
             return False
         return True
 
     @staticmethod
     def _is_browser_or_proxy_error(html: Optional[str]) -> bool:
-        """Detect browser neterror pages or HTTP proxy plain-text errors wrapped by Firefox/Chromium."""
         if not html or not html.strip():
             return True
         hl = html.lower()
         error_markers = (
-            "backend error: dial tcp:",
-            "chrome-error://chromewebdata",
-            "about:neterror",
-            "err_name_not_resolved",
-            "err_connection_refused",
-            "err_connection_timed_out",
-            "err_ssl_protocol_error",
-            "this site can't be reached",
-            "this site can\u2019t be reached",
-            "hmm. we're having trouble finding that site",
-            "hmm. we\u2019re having trouble finding that site",
+            "backend error: dial tcp:", "chrome-error://chromewebdata", "about:neterror",
+            "err_name_not_resolved", "err_connection_refused", "err_connection_timed_out",
+            "err_ssl_protocol_error", "this site can't be reached", "this site can\u2019t be reached",
+            "hmm. we're having trouble finding that site", "hmm. we\u2019re having trouble finding that site",
         )
         if any(m in hl for m in error_markers):
             return True
@@ -336,7 +333,7 @@ class WaterfallScraper:
     async def _try_http(
         self, session: Optional[aiohttp.ClientSession], url: str, timeout_sec: float = 10.0
     ) -> Tuple[Optional[str], str, Optional[Exception]]:
-        """Tier 0: Fast async HTTP GET (follows relative/www redirects, detects external redirects)."""
+        """Tier 0: Fast async HTTP GET."""
         if not session:
             return None, "", None
         try:
@@ -344,10 +341,7 @@ class WaterfallScraper:
             async with session.get(
                 url, headers=self.headers, timeout=timeout, allow_redirects=True, ssl=False
             ) as resp:
-                final_url = str(getattr(resp, "url", "") or url)
-                if self._is_external_redirect(url, final_url):
-                    return None, "REDIRECTING", None
-                if 200 <= resp.status < 300:
+                if resp.status == 200:
                     text = await resp.text(errors="replace")
                     if text and text.strip():
                         return text, "HTTP", None
@@ -482,7 +476,7 @@ class WaterfallScraper:
     async def fetch(
         self, session: Optional[aiohttp.ClientSession], url: str, min_clean_chars: int = 100
     ) -> Tuple[Optional[str], str]:
-        """Progressively try all tiers until one returns >= min_clean_chars usable text (filtering proxy/neterrors)."""
+        """Progressively try all tiers (HTTP -> Scrapling -> Camoufox -> Playwright) until valid HTML."""
         best_html: Optional[str] = None
         best_method: str = ""
         best_len: int = 0
@@ -496,16 +490,16 @@ class WaterfallScraper:
                 best_html = candidate_html
                 best_method = candidate_method
                 best_len = c_len
-            return best_len >= min_clean_chars
+            return c_len >= min_clean_chars
 
         # Tier 0: HTTP Requests
         html, method, err = await self._try_http(session, url)
         if method == "REDIRECTING":
-            return None, "REDIRECTING"
+            return None, "Redirecting"
         if _consider(html, method):
             return best_html, best_method
 
-        if is_permanent_network_error(err):
+        if is_permanent_network_error(err) and best_html is None:
             return None, "FAILED_DNS"
 
         # Tier 1: Scrapling
@@ -515,24 +509,42 @@ class WaterfallScraper:
 
         # Tier 2: Camoufox Basic
         html, method = await self._try_camoufox(url)
+        if method == "REDIRECTING":
+            return None, "Redirecting"
         if _consider(html, method):
             return best_html, best_method
 
         # Tier 3: Camoufox Full Stealth
         html, method = await self._try_camoufox_stealth(url)
+        if method == "REDIRECTING":
+            return None, "Redirecting"
         if _consider(html, method):
             return best_html, best_method
 
-        # Tier 4: Playwright Chromium fallback
+        # Tier 4: Headless Playwright Chromium
         html, method = await self._try_playwright(url)
         if method == "REDIRECTING":
-            return None, "REDIRECTING"
+            return None, "Redirecting"
         if _consider(html, method):
             return best_html, best_method
 
-        if best_html and best_len >= 20:
+        if best_html:
             return best_html, best_method
         return None, "FAILED"
+
+    async def scrape_domain_with_html(
+        self,
+        session: Optional[aiohttp.ClientSession],
+        domain: str,
+        scrape_subpages: bool = True,
+        max_subpages: int = 8,
+    ) -> Tuple[str, str, str]:
+        """Scrapes full domain (homepage + subpages) and also returns raw HTML."""
+        self.last_html = ""
+        text, method = await self.scrape_domain(
+            session, domain, scrape_subpages=scrape_subpages, max_subpages=max_subpages
+        )
+        return text, method, getattr(self, "last_html", "") or ""
 
     async def scrape_domain(
         self,
@@ -555,16 +567,16 @@ class WaterfallScraper:
         # Attempt primary HTTPS URL
         html, method = await self.fetch(session, start_url)
 
-        if method == "FAILED_DNS":
-            logger.info(f"Fast-failing domain {domain_clean} due to DNS failure.")
-            return "", "FAILED_DNS"
+        if method in ("FAILED_DNS", "Redirecting"):
+            logger.info(f"Fast-failing domain {domain_clean} ({method}).")
+            return "", method
 
         # Fallback to HTTP if HTTPS failed completely (and not a permanent DNS error)
         if not html and start_url.startswith("https://"):
             http_fallback = "http://" + start_url[8:]
             html, method = await self.fetch(session, http_fallback)
-            if method == "FAILED_DNS":
-                return "", "FAILED_DNS"
+            if method in ("FAILED_DNS", "Redirecting"):
+                return "", method
             if html:
                 start_url = http_fallback
 

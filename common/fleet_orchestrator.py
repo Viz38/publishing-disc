@@ -76,10 +76,16 @@ FLEET_NODES = build_fleet_nodes()
 
 def get_auth_headers() -> Dict[str, str]:
     token = os.getenv("SERVICE_AUTH_TOKEN", "")
-    return {
+    headers = {
         "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
     }
+    cf_id = os.getenv("CF_ACCESS_CLIENT_ID", "").strip()
+    cf_secret = os.getenv("CF_ACCESS_CLIENT_SECRET", "").strip()
+    if cf_id and cf_secret:
+        headers["CF-Access-Client-Id"] = cf_id
+        headers["CF-Access-Client-Secret"] = cf_secret
+    return headers
 
 def is_node_local(sheet_num: int) -> bool:
     hostname = socket.gethostname().lower()
@@ -107,8 +113,7 @@ async def get_peer_staged_domains(peer_sheet_nums: Optional[List[int]] = None, c
     Queries peer sheet supervisor endpoints to get all domains currently claimed or staged.
     Also checks local filesystem files if check_local_disk is True.
     """
-    raw_targets = peer_sheet_nums if peer_sheet_nums is not None else list(FLEET_NODES.keys())
-    targets = [n for n in raw_targets if n in FLEET_NODES]
+    targets = peer_sheet_nums or [1, 2, 3, 4]
     combined_domains = set()
 
     # 1. Local filesystem check (only for sheets local to this machine)
@@ -255,7 +260,7 @@ async def orchestrate_fleet_precrawl_relay() -> Dict[str, Any]:
     }
 
     async with httpx.AsyncClient(timeout=900.0, verify=False) as client:
-        for sheet_num in sorted(k for k in FLEET_NODES.keys() if k <= 4):
+        for sheet_num in [1, 2, 3, 4]:
             node = FLEET_NODES[sheet_num]
             s_name = node["name"]
             node_url = get_node_url(sheet_num)

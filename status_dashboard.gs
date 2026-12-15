@@ -32,8 +32,19 @@
  * refreshes BOTH dashboards synchronously.
  */
 
+function buildAuthHeaders_(token) {
+  var h = { 'Authorization': 'Bearer ' + token };
+  if (STATUS_CONFIG.CF_ACCESS_CLIENT_ID && STATUS_CONFIG.CF_ACCESS_CLIENT_SECRET) {
+    h['CF-Access-Client-Id'] = STATUS_CONFIG.CF_ACCESS_CLIENT_ID;
+    h['CF-Access-Client-Secret'] = STATUS_CONFIG.CF_ACCESS_CLIENT_SECRET;
+  }
+  return h;
+}
+
 var STATUS_CONFIG = {
   AUTH_TOKEN: PropertiesService.getScriptProperties().getProperty('SERVICE_AUTH_TOKEN') || '',
+  CF_ACCESS_CLIENT_ID: PropertiesService.getScriptProperties().getProperty('CF_ACCESS_CLIENT_ID') || '',
+  CF_ACCESS_CLIENT_SECRET: PropertiesService.getScriptProperties().getProperty('CF_ACCESS_CLIENT_SECRET') || '',
   STATUS_SHEET_NAME: 'Production Fleet',
   TESTING_SHEET_NAME: 'Testing Fleet',
   ALLOWED_WORKBOOK_SHEETS: [
@@ -451,7 +462,7 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
       var ep = target.endpoints[i];
       mainRequests.push({
         url: ep.url + '/discovery/status',
-        headers: { 'Authorization': 'Bearer ' + token },
+        headers: buildAuthHeaders_(token),
         muteHttpExceptions: true
       });
       mainReqMeta.push({ target: target, ep: ep });
@@ -1784,7 +1795,7 @@ function resumeNimFleet() {
     var res = UrlFetchApp.fetch('https://9048-sheet1.rajath.world/discovery/start', {
       method: 'post',
       contentType: 'application/json',
-      headers: { 'Authorization': 'Bearer ' + token },
+      headers: buildAuthHeaders_(token),
       payload: JSON.stringify({ start_row: 3, mode: 'full', sheet_id: '1XT_GlvBf2BGO4cEiskpUsK2Fzc5PzB-tcRHFMubDXbk' }),
       muteHttpExceptions: true
     });
@@ -1806,7 +1817,7 @@ function stopNimFleet() {
   try {
     var res = UrlFetchApp.fetch('https://9048-sheet1.rajath.world/discovery/cancel', {
       method: 'post',
-      headers: { 'Authorization': 'Bearer ' + token },
+      headers: buildAuthHeaders_(token),
       muteHttpExceptions: true
     });
     if (ss) ss.toast('⏹️ Stop signal sent to NIM Fleet (Desktop-9048)', 'NIM Fleet', 5);
@@ -1875,7 +1886,7 @@ function triggerFleetAdvancePreCrawl() {
       var resp = UrlFetchApp.fetch(primaryUrl + '/discovery/advance-precrawl', {
         method: 'post',
         contentType: 'application/json',
-        headers: { 'Authorization': 'Bearer ' + token },
+        headers: buildAuthHeaders_(token),
         payload: JSON.stringify({ sheet_id: mainTarget.sheetId }),
         muteHttpExceptions: true
       });

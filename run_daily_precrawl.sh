@@ -13,13 +13,18 @@ HOSTNAME_LOWER=$(hostname 2>/dev/null | tr '[:upper:]' '[:lower:]')
 
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] 🚀 Starting 12:15 AM Advance Pre-Crawl on $HOSTNAME_LOWER..."
 
+CF_HEADER_ARGS=()
+if [ -n "${CF_ACCESS_CLIENT_ID:-}" ] && [ -n "${CF_ACCESS_CLIENT_SECRET:-}" ]; then
+    CF_HEADER_ARGS=(-H "CF-Access-Client-Id: ${CF_ACCESS_CLIENT_ID}" -H "CF-Access-Client-Secret: ${CF_ACCESS_CLIENT_SECRET}")
+fi
+
 if [[ "$HOSTNAME_LOWER" == *"508"* ]]; then
     echo "▶ Triggering Fleet Orchestrated Pre-Crawl on Primary Host (Desktop-5080 via Sheet 1 :8769)..."
     curl -s -X POST -H "Authorization: Bearer ${SERVICE_AUTH_TOKEN}" -H 'Content-Type: application/json' http://127.0.0.1:8769/fleet/orchestrate-precrawl -d '{}' || true
     echo ""
 elif [[ "$HOSTNAME_LOWER" == *"532"* ]]; then
     echo "▶ Desktop-5321 checking primary orchestrator on Desktop-5080..."
-    STATUS_5080=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${SERVICE_AUTH_TOKEN}" https://5080-sheet1.rajath.world/discovery/health || echo "000")
+    STATUS_5080=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${SERVICE_AUTH_TOKEN}" "${CF_HEADER_ARGS[@]}" https://5080-sheet1.rajath.world/discovery/health || echo "000")
     if [ "$STATUS_5080" == "200" ]; then
         echo "✅ Desktop-5080 is active. Primary host is handling fleet pre-crawl orchestration."
     else

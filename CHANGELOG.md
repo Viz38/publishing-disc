@@ -22,11 +22,15 @@ Files changed:
 - `common/upload_local_csv_to_sheet.py`
 - `common/system_health.py`
 - `Sheet1/api.py`, `Sheet2/api.py`, `Sheet3/api.py`, `Sheet4/api.py`
+- `Sheet1/config.py`, `Sheet2/config.py`, `Sheet3/config.py`, `Sheet4/config.py`
+- `common/key_manager.py`, `common/domain_filter_validator.py`, `common/industry_funnel_map.py`
+- `common/raw_data_cleaner.py`, `common/waterfall_scraper.py`, `common/fleet_orchestrator.py`
+- `control.sh`, `requirements.txt`, `run_daily_precrawl.sh`, `status_dashboard.gs`, `.gitignore`
 - `Sheet1/manual_return.gs`
 Reason:
-1. Standardized Operations `CF_IF_Engine_Database` across all 4 engines to the 49-column schema (`A..L` Operations input/metadata + `M..AW` replicated from OR-Engine `E..AO`) with automatic runtime header/row migration (`ensure_operations_49col_schema`) supporting both 57-col Sheet 1 and 67-col Sheets 2–4.
+1. Standardized Operations `CF_IF_Engine_Database` across all 4 engines to the 49-column schema (`A..L` Operations input/metadata + `M..AW` replicated from OR-Engine `E..AO`) with automatic runtime header/row migration (`ensure_operations_49col_schema`) on Sheet 1..4 startup (`_auto_migrate_ops_49col_on_startup`) and pipeline/precrawl/ingestor entry points, supporting both 57-col Sheet 1 and 67-col Sheets 2–4.
 2. Updated all sheet readers, writers, TC reconciliation/polling loops, `Process_Review_domain`/`Process_Review_Caller`, `LocalSheetCache`, `advance_precrawl`, `daily_eligible_exporter`, `mis_reporter`, `manual_router` (`AX` 49-col & legacy `BM` 64-col IE tabs kept intact), and Apps Script `manual_return.gs` to 49-col indices and added `TracxnClient.associate_feed_to_company`.
-3. Fixed single-pass `run_feed_check_verification_async` (`XXX`/`ZZZ`/`YYY` placeholder substitution, executing once without retries) and replaced full-file log scanning in `Sheet1..4/api.py` `tail_file()` with reverse EOF chunk seeking (`tail_log_file` in `common/system_health.py`) to keep fleet API endpoints responsive.
+3. Fixed single-pass `run_feed_check_verification_async` (`XXX`/`ZZZ`/`YYY` placeholder substitution, executing once without retries), replaced full-file log scanning in `Sheet1..4/api.py` `tail_file()` with reverse EOF chunk seeking (`tail_log_file` in `common/system_health.py`), and preserved stage NIM key pooling (`get_combined_nim_keys_from_env`), `.vdtrxn` validation, Elementor/head-meta scraping, and CF Access header improvements from `origin/Operations`.
 Related tests:
 - `Temp_Test/test_ops_49col_migration.py`
 - `Temp_Test/test_operations_refinements.py`

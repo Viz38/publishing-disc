@@ -1,10 +1,14 @@
 import os
+import sys
 from dataclasses import dataclass, field
 from typing import List
 from dotenv import load_dotenv
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(BASE_DIR)
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+from common.key_manager import get_combined_nim_keys_from_env
 # Priority: root .env, then local folder .env
 load_dotenv(os.path.join(ROOT_DIR, ".env"))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
@@ -17,7 +21,7 @@ class Settings:
     DISCOVERY_PORT: int = int(os.getenv("SHEET4_PORT", os.getenv("DISCOVERY_PORT", "8772")))
 
     # Google Sheets Configuration
-    CF_SHEET_ID: str = os.getenv("SHEET4_ID", os.getenv("CF_SHEET_ID", ""))
+    CF_SHEET_ID: str = (os.getenv("SHEET4_ID") or os.getenv("CF_SHEET_ID") or "1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM").strip()
     CF_EXTRACTING_SHEET_NAME: str = os.getenv("CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
     IF_SHEET_ID: str = os.getenv("IF_SHEET_ID", "")
     IF_EXTRACTING_SHEET_NAME: str = os.getenv("IF_EXTRACTING_SHEET_NAME", "IF_Engine_Database")
@@ -36,13 +40,20 @@ class Settings:
     BATCH_SIZE: int = int(os.getenv("BATCH_SIZE", "100"))
 
     # Nvidia NIM Configuration
-    Nvidia_Base_Model: str = os.getenv("NVIDIA_BASE_MODEL", "nvidia/nemotron-3.5-bolt-e4b")
-    Nvidia_IF_Model: str = os.getenv("NVIDIA_IF_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")
-    Nvidia_Feed_Model: str = os.getenv("NVIDIA_Feed_MODEL", os.getenv("NVIDIA_FEED_MODEL", "")).strip()
-    Nvidia_Endpoint: str = os.getenv("NVIDIA_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions")
-    NIM_API_KEYS: List[str] = field(default_factory=lambda: [
-        k.strip() for k in os.getenv("NIM_API_KEYS", "").split(",") if k.strip()
-    ])
+    Nvidia_Base_Model: str = (
+        os.getenv("NVIDIA_SD_LD_MODEL")
+        or os.getenv("NVIDIA_BASE_MODEL")
+        or "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    ).strip()
+    Nvidia_IF_Model: str = os.getenv("NVIDIA_IF_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b").strip()
+    Nvidia_Feed_Model: str = (
+        os.getenv("NVIDIA_FEED_GENERATION_MODEL")
+        or os.getenv("NVIDIA_Feed_MODEL")
+        or os.getenv("NVIDIA_FEED_MODEL")
+        or ""
+    ).strip()
+    Nvidia_Endpoint: str = os.getenv("NVIDIA_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions").strip()
+    NIM_API_KEYS: List[str] = field(default_factory=get_combined_nim_keys_from_env)
 
     # Review tags
     To_Review_TAG_NAME: str = "bu_llm_domainformanualreview"
