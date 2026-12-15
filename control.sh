@@ -496,21 +496,13 @@ stop_all() {
         for n in "${NAMES[@]}"; do screen -X -S "${n}_Engine" quit 2>/dev/null; done
     fi
 
-    # Unified Cloudflare Cleanup
-    if [[ "$OS" == "Linux" ]]; then
-        sudo systemctl disable --now cloudflared 2>/dev/null
-    else
-        if [ -f "/Library/LaunchDaemons/com.cloudflare.cloudflared.plist" ]; then
-            sudo launchctl unload -w /Library/LaunchDaemons/com.cloudflare.cloudflared.plist 2>/dev/null
-        fi
-    fi
+    # Keep cloudflared running so remote SSH/tunnel sessions are not dropped during updates or restarts
 
-    # Nuclear Cleanup for orphaned processes
+    # Nuclear Cleanup for orphaned engine processes
     pkill -f "uvicorn.*8769" 2>/dev/null
     pkill -f "uvicorn.*8770" 2>/dev/null
     pkill -f "uvicorn.*8771" 2>/dev/null
     pkill -f "uvicorn.*8772" 2>/dev/null
-    pkill -f "cloudflared" 2>/dev/null
 
     for p in "${PORTS[@]}"; do lsof -ti :$p 2>/dev/null | xargs kill -9 2>/dev/null; done
     echo -e "${GREEN}Cleanup complete.${NC}"

@@ -1,6 +1,15 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Preserve Cloudflare SSH Tunnel in `control.sh` `stop_all()` During Updates & Restarts
+Files changed:
+- `control.sh`
+Reason:
+Removed `systemctl disable --now cloudflared`, `launchctl unload ...cloudflared`, and `pkill -f "cloudflared"` from `stop_all()` in `control.sh` (matching `OR-Engine`) so running `./control.sh` Option 2/3/6 over Cloudflare SSH never severs remote tunnel sessions mid-restart.
+Related tests:
+- `Temp_Test/test_upgrade_backward_compat.py` (passed)
+- `bash -n control.sh` (passed)
+
 ## [2026-12-16] Upgrade Fleet Dashboard to 20-Col Processing Team FWD Engine & OR Engine Layout + Gemini/TC Key Telemetry
 Files changed:
 - `status_dashboard.gs` (pushed to Apps Script `11P99Kmn...` via `clasp`)
