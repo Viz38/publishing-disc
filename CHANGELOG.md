@@ -1,6 +1,23 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-15] Wire Automatic Main-to-Operations Schema Migration on Startup & Runner Entry
+Files changed:
+- scripts/migrate_main_to_operations.py
+- Sheet1/api.py, Sheet2/api.py, Sheet3/api.py, Sheet4/api.py
+- Sheet1/config.py, Sheet2/config.py, Sheet3/config.py, Sheet4/config.py
+- common/pipeline_engine.py
+- Temp_Test/test_main_to_operations_migration.py
+Reason:
+1. Wired `ensure_operations_sheet_migrated` / `async_ensure_operations_sheet_migrated` into `Sheet1..4/api.py` (`startup_event`, `run_pipeline_task`, `run_clear_and_fetch_task`) and `common/pipeline_engine.py` (`run_engine_for_sheet`) with per-sheet `fcntl.flock` locking so switching a desktop to `Operations` automatically upgrades `main_57` sheets and local CSVs to `ops_67`.
+2. Added fast `ws.row_values(2)` pre-check (avoiding full-sheet downloads once on `ops_67`) and fault-tolerant SS Handoff error handling so main-sheet migration still completes cleanly without falsely stamping `"Sent (Migrated)"` if SS push fails.
+3. Fixed empty-string `CF_SHEET_ID` fallbacks in `Sheet1..4/config.py` so blank `SHEET*_ID=` entries in `.env` default to the canonical 4 main fleet sheets.
+Related tests:
+- Temp_Test/test_main_to_operations_migration.py
+- Temp_Test/test_operations_or_port.py
+- Temp_Test/test_operations_sr_integration.py
+- Temp_Test/test_permanent_snapshot_fix.py
+
 ## [2026-12-15] Port OR-Engine Updates & Switch SS Handoff Target to New Spreadsheet
 Files changed:
 - common/pipeline_engine.py

@@ -7784,6 +7784,16 @@ async def run_engine_for_sheet(
     Dynamically configures sheet context, cache, circuit breaker, sharded NIM keys, and workers.
     """
     configure_engine(sheet_num=sheet_num, sheet_dir=sheet_dir, sheet_id=sheet_id)
+    try:
+        from scripts.migrate_main_to_operations import async_ensure_operations_sheet_migrated
+        await async_ensure_operations_sheet_migrated(
+            sheet_num=CURRENT_SHEET_NUM,
+            sheet_id=sheet_id or getattr(settings, "CF_SHEET_ID", ""),
+            sheet_dir=SHEET_BASE_DIR,
+            tab_name=getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database"),
+        )
+    except Exception as _mig_err:
+        logging.warning(f"[Sheet{CURRENT_SHEET_NUM}] Auto-migration preflight check warning: {_mig_err}")
     return await _run_pipeline_core(start_row=start_row, mode=mode, sheet_id=sheet_id)
 
 async def main():

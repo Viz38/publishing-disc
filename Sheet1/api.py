@@ -365,8 +365,21 @@ async def _ie_clear_time_monitor_task():
             await asyncio.sleep(60)
 
 
+async def _auto_migrate_ops_schema_on_startup(target_sheet_id: str = "") -> None:
+    """Runs idempotent 57->67 Operations sheet migration off the event loop."""
+    try:
+        from scripts.migrate_main_to_operations import async_ensure_operations_sheet_migrated
+        s_num = int(os.path.basename(BASE_DIR).replace("Sheet", "") or "1")
+        sid = target_sheet_id or getattr(settings, "CF_SHEET_ID", "")
+        tab = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
+        await async_ensure_operations_sheet_migrated(s_num, sid, BASE_DIR, tab_name=tab)
+    except Exception as mig_err:
+        logger.error(f"Auto-migration preflight error: {mig_err}")
+
+
 @app.on_event("startup")
 async def startup_event():
+    asyncio.create_task(_auto_migrate_ops_schema_on_startup())
     asyncio.create_task(_daily_5am_ist_watchdog())
     asyncio.create_task(_ie_clear_time_monitor_task())
 
@@ -481,8 +494,9 @@ async def run_pipeline_task(request: RunRequest):
     try:
 
         effective_start_row = 3
-        cmd = [sys.executable, "main.py", str(effective_start_row), request.mode]
         target_sheet = request.sheet_id or settings.CF_SHEET_ID
+        await _auto_migrate_ops_schema_on_startup(target_sheet)
+        cmd = [sys.executable, "main.py", str(effective_start_row), request.mode]
         if target_sheet:
             cmd.extend(["--sheet_id", target_sheet])
 
@@ -861,6 +875,7 @@ async def run_clear_and_fetch_task(sheet_id: str):
     try:
         if "unittest" not in sys.modules:
             reload_all_common_modules()
+        await _auto_migrate_ops_schema_on_startup(sheet_id)
         try:
             from common.mis_reporter import run_all_daily_mis_updates
             mis_res = await asyncio.to_thread(run_all_daily_mis_updates)

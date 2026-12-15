@@ -28,6 +28,7 @@ import asyncio
 import concurrent.futures
 import csv
 import datetime
+import fcntl
 import json
 import logging
 import os
@@ -912,11 +913,10 @@ def migrate_single_sheet(
 
     sh = retry_call(lambda: gc.open_by_key(sheet_id), on_rate_limit=rotate_gspread_service_account)
     ws = retry_call(lambda: sh.worksheet(tab_name), on_rate_limit=rotate_gspread_service_account)
-    all_values = retry_call(lambda: ws.get_all_values(), on_rate_limit=rotate_gspread_service_account)
 
-    row2 = all_values[1] if len(all_values) > 1 else []
+    # Fast 1-row check so already-migrated OPS sheets do not download thousands of rows on startup.
+    row2 = retry_call(lambda: ws.row_values(2), on_rate_limit=rotate_gspread_service_account)
     schema = detect_sheet_schema(row2)
-    data_rows = all_values[2:] if len(all_values) > 2 else []
 
     summary: Dict[str, Any] = {
         "sheet_num": sheet_num,
@@ -937,6 +937,9 @@ def migrate_single_sheet(
     if schema == "ops_67":
         logger.info(f"[{label}] Already on 67-col Operations schema (`ops_67`). Skipping sheet row-shift.")
         return summary
+
+    all_values = retry_call(lambda: ws.get_all_values(), on_rate_limit=rotate_gspread_service_account)
+    data_rows = all_values[2:] if len(all_values) > 2 else []
 
     completed_domains: Set[str] = set()
     unfinished_domains: Set[str] = set()
@@ -985,7 +988,17 @@ def migrate_single_sheet(
             backup_dir, label, sheet_id, tab_name, schema, all_values, ts_slug
         )
         if push_ss and ss_records:
-            summary["ss_records_pushed"] = _run_async_coro(push_published_domains_to_ss(ss_records))
+            try:
+                summary["ss_records_pushed"] = _run_async_coro(push_published_domains_to_ss(ss_records))
+            except Exception as ss_err:
+                logger.error(
+                    f"[{label}] SS Handoff push failed during auto-migration ({ss_err}). "
+                    "Clearing SS Handoff stamps so rows can sync once SS sheet permissions are ready."
+                )
+                summary["ss_error"] = str(ss_err)
+                for row_out in migrated_rows:
+                    if len(row_out) > OP_IDX_SS_HANDOFF and str(row_out[OP_IDX_SS_HANDOFF]).startswith("Sent (Migrated"):
+                        row_out[OP_IDX_SS_HANDOFF] = ""
 
         apply_ops_template_formatting(gc, sheet_id, tab_name=tab_name, template_sheet_id=OPS_TEMPLATE_SHEET_ID)
         _batch_write_sheet_rows(ws, migrated_rows, start_row=3)
@@ -1027,6 +1040,79 @@ def migrate_single_sheet(
                 )
 
     return summary
+
+
+def ensure_operations_sheet_migrated(
+    sheet_num: int,
+    sheet_id: str,
+    sheet_dir: str,
+    tab_name: str = DEFAULT_TAB_NAME,
+    gc: Any = None,
+) -> Dict[str, Any]:
+    """
+    Idempotent, file-locked auto-migration guard called at service startup and
+    before pipeline runs on the `Operations` branch.
+
+    Checks Row 2 of `sheet_id`; if still `main_57`, upgrades formatting, headers,
+    rows, SS handoffs, and local CSVs to `ops_67` automatically before processing.
+    """
+    sid = _clean(sheet_id)
+    if not sid:
+        return {"status": "skipped", "reason": "empty_sheet_id", "sheet_num": sheet_num}
+    if os.getenv("DISABLE_OPS_AUTO_MIGRATION", "").strip().lower() in ("1", "true", "yes"):
+        return {"status": "skipped", "reason": "disabled_by_env", "sheet_num": sheet_num}
+
+    os.makedirs(sheet_dir, exist_ok=True)
+    lock_path = os.path.join(sheet_dir, ".ops_migration.lock")
+    host_dir = os.path.dirname(os.path.abspath(sheet_dir))
+    backup_dir = os.path.join(host_dir, "backups")
+
+    lock_f = open(lock_path, "w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        client = gc or get_gspread_client()
+        summary = migrate_single_sheet(
+            gc=client,
+            sheet_num=sheet_num,
+            sheet_id=sid,
+            tab_name=tab_name,
+            host_dir=host_dir,
+            backup_dir=backup_dir,
+            dry_run=False,
+            push_ss=True,
+            fetch_tracxn_meta=True,
+        )
+        if summary.get("schema_before") == "main_57":
+            logger.info(
+                f"[Sheet{sheet_num}] Auto-migrated `main_57` -> `ops_67` cleanly "
+                f"(total={summary.get('total_data_rows')}, pf_done={summary.get('completed_pf_done')}, "
+                f"dropped={summary.get('unfinished_dropped')})."
+            )
+        return summary
+    finally:
+        try:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        lock_f.close()
+
+
+async def async_ensure_operations_sheet_migrated(
+    sheet_num: int,
+    sheet_id: str,
+    sheet_dir: str,
+    tab_name: str = DEFAULT_TAB_NAME,
+    gc: Any = None,
+) -> Dict[str, Any]:
+    """Async wrapper running `ensure_operations_sheet_migrated` off the event loop."""
+    return await asyncio.to_thread(
+        ensure_operations_sheet_migrated,
+        sheet_num,
+        sheet_id,
+        sheet_dir,
+        tab_name,
+        gc,
+    )
 
 
 def audit_env_for_operations(env_path: str) -> Dict[str, Any]:
