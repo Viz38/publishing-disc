@@ -68,17 +68,18 @@ function returnClosedManualRows() {
       if (!autoRowNum) return;
 
       if (tabName === 'Discovery') {
-        // Copy AN..AY (cols 40..51), clear AZ..BL (cols 52..64)
-        autoWs.getRange(autoRowNum, 40, 1, 12).setValues([row.slice(39, 51)]);
-        autoWs.getRange(autoRowNum, 52, 1, 13).clearContent();
+        // Copy IF Num..Pub Funnel ID (23..31 / W..AE) to 49-col Main Sheet; clear AF..AT (32..46)
+        const discSlice = [row[39], row[40], row[41], row[44], row[45], row[46], '', row[48], row[49]];
+        autoWs.getRange(autoRowNum, 23, 1, 9).setValues([discSlice]);
+        autoWs.getRange(autoRowNum, 32, 1, 15).clearContent();
       } else if (tabName === 'SR') {
-        // Copy AL..AM (cols 38..39), clear AZ..BL (cols 52..64)
-        autoWs.getRange(autoRowNum, 38, 1, 2).setValues([row.slice(37, 39)]);
-        autoWs.getRange(autoRowNum, 52, 1, 13).clearContent();
+        // Copy SD..LD (cols 21..22 / U..V) to 49-col Main Sheet; clear AF..AT (32..46)
+        autoWs.getRange(autoRowNum, 21, 1, 2).setValues([row.slice(37, 39)]);
+        autoWs.getRange(autoRowNum, 32, 1, 15).clearContent();
       } else if (tabName === 'CPT') {
-        // Copy BD..BI (cols 56..61), clear BJ..BL (cols 62..64)
-        autoWs.getRange(autoRowNum, 56, 1, 6).setValues([row.slice(55, 61)]);
-        autoWs.getRange(autoRowNum, 62, 1, 3).clearContent();
+        // Copy Company Name..Contact (36..42 / AJ..AP) to 49-col Main Sheet; clear AR..AT (44..46)
+        autoWs.getRange(autoRowNum, 36, 1, 7).setValues([[row[55], row[56], row[57], row[58], '', row[59], row[60]]]);
+        autoWs.getRange(autoRowNum, 44, 1, 3).clearContent();
       }
       ws.getRange(i + 3, 65).setValue('Synced');
     });

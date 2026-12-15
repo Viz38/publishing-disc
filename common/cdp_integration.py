@@ -250,7 +250,7 @@ def classify_manual_team_with_reason(
     if u_up == "REDIRECTION":
         return "Discovery - Manual", "Website redirects to external domain"
     if not x_up.startswith("SUCCESS"):
-        return "Discovery - Manual", f"Unable to scrape website (Col X: {col_x or 'empty'})"
+        return "Discovery - Manual", f"Unable to scrape website (Col Q: {col_x or 'empty'})"
     if not if_up or if_up in ("ESCALATED", "MARKED_IRRELEVANT", "SNOOZED", "FAILED"):
         return "Discovery - Manual", f"Industry Prediction failure/escalated ({if_num or 'empty'})"
     if not feed_up or feed_up in ("ESCALATED", "FAILED"):
@@ -587,7 +587,7 @@ async def publish_cdp_to_tracxn_async(
     if not write_tok and not dry_run:
         return "SKIPPED_NO_TOKEN"
 
-    invalid = {"", VAL_NOT_FOUND, VAL_MISMATCH}
+    invalid = {"", "-", VAL_NOT_FOUND, VAL_MISMATCH}
     hm: Dict[str, Any] = {
         "id": str(domain_profile_id).strip(),
         "domain": {"value": dom_norm or domain},
@@ -600,8 +600,14 @@ async def publish_cdp_to_tracxn_async(
         if clean_fy_val:
             hm["foundedYear"] = {"value": clean_fy_val}
     logo = str(cdp_res.get("logo") or "").strip()
-    if logo.upper() not in invalid:
+    if logo.upper() not in invalid and not logo.lower().endswith(".svg") and "drive.google.com" not in logo.lower():
         hm["companyLogo"] = {"value": logo}
+
+    # Support both separate 49-col fields (linkedin, social_media, email, phone) and legacy pipe-separated strings
+    direct_li = str(cdp_res.get("linkedin") or "").strip()
+    if direct_li.upper() not in invalid and "/company/" in direct_li.lower():
+        direct_li = re.sub(r"^https?://(?:[a-z]{2,3}\.)?linkedin\.com/", "https://www.linkedin.com/", direct_li, flags=re.I)
+        hm["linkedInHandle"] = {"value": direct_li}
 
     sm = str(cdp_res.get("social_media") or "")
     for label, field in (
@@ -610,26 +616,62 @@ async def publish_cdp_to_tracxn_async(
         ("Facebook", "facebookHandle"),
         ("Blog", "blogUrl"),
     ):
+        if field in hm:
+            continue
         m = re.search(rf"{label}:\s*(\S+)", sm, re.I)
         if m:
             val = m.group(1).strip().rstrip("|").strip()
             if val.upper() in invalid:
                 continue
-            if field == "linkedInHandle" and "/company/" not in val.lower():
-                continue
+            if field == "linkedInHandle":
+                if "/company/" not in val.lower():
+                    continue
+                val = re.sub(r"^https?://(?:[a-z]{2,3}\.)?linkedin\.com/", "https://www.linkedin.com/", val, flags=re.I)
             hm[field] = {"value": val}
 
-    cd = str(cdp_res.get("contact_details") or "")
-    em_m = re.search(r"Email:\s*([^|]+)", cd, re.I)
-    if em_m:
-        emails = [e.strip() for e in em_m.group(1).split(",") if e.strip() and _valid_email(e)]
+    # Handle comma-separated social URLs (without prefix) in 49-col Col AO
+    for item in sm.split(","):
+        u = item.strip()
+        low = u.lower()
+        if not u or u.upper() in invalid:
+            continue
+        if "twitterHandle" not in hm and ("twitter.com/" in low or "x.com/" in low):
+            hm["twitterHandle"] = {"value": u}
+        elif "facebookHandle" not in hm and "facebook.com/" in low:
+            hm["facebookHandle"] = {"value": u}
+
+    raw_email_str = str(cdp_res.get("email") or "").strip()
+    if raw_email_str.upper() not in invalid:
+        emails = [e.strip() for e in raw_email_str.split(",") if e.strip() and e.strip() != "-" and _valid_email(e.strip())]
         if emails:
             hm["domainEmailList"] = {"value": {"others": emails}}
-    ph_m = re.search(r"Phone:\s*([^|]+)", cd, re.I)
-    if ph_m:
-        phones_out = _format_tracxn_phone_list(ph_m.group(1))
+    else:
+        cd = str(cdp_res.get("contact_details") or "")
+        em_m = re.search(r"Email:\s*([^|]+)", cd, re.I)
+        if em_m:
+            emails = [e.strip() for e in em_m.group(1).split(",") if e.strip() and e.strip() != "-" and _valid_email(e.strip())]
+            if emails:
+                hm["domainEmailList"] = {"value": {"others": emails}}
+
+    raw_phone_str = str(cdp_res.get("phone") or "").strip()
+    if raw_phone_str.upper() not in invalid:
+        phones_out = _format_tracxn_phone_list(raw_phone_str)
         if phones_out:
             hm["domainPhoneList"] = {"value": phones_out}
+    else:
+        cd = str(cdp_res.get("contact_details") or "")
+        ph_m = re.search(r"Phone:\s*([^|]+)", cd, re.I)
+        if ph_m:
+            phones_out = _format_tracxn_phone_list(ph_m.group(1))
+            if phones_out:
+                hm["domainPhoneList"] = {"value": phones_out}
+
+    from common.sr_integration import is_valid_sd_ld
+    sd_val = str(cdp_res.get("sd") or "").strip()
+    ld_val = str(cdp_res.get("ld") or "").strip()
+    if is_valid_sd_ld(sd_val, ld_val):
+        hm["shortDescription"] = {"value": sd_val}
+        hm["description"] = {"value": ld_val}
 
     clean_req_tags = [
         str(t).strip()
@@ -1923,13 +1965,20 @@ async def run_cdp_for_domain_async(
     def _existing(idx: int) -> str:
         return str(row[idx]).strip() if len(row) > idx and str(row[idx]).strip() else ""
 
-    company_name = _existing(55)
-    fy = _existing(56)
-    logo = _existing(57)
-    address = _existing(58)
-    social_media = _existing(59)
-    contact_details = _existing(60)
-    published_status = _existing(61)
+    from common.schema_constants import (
+        COL_ADDRESS, COL_COMPANY_NAME, COL_EMAIL, COL_FY,
+        COL_LINKEDIN, COL_LOGO, COL_PHONE, COL_PUBLISHED_STATUS, COL_SOCIAL_MEDIA,
+    )
+    company_name = _existing(COL_COMPANY_NAME)
+    fy = _existing(COL_FY)
+    logo = _existing(COL_LOGO)
+    address = _existing(COL_ADDRESS)
+    existing_linkedin = _existing(COL_LINKEDIN)
+    social_media = _existing(COL_SOCIAL_MEDIA)
+    existing_email = _existing(COL_EMAIL)
+    existing_phone = _existing(COL_PHONE)
+    published_status = _existing(COL_PUBLISHED_STATUS)
+    contact_details = ""
 
     # Tier 1 (Lowest Cost): SMCP SQLite/API + Website HTML LinkedIn -> Railway LinkedIn-profile scrape
     smcp = lookup_smcp_sqlite(domain)
@@ -2037,6 +2086,15 @@ async def run_cdp_for_domain_async(
                 e164_phones.extend([x.strip() for x in np.split(",") if x.strip()])
         contacts["phones"] = _clean_list_dedup(e164_phones, limit=3)
 
+    resolved_li = socials.get("LinkedIn") or existing_linkedin or ""
+    if resolved_li and "/company/" in resolved_li.lower():
+        resolved_li = re.sub(r"^https?://(?:[a-z]{2,3}\.)?linkedin\.com/", "https://www.linkedin.com/", resolved_li, flags=re.I)
+
+    social_list = [v for k, v in socials.items() if k != "LinkedIn" and v and str(v).strip() not in ("", VAL_NOT_FOUND, VAL_MISMATCH)]
+    resolved_social = ", ".join(social_list) or social_media
+    resolved_email = ", ".join(contacts.get("emails") or []) or existing_email
+    resolved_phone = ", ".join(contacts.get("phones") or []) or existing_phone
+
     if not social_media or social_media == VAL_NOT_FOUND:
         social_media = format_social_media(socials)
     if not contact_details:
@@ -2087,7 +2145,10 @@ async def run_cdp_for_domain_async(
         "fy": fy or VAL_NOT_FOUND,
         "logo": logo or VAL_NOT_FOUND,
         "address": address or VAL_NOT_FOUND,
-        "social_media": social_media or VAL_NOT_FOUND,
+        "linkedin": resolved_li or "",
+        "social_media": resolved_social if resolved_social and resolved_social != VAL_NOT_FOUND else "",
+        "email": resolved_email or "",
+        "phone": resolved_phone or "",
         "contact_details": contact_details or VAL_NOT_FOUND,
         "published_status": published_status,
     }

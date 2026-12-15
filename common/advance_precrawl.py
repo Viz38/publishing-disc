@@ -26,8 +26,13 @@ from common.storage_cleaner import clean_old_storage
 from common.gsheet_circuit_breaker import is_csv_only_mode, set_csv_only_mode, is_doc_too_large_error
 from common.domain_filter_validator import is_domain_leaked, batch_validate_domains
 from common.daily_lifecycle import get_effective_budget, classify_filter_category
-from common.local_cache import get_now_ist
+from common.local_cache import get_now_ist, LocalSheetCache
 from common.dynamic_domain_fetcher import DynamicDomainFetcher
+from common.schema_constants import (
+    COL_SCRAPING_PICK_TIME,
+    COL_SCRAPING_STATUS,
+    COL_SCRAPING_TYPE,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("AdvancePreCrawl")
@@ -84,7 +89,13 @@ def parse_company_to_57col(
     funnel_id: str,
     added_time_str: str
 ) -> List[str]:
-    row = ["" for _ in range(57)]
+    from common.schema_constants import (
+        COL_SCRAPING_STATUS,
+        COL_SCRAPING_TYPE,
+        COL_SOURCE,
+        TOTAL_SCHEMA_COLUMNS,
+    )
+    row = ["" for _ in range(TOTAL_SCHEMA_COLUMNS)]
     row[0] = company.get("domain", "")
     row[1] = funnel_name
     row[2] = funnel_id
@@ -97,45 +108,11 @@ def parse_company_to_57col(
     row[9] = str(company.get("domainStatus", ""))
     row[10] = str(company.get("domainProfileId", "") or company.get("id", ""))
     row[11] = str(company.get("globalPublishedStatus", ""))
-
-    pub_date = company.get("companyPublishDate") or {}
-    if pub_date and isinstance(pub_date, dict) and "year" in pub_date:
-        try:
-            d = datetime.date(pub_date["year"], pub_date.get("month", 1), pub_date.get("day", 1))
-            row[12] = d.strftime("%d/%b/%Y")
-        except Exception:
-            row[12] = ""
-
-    kws = company.get("keywords", {}) or {}
-    hash_tags = kws.get("hashTags", [])
-    row[13] = ", ".join(hash_tags) if isinstance(hash_tags, list) else str(hash_tags or "-")
-
-    ps_list = company.get("publishabilityScoreList", []) or []
-    if ps_list and isinstance(ps_list, list) and len(ps_list) > 0:
-        vars_list = ps_list[0].get("variables", []) or []
-        if vars_list and len(vars_list) > 0:
-            row[14] = vars_list[0].get("source", {}).get("variableName", "")
-            row[15] = str(vars_list[0].get("score", ""))
-
-    wk = company.get("websiteKeywords", {}).get("homePage", {}) or {}
-    head = wk.get("head", {}) or {}
-    body = wk.get("body", {}) or {}
-    title = head.get("title", {}).get("currentValue", "")
-    h1_list = body.get("h1", {}).get("value", []) or []
-    h2_list = body.get("h2", {}).get("value", []) or []
-    desc_list = head.get("description", {}).get("value", []) or []
-
-    desc_info = (
-        f"Title :- {title}\n"
-        f"Heading 1 :- {', '.join(h1_list) if isinstance(h1_list, list) else str(h1_list)}\n"
-        f"Heading 2 :- {', '.join(h2_list) if isinstance(h2_list, list) else str(h2_list)}\n"
-        f"Description :- {', '.join(desc_list) if isinstance(desc_list, list) else str(desc_list)}"
-    )
-    row[16] = desc_info
-    row[17] = added_time_str
-    row[20] = "DONE"
+    row[COL_SOURCE] = filter_name or "CF Pre-Crawl"
 
     # Check if hashtags contain bu_llm_sr_incorrectprediction
+    kws = company.get("keywords", {}) or {}
+    hash_tags = kws.get("hashTags", [])
     raw_tags = []
     if isinstance(hash_tags, list):
         raw_tags.extend(str(t).strip().lower() for t in hash_tags)
@@ -150,13 +127,8 @@ def parse_company_to_57col(
     if any("bu_llm_sr_incorrectprediction" in t for t in raw_tags):
         detailed_desc = str(company.get("detailedDescription") or "").strip()
         if detailed_desc and len(detailed_desc) > 10:
-            ld_summary = detailed_desc if detailed_desc.startswith("Domain URL :") else f"Domain URL : {row[0]}\n\nCompany Description: \n{detailed_desc}"
-            row[20] = "DONE"
-            row[21] = ""
-            row[23] = "SUCCESS"
-            row[29] = "Raw Data Appended - csv only"
-            row[34] = "SUCCESS"
-            row[35] = ld_summary
+            row[COL_SCRAPING_STATUS] = "SUCCESS"
+            row[COL_SCRAPING_TYPE] = "Tracxn Desc"
         # If detailedDescription is absent/empty, do NOT bypass scraping/summarization!
         # Domain proceeds through normal flow (live scraping via TC/Waterfall + NIM 70B summarization).
 
@@ -465,11 +437,12 @@ def fetch_domains_for_sheet(
 async def generate_job_ids_for_rows(rows: List[List[str]], concurrency: int = 25, save_folder: Optional[str] = None) -> List[List[str]]:
     """
     Submits domains to Tracxn Tech Crawler API concurrently to create Job IDs.
-    Populates Col 20 ('DONE'), Col 21 (Job ID), Col 22 (Timestamp), Col 23 ('PROCESSING').
+    Populates Col O (Pick Time), Col Q ('PROCESSING'/'FAILED'), Col R ('Tech Crawler'), and persists tc_job_id in LocalSheetCache.
     Skips rows where a valid Job ID is already present, and periodically persists progress if save_folder is passed.
     """
     token_manager = TracxnKeyManager()
     tc_client = TechCrawlerClient(token_rotator=token_manager)
+    precrawl_cache = LocalSheetCache(os.path.join(BASE_DIR, save_folder)) if save_folder else None
 
     connector = aiohttp.TCPConnector(limit=concurrency + 10, ttl_dns_cache=300)
     timeout = aiohttp.ClientTimeout(total=35)
@@ -496,13 +469,15 @@ async def generate_job_ids_for_rows(rows: List[List[str]], concurrency: int = 25
                     idx, r = item
                     domain = r[0].strip() if r and r[0] else ""
                     if domain:
+                        cached_rec = precrawl_cache.get_record(domain) if precrawl_cache else None
+                        cached_jid = str((cached_rec or {}).get("tc_job_id") or "").strip()
                         # Skip if already populated with a valid Tech Crawler Job ID
-                        if len(r) > 21 and r[21] and r[21].startswith("bu-daily_render_"):
+                        if cached_jid and cached_jid.startswith("bu-daily_render_"):
                             skipped_count += 1
                             continue
 
-                        # Skip if scraping bypassed (e.g. bu_llm_sr_incorrectprediction with pre-populated LD summary)
-                        if (len(r) > 23 and r[23] == "SUCCESS") or (len(r) > 34 and r[34] == "SUCCESS" and len(r) > 35 and r[35]):
+                        # Skip if scraping bypassed
+                        if len(r) > COL_SCRAPING_STATUS and r[COL_SCRAPING_STATUS] == "SUCCESS":
                             skipped_count += 1
                             continue
 
@@ -511,16 +486,21 @@ async def generate_job_ids_for_rows(rows: List[List[str]], concurrency: int = 25
                             job_id = await tc_client.generate_job_id(session, domain)
                             gen_time = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
                             if job_id:
-                                r[20] = "DONE"
-                                r[21] = job_id
-                                r[22] = gen_time
-                                r[23] = "PROCESSING"
+                                r[COL_SCRAPING_PICK_TIME] = gen_time
+                                r[COL_SCRAPING_STATUS] = "PROCESSING"
+                                r[COL_SCRAPING_TYPE] = "Tech Crawler"
+                                if precrawl_cache:
+                                    precrawl_cache.save_record(domain, {
+                                        "tc_job_id": job_id,
+                                        "tc_job_gen_time": gen_time,
+                                        "tc_status": "PROCESSING",
+                                        "scraping_type": "Tech Crawler",
+                                    })
                                 created_count += 1
                             else:
-                                r[20] = "DONE"
-                                r[21] = ""
-                                r[22] = gen_time
-                                r[23] = "FAILED"
+                                r[COL_SCRAPING_PICK_TIME] = gen_time
+                                r[COL_SCRAPING_STATUS] = "FAILED"
+                                r[COL_SCRAPING_TYPE] = "Tech Crawler"
                                 failed_count += 1
                         except Exception as e:
                             logger.debug(f"Error generating job ID for {domain}: {e}")
@@ -589,10 +569,11 @@ def save_precrawl_to_csv(folder: str, rows: List[List[str]]) -> str:
     with open(out_path, "w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
         for r in rows:
-            # Pad to 57 columns
-            if len(r) < 57:
-                r = r + [""] * (57 - len(r))
-            writer.writerow(r[:57])
+            # Pad to 49 columns
+            from common.schema_constants import TOTAL_SCHEMA_COLUMNS
+            if len(r) < TOTAL_SCHEMA_COLUMNS:
+                r = r + [""] * (TOTAL_SCHEMA_COLUMNS - len(r))
+            writer.writerow(r[:TOTAL_SCHEMA_COLUMNS])
 
     logger.info(f"💾 Saved {len(rows)} pre-crawled domains to {out_path} ({os.path.getsize(out_path) / 1024:.1f} KB)")
     try:
@@ -698,9 +679,10 @@ def load_precrawl_to_sheet(sheet_id: str, folder: str, chunk_size: int = 500) ->
         reader = csv.reader(f)
         for r in reader:
             if r and r[0].strip():
-                if len(r) < 57:
-                    r = r + [""] * (57 - len(r))
-                rows_to_load.append(r[:57])
+                from common.schema_constants import TOTAL_SCHEMA_COLUMNS
+                if len(r) < TOTAL_SCHEMA_COLUMNS:
+                    r = r + [""] * (TOTAL_SCHEMA_COLUMNS - len(r))
+                rows_to_load.append(r[:TOTAL_SCHEMA_COLUMNS])
 
     if not rows_to_load:
         logger.warning(f"Pre-crawl file {csv_path} is empty!")
@@ -773,11 +755,19 @@ def load_precrawl_to_sheet(sheet_id: str, folder: str, chunk_size: int = 500) ->
             except Exception:
                 ws = retry_call(lambda: sh.get_worksheet(0), max_retries=2, delay=1)
 
+            # Auto-migrate 57/64/67-col sheet to 49-col A..AW before clearing/loading
+            import asyncio
+            from common.schema_constants import TOTAL_SCHEMA_COLUMNS, ensure_operations_49col_schema
+            try:
+                asyncio.run(ensure_operations_49col_schema(ws))
+            except Exception as mig_err:
+                logger.warning(f"49-col schema check warning in advance_precrawl: {mig_err}")
+
             # 1. Clear old data from Row 3
             last_row = ws.row_count
             if last_row > 2:
                 logger.info(f"Clearing old rows from Row 3 to Row {last_row} in CF_IF_Engine_Database...")
-                retry_call(lambda: ws.batch_clear([f"A3:BE{last_row}"]), max_retries=3, delay=2)
+                retry_call(lambda: ws.batch_clear([f"A3:AW{last_row}"]), max_retries=3, delay=2)
 
             # 2. Ensure sheet has enough rows
             needed_total_rows = 2 + total_rows
@@ -792,7 +782,7 @@ def load_precrawl_to_sheet(sheet_id: str, folder: str, chunk_size: int = 500) ->
                 chunk = rows_to_load[i : i + chunk_size]
                 start_r = 3 + i
                 end_r = 2 + i + len(chunk)
-                range_name = f"A{start_r}:BE{end_r}"
+                range_name = f"A{start_r}:AW{end_r}"
                 retry_call(lambda: ws.update(range_name=range_name, values=chunk, value_input_option="USER_ENTERED"), max_retries=3, delay=2)
                 logger.info(f"  Written chunk {i + len(chunk)}/{total_rows} ({range_name})")
                 time.sleep(1.0)

@@ -625,7 +625,7 @@ def clean_and_deduplicate_all_sheets(
                 # Blanks Col A and Col U so engine skips row and never creates TC job ID
                 clear_ranges = []
                 for row_num, dom, reason in s_dups:
-                    clear_ranges.append(f"A{row_num}:BE{row_num}")
+                    clear_ranges.append(f"A{row_num}:AW{row_num}")
                     logger.info(f"  - Purging Row {row_num}: '{dom}' ({reason})")
 
                 # In gspread, batch_clear accepts a list of range strings

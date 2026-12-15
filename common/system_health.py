@@ -106,3 +106,26 @@ class SystemHealthMonitor:
             else:
                 trim_memory()
                 await asyncio.sleep(random.uniform(1.5, 3.0))
+
+
+def tail_log_file(filepath: str, max_lines: int = 200, max_bytes: int = 262144) -> str:
+    """Read the last `max_lines` lines from a log file without scanning from offset 0."""
+    if not os.path.exists(filepath):
+        return ""
+    try:
+        target = max(1, int(max_lines))
+        chunk_size = 65536
+        buf = b""
+        with open(filepath, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            while pos > 0 and buf.count(b"\n") <= target and len(buf) < max_bytes:
+                read_len = min(chunk_size, pos)
+                pos -= read_len
+                f.seek(pos, os.SEEK_SET)
+                buf = f.read(read_len) + buf
+        text = buf.decode("utf-8", errors="replace")
+        lines = text.splitlines(keepends=True)
+        return "".join(lines[-target:])
+    except Exception as e:
+        return f"[Error reading log: {e}]"

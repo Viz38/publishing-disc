@@ -745,14 +745,8 @@ async def _cancel():
     return {"status": "ok"}
 
 def tail_file(filepath: str, max_lines: int = 200) -> str:
-    if not os.path.exists(filepath):
-        return ""
-    try:
-        from collections import deque
-        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-            return "".join(deque(f, maxlen=max_lines))
-    except Exception as e:
-        return f"[Error reading log: {e}]"
+    from common.system_health import tail_log_file
+    return tail_log_file(filepath, max_lines=max_lines)
 
 def _get_logs_response(lines: int = 200, log_type: str = "all"):
     worker_identity = os.environ.get("WORKER_IDENTITY", os.uname().nodename)

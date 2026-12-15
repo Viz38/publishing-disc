@@ -6,18 +6,16 @@ import tempfile
 from typing import List, Dict, Any, Optional, Sequence
 
 from common.dashboard_metrics import (
-    IDX_DOMAIN,
-    IDX_TC_JOB_ID,
-    IDX_TC_STATUS,
-    IDX_RAW_DATA,
-    IDX_NIM_STATUS,
     IDX_CF_IF_STATUS,
+    IDX_DOMAIN,
     IDX_IF_PF_STATUS,
+    IDX_TC_STATUS,
     _DONE_STATUSES,
     hydrate_row_from_cache,
     normalize_domain,
 )
 from common.gsheet_circuit_breaker import is_csv_only_mode
+from common.schema_constants import TOTAL_SCHEMA_COLUMNS
 
 logger = logging.getLogger(__name__)
 
@@ -119,7 +117,7 @@ class BacklogManager:
         max_cap: int = MAX_PER_SHEET_BACKLOG,
     ) -> List[Dict[str, Any]]:
         """
-        Extracts uncompleted domains from 57-col rows prior to daily cleanup/rotation,
+        Extracts uncompleted domains from 49-col (A..AW) rows prior to daily cleanup/rotation,
         prioritizing scraped-but-uncompleted rows first, capped at max_cap.
         """
         scraped_pending: List[Dict[str, Any]] = []
@@ -135,7 +133,8 @@ class BacklogManager:
             if not norm_d or norm_d in seen:
                 continue
 
-            nim_s = row[IDX_NIM_STATUS].strip().upper()
+            rec = cache_map.get(norm_d, {}) if cache_map else {}
+            nim_s = str(rec.get("summary_status") or "").strip().upper()
             ax = row[IDX_CF_IF_STATUS].strip().upper()
             az = row[IDX_IF_PF_STATUS].strip().upper()
             tc_s = row[IDX_TC_STATUS].strip().upper()
@@ -144,32 +143,23 @@ class BacklogManager:
             if nim_s == "NO_CONTENT" or ax in _DONE_STATUSES or az in _DONE_STATUSES:
                 continue
 
-            rec = cache_map.get(norm_d, {}) if cache_map else {}
             raw_content = str(rec.get("scrappingBeautySoup", "") or "").strip()
-            if not raw_content:
-                cell_raw = row[IDX_RAW_DATA].strip()
-                if cell_raw and cell_raw != "Raw Data Appended - csv only" and not cell_raw.startswith(("Error", "FAILED", "N/A")):
-                    raw_content = cell_raw
 
             # Skip terminal TC failures with no usable content
             if tc_s == "FAILED" and not raw_content:
                 continue
 
             seen.add(norm_d)
-            clean_57 = list(row[:17]) + [""] * 40
-            tc_job_id = row[IDX_TC_JOB_ID].strip()
-            if tc_job_id:
-                clean_57[IDX_TC_JOB_ID] = tc_job_id
+            clean_49 = list(row[:12]) + [""] * (TOTAL_SCHEMA_COLUMNS - 12)
+            tc_job_id = str(rec.get("tc_job_id") or "").strip()
             if tc_s == "SUCCESS" or raw_content:
-                clean_57[IDX_TC_STATUS] = "SUCCESS"
-            if raw_content:
-                clean_57[IDX_RAW_DATA] = "Raw Data Appended - csv only"
+                clean_49[IDX_TC_STATUS] = "SUCCESS"
 
             item = {
                 "domain": dom,
                 "raw_content": raw_content[:49500] if raw_content else "",
                 "tc_job_id": tc_job_id,
-                "row_57": clean_57,
+                "row_57": clean_49,
             }
             if tc_s == "SUCCESS" or raw_content:
                 scraped_pending.append(item)
@@ -182,32 +172,28 @@ class BacklogManager:
 
     def _build_57_row_from_item(self, item: Dict[str, Any], cache: Any = None) -> List[str]:
         base = item.get("row_57")
-        if isinstance(base, list) and len(base) >= 17:
-            row = [str(x) if x is not None else "" for x in base[:57]]
-            if len(row) < 57:
-                row.extend([""] * (57 - len(row)))
+        if isinstance(base, list) and len(base) >= 12:
+            row = [str(x) if x is not None else "" for x in base[:TOTAL_SCHEMA_COLUMNS]]
+            if len(row) < TOTAL_SCHEMA_COLUMNS:
+                row.extend([""] * (TOTAL_SCHEMA_COLUMNS - len(row)))
         else:
-            row = [""] * 57
+            row = [""] * TOTAL_SCHEMA_COLUMNS
 
         domain = str(item.get("domain", "") or row[0]).strip()
         raw_data = str(item.get("raw_content", "") or "").strip()
-        tc_job_id = str(item.get("tc_job_id", "") or row[IDX_TC_JOB_ID]).strip()
+        tc_job_id = str(item.get("tc_job_id", "") or "").strip()
         row[0] = domain
-        if tc_job_id:
-            row[IDX_TC_JOB_ID] = tc_job_id
         if tc_job_id or raw_data:
             row[IDX_TC_STATUS] = "SUCCESS"
-        if raw_data:
-            row[IDX_RAW_DATA] = "Raw Data Appended - csv only"
-            if cache is not None and domain:
-                try:
-                    cache.save_record(domain, {
-                        "tc_job_id": tc_job_id,
-                        "tc_status": "SUCCESS",
-                        "scrappingBeautySoup": raw_data[:49500],
-                    })
-                except Exception as ce:
-                    logger.warning(f"Could not hydrate carry-over raw data to cache for {domain}: {ce}")
+        if raw_data and cache is not None and domain:
+            try:
+                cache.save_record(domain, {
+                    "tc_job_id": tc_job_id,
+                    "tc_status": "SUCCESS",
+                    "scrappingBeautySoup": raw_data[:49500],
+                })
+            except Exception as ce:
+                logger.warning(f"Could not hydrate carry-over raw data to cache for {domain}: {ce}")
         return row
 
     def append_backlog_to_sheet_or_csv(
@@ -266,14 +252,14 @@ class BacklogManager:
                 start_row = last_row + 1
                 end_row = start_row + len(append_rows) - 1
                 if getattr(worksheet, "row_count", 0) < end_row + 5:
-                    worksheet.resize(rows=end_row + 10, cols=57)
+                    worksheet.resize(rows=end_row + 10, cols=TOTAL_SCHEMA_COLUMNS)
                 CHUNK = 500
                 for idx in range(0, len(append_rows), CHUNK):
                     chunk = append_rows[idx : idx + CHUNK]
                     cs = start_row + idx
                     ce = cs + len(chunk) - 1
-                    worksheet.update(range_name=f"A{cs}:BE{ce}", values=chunk)
-                logger.info(f"Appended {len(append_rows)} 57-col carry-over backlog domains to {sheet_name} at row {start_row}")
+                    worksheet.update(range_name=f"A{cs}:AW{ce}", values=chunk)
+                logger.info(f"Appended {len(append_rows)} 49-col carry-over backlog domains to {sheet_name} at row {start_row}")
 
             self.clear_injected(items_to_inject)
             return len(append_rows)

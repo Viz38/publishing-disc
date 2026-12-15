@@ -91,27 +91,32 @@ async def bulk_sync_cache_to_sheet(
         if not (has_summary or has_if or has_feed or has_movement):
             continue
 
-        # Check if sheet row is missing summary or movement
-        sheet_tc_stat = str(r[23]).strip().upper() if len(r) > 23 else ""
-        sheet_has_raw = bool(str(r[29]).strip() if len(r) > 29 else "")
-        sheet_summary = str(r[35]).strip() if len(r) > 35 else ""
-        sheet_if = str(r[37]).strip() if len(r) > 37 else ""
-        sheet_movement = str(r[49]).strip() if len(r) > 49 else ""
+        # Check if sheet row is missing scraping, SD, IF, or movement on 49-col A..AW schema
+        from common.schema_constants import (
+            COL_IF_NUM,
+            COL_SCRAPING_STATUS,
+            COL_SD,
+            COL_WRITE_API_STATUS,
+        )
+        sheet_tc_stat = str(r[COL_SCRAPING_STATUS]).strip().upper() if len(r) > COL_SCRAPING_STATUS else ""
+        sheet_sd = str(r[COL_SD]).strip() if len(r) > COL_SD else ""
+        sheet_if = str(r[COL_IF_NUM]).strip() if len(r) > COL_IF_NUM else ""
+        sheet_movement = str(r[COL_WRITE_API_STATUS]).strip() if len(r) > COL_WRITE_API_STATUS else ""
 
         sheet_needs_sync = (
-            (has_summary and not sheet_summary) or
+            (has_summary and not sheet_sd) or
             (has_if and not sheet_if) or
             (has_movement and not sheet_movement) or
-            (rec.get("tc_status") == "SUCCESS" and sheet_tc_stat != "SUCCESS" and not sheet_has_raw)
+            (rec.get("tc_status") == "SUCCESS" and sheet_tc_stat != "SUCCESS")
         )
 
         if sheet_needs_sync:
             hydrated, _ = local_cache.hydrate_row_from_cache(domain, r)
-            full_57 = local_cache.build_57col_write_row(domain, hydrated)
+            full_49 = local_cache.build_57col_write_row(domain, hydrated)
             # Update pf_data in memory immediately so downstream checks see it!
-            pf_data[idx] = full_57
+            pf_data[idx] = full_49
             row_num = start_row_num + idx
-            write_slice = full_57[17:]  # Cols 18-57 (40 columns)
+            write_slice = full_49[12:]  # Cols M..AW (37 columns)
             pending_updates.append((row_num, write_slice))
 
     if not pending_updates:
@@ -130,9 +135,9 @@ async def bulk_sync_cache_to_sheet(
         end_r = chunk[-1][0]
         chunk_rows = [x[1] for x in chunk]
         try:
-            await write_sheet_fn(client, sheet_id, sheet_name, chunk_rows, start_r, start_col=18)
+            await write_sheet_fn(client, sheet_id, sheet_name, chunk_rows, start_r, start_col=13)
             synced_count += len(chunk_rows)
-            logger.info(f"✨ [Bulk Cache Sync] Flushed chunk {ci}/{len(chunks)} ({len(chunk_rows)} rows: R{start_r}:BE{end_r}) in 1 API call!")
+            logger.info(f"✨ [Bulk Cache Sync] Flushed chunk {ci}/{len(chunks)} ({len(chunk_rows)} rows: M{start_r}:AW{end_r}) in 1 API call!")
             await asyncio.sleep(0.5)
         except Exception as ex:
             logger.error(f"Error flushing bulk cache chunk {ci} (rows {start_r}-{end_r}): {ex}")

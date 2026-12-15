@@ -65,9 +65,15 @@ def record_previous_day_mis(date_str: str | None = None) -> dict:
     contact_found = 0
     published = 0
 
+    from common.schema_constants import (
+        COL_ADDRESS, COL_COMPANY_NAME, COL_EMAIL, COL_ERROR_REASON,
+        COL_FEED_NUM, COL_FY, COL_IF_NAME, COL_IF_NUM, COL_LD,
+        COL_LINKEDIN, COL_LOGO, COL_PHONE, COL_PUBLISHED_STATUS,
+        COL_SCRAPING_STATUS, COL_SD, COL_SOCIAL_MEDIA, COL_WRITE_API_STATUS,
+    )
     for r in data_rows:
-        tc_status = _col(r, 23).upper()       # Col X
-        err_reason = _col(r, 33).lower()     # Col AH
+        tc_status = _col(r, COL_SCRAPING_STATUS).upper()
+        err_reason = _col(r, COL_ERROR_REASON).lower()
         if tc_status == "SUCCESS":
             working += 1
         elif "park" in err_reason:
@@ -77,23 +83,25 @@ def record_previous_day_mis(date_str: str | None = None) -> dict:
         elif tc_status:
             non_working += 1
 
-        if tc_status == "SUCCESS" or _col(r, 29):               # Col X == SUCCESS or Col AD raw data
+        if tc_status == "SUCCESS":
             scraped_websites += 1
 
-        if _col(r, 37) or _col(r, 38):                       # Col AL / AM (SD/LD)
+        if _col(r, COL_SD) or _col(r, COL_LD):
             sd_ld += 1
-        if _col(r, 39) or _col(r, 40):                       # Col AN / AO (IF)
+        if _col(r, COL_IF_NUM) or _col(r, COL_IF_NAME):
             industry_pred += 1
-        if _col(r, 44):                                      # Col AS (Feed)
+        if _col(r, COL_FEED_NUM):
             feed_pred += 1
-        _skip_vals = {"", "NOT FOUND", "MISMATCH", "NO_DATA", "PARKED_LLM"}
-        if _col(r, 55).upper() not in _skip_vals: company_name += 1
-        if _col(r, 56).upper() not in _skip_vals: fy_found += 1
-        if _col(r, 57).upper() not in _skip_vals: logo_found += 1
-        if _col(r, 58).upper() not in _skip_vals: address_found += 1
-        if _col(r, 59).upper() not in _skip_vals: social_found += 1
-        if _col(r, 60).upper() not in _skip_vals: contact_found += 1
-        if _col(r, 61).upper() in ("PUBLISHED", "ALREADY_PUBLISHED") or _col(r, 51).upper() in ("TRUE", "YES", "DONE"):
+        _skip_vals = {"", "-", "NOT FOUND", "MISMATCH", "NO_DATA", "PARKED_LLM"}
+        if _col(r, COL_COMPANY_NAME).upper() not in _skip_vals: company_name += 1
+        if _col(r, COL_FY).upper() not in _skip_vals: fy_found += 1
+        if _col(r, COL_LOGO).upper() not in _skip_vals: logo_found += 1
+        if _col(r, COL_ADDRESS).upper() not in _skip_vals: address_found += 1
+        if _col(r, COL_LINKEDIN).upper() not in _skip_vals or _col(r, COL_SOCIAL_MEDIA).upper() not in _skip_vals:
+            social_found += 1
+        if _col(r, COL_EMAIL).upper() not in _skip_vals or _col(r, COL_PHONE).upper() not in _skip_vals:
+            contact_found += 1
+        if _col(r, COL_PUBLISHED_STATUS).upper() in ("PUBLISHED", "ALREADY_PUBLISHED") or _col(r, COL_WRITE_API_STATUS).upper() in ("TRUE", "YES", "DONE"):
             published += 1
 
     row_payload = [
@@ -261,28 +269,32 @@ def sync_data_points_mis(date_str: str | None = None) -> dict:
     target_dmy = target_dt.strftime("%d-%m-%Y")
 
     # 1. Automation counts from CF_IF_Engine_Database
+    from common.schema_constants import (
+        COL_ADDRESS, COL_COMPANY_NAME, COL_EMAIL, COL_FY, COL_LINKEDIN,
+        COL_LOGO, COL_PHONE, COL_PUBLISHED_STATUS, COL_SOCIAL_MEDIA, COL_WRITE_API_STATUS,
+    )
     ops_ws = gc.open_by_key(OPERATIONS_SHEET_ID).worksheet(OPERATIONS_TAB)
     auto_counts = [0] * 9  # Total Published, Name, Logo, FY, HQ, LinkedIn, Other SM, Email, Phone
     for r in ops_ws.get_all_values()[2:]:
         if not _col(r, 0):
             continue
-        pub = _col(r, 61).upper() in ("PUBLISHED", "ALREADY_PUBLISHED") or _col(r, 51).upper() in ("TRUE", "YES", "DONE")
+        pub = _col(r, COL_PUBLISHED_STATUS).upper() in ("PUBLISHED", "ALREADY_PUBLISHED") or _col(r, COL_WRITE_API_STATUS).upper() in ("TRUE", "YES", "DONE")
         if not pub:
             continue
         auto_counts[0] += 1
-        if _col(r, 55): auto_counts[1] += 1  # Col BD: Company Name
-        if _col(r, 57): auto_counts[2] += 1  # Col BF: Logo
-        if _col(r, 56): auto_counts[3] += 1  # Col BE: FY
-        if _col(r, 58): auto_counts[4] += 1  # Col BG: HQ Location
-        sm = _col(r, 59).lower()            # Col BH: Social Media
-        if "linkedin" in sm:
+        if _col(r, COL_COMPANY_NAME): auto_counts[1] += 1
+        if _col(r, COL_LOGO): auto_counts[2] += 1
+        if _col(r, COL_FY): auto_counts[3] += 1
+        if _col(r, COL_ADDRESS): auto_counts[4] += 1
+        li = _col(r, COL_LINKEDIN).lower()
+        sm = _col(r, COL_SOCIAL_MEDIA).lower()
+        if "linkedin" in li or "linkedin" in sm:
             auto_counts[5] += 1
         if any(k in sm for k in ("facebook", "twitter", "x.com", "instagram", "youtube")):
             auto_counts[6] += 1
-        ct = _col(r, 60)                    # Col BI: Contact Details
-        if "@" in ct:
+        if "@" in _col(r, COL_EMAIL):
             auto_counts[7] += 1
-        if any(ch.isdigit() for ch in ct):
+        if any(ch.isdigit() for ch in _col(r, COL_PHONE)):
             auto_counts[8] += 1
 
     # 2. Manual counts from IE - Assignment History (gid=94668863) for target_dmy
@@ -461,6 +473,10 @@ def sync_processing_payload_mis(date_str: str | None = None) -> dict:
             stats[pname] = [0] * 15
         return stats[pname]
 
+    from common.schema_constants import (
+        COL_ERROR_REASON, COL_IF_NAME, COL_IF_NUM, COL_PUBLISHED_STATUS,
+        COL_SCRAPING_STATUS, COL_WRITE_API_STATUS,
+    )
     for r in ops_ws.get_all_values()[2:]:
         if not _col(r, 0):
             continue
@@ -469,26 +485,24 @@ def sync_processing_payload_mis(date_str: str | None = None) -> dict:
             s = _ensure(key)
             s[0] += 1  # Processed
 
-            pub = _col(r, 61).upper() in ("PUBLISHED", "ALREADY_PUBLISHED") or _col(r, 51).upper() in ("TRUE", "YES", "DONE")
+            pub = _col(r, COL_PUBLISHED_STATUS).upper() in ("PUBLISHED", "ALREADY_PUBLISHED") or _col(r, COL_WRITE_API_STATUS).upper() in ("TRUE", "YES", "DONE")
             if pub:
                 s[8] += 1  # Published
                 s[14] += 1  # Others (default until Type A1/A2/B/C is resolved)
                 continue
 
-            col_u = _col(r, 20).upper()
-            if not col_u:
-                # Pending Backlog: picked from payload but not processed within time
+            tc_st = _col(r, COL_SCRAPING_STATUS).upper()
+            err_r = _col(r, COL_ERROR_REASON).lower()
+            if not tc_st:
                 continue
-            if_val = (_col(r, 37) + " " + _col(r, 38)).upper()
-            if col_u == "NOT WORKING":
+            if_val = (_col(r, COL_IF_NUM) + " " + _col(r, COL_IF_NAME)).upper()
+            if "not working" in err_r or tc_st == "FAILED":
                 s[2] += 1
-            elif col_u == "PARKED":
+            elif "park" in err_r:
                 s[4] += 1
-            elif col_u == "REDIRECTION":
+            elif "redirect" in err_r:
                 s[7] += 1
-            elif col_u == "DONE" and _col(r, 23).upper() != "SUCCESS" and not _col(r, 29):
-                s[3] += 1
-            elif "IRRELEVANT" in if_val:
+            elif "irrelevant" in if_val.lower():
                 s[5] += 1
             else:
                 s[6] += 1

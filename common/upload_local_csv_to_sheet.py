@@ -18,6 +18,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE_DIR)
 
 from common.pipeline_engine import get_gspread_client_General
+from common.schema_constants import TOTAL_SCHEMA_COLUMNS
 from common.tracxn_domain_ingestor import retry_call
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -33,15 +34,9 @@ def upload_csv_to_sheet(sheet_id: str, csv_path: str, sheet_num: int, chunk_size
     with open(csv_path, mode="r", encoding="utf-8") as f:
         reader = csv.reader(f)
         for r in reader:
-            # 57 columns, cap each cell string at 49,000 characters
-            # Per rule: Column AD (idx 29) writes "Raw Data Appended - csv only" if raw data exists
-            clean_row = [str(col)[:49000] for col in r[:57]]
-            if len(clean_row) > 29:
-                val_ad = clean_row[29].strip()
-                if val_ad and val_ad not in ("['Website is not working.']", "Raw Data Appended - csv only"):
-                    clean_row[29] = "Raw Data Appended - csv only"
-            if len(clean_row) < 57:
-                clean_row.extend([""] * (57 - len(clean_row)))
+            clean_row = [str(col)[:49000] for col in r[:TOTAL_SCHEMA_COLUMNS]]
+            if len(clean_row) < TOTAL_SCHEMA_COLUMNS:
+                clean_row.extend([""] * (TOTAL_SCHEMA_COLUMNS - len(clean_row)))
             rows_to_upload.append(clean_row)
 
     total_rows = len(rows_to_upload)
@@ -59,7 +54,7 @@ def upload_csv_to_sheet(sheet_id: str, csv_path: str, sheet_num: int, chunk_size
     needed_rows = total_rows + 20
     if ws.row_count < needed_rows:
         logger.info(f"Resizing worksheet from {ws.row_count} to {needed_rows} rows...")
-        retry_call(lambda: ws.resize(rows=needed_rows, cols=57), max_retries=5, delay=3)
+        retry_call(lambda: ws.resize(rows=needed_rows, cols=TOTAL_SCHEMA_COLUMNS), max_retries=5, delay=3)
         logger.info("Resized worksheet successfully.")
 
     start_time = time.time()
@@ -67,7 +62,7 @@ def upload_csv_to_sheet(sheet_id: str, csv_path: str, sheet_num: int, chunk_size
         chunk = rows_to_upload[i:i + chunk_size]
         start_row = 3 + i
         end_row = start_row + len(chunk) - 1
-        range_str = f"A{start_row}:BE{end_row}"
+        range_str = f"A{start_row}:AW{end_row}"
 
         retry_call(lambda: ws.update(chunk, range_name=range_str), max_retries=8, delay=4)
         elapsed = time.time() - start_time

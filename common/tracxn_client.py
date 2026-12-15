@@ -23,6 +23,7 @@ class TracxnClient:
     CHANGE_STATUS_URL = f"{BASE_URL}/data/funnel-action/change-status"
     DOMAINS_API_URL = f"{BASE_URL}/api/2.2/domains"
     FUNNEL_TRANSACTIONS_URL = f"{BASE_URL}/api/3.1/funneltransactions"
+    THEME_ASSOCIATION_URL = f"{BASE_URL}/data/entities/3.0/w/theme-company-association"
 
     # Well-known funnel IDs
     CENTRAL_FUNNEL_ID = "5dc559138787070a80be21ba"
@@ -141,6 +142,66 @@ class TracxnClient:
             "sourceDetails": self._build_source_details(filter_group_id, filter_id),
         }
         return await self._send_put(session, self.MOVE_URL, payload, token)
+
+    async def associate_feed_to_company(
+        self,
+        session: aiohttp.ClientSession,
+        domain_profile_id: str,
+        feed_id: str,
+        token: Optional[str] = None,
+    ) -> tuple:
+        """Associate a Feed (`themeId`) with a company (`companyId`) via `theme-company-association`. Returns `(ok, tdp_id)`."""
+        dp_id = str(domain_profile_id or "").strip()
+        f_id = str(feed_id or "").strip()
+        if not dp_id or not f_id or session is None:
+            return False, ""
+        payload = {
+            "object": {
+                "themeId": f_id,
+                "status": "PUBLISHED",
+                "companyId": dp_id,
+            },
+            "opType": "Update",
+        }
+        max_attempts = max(3, len(getattr(self.token_rotator, "tokens", []))) if self.token_rotator else 1
+        for attempt in range(max_attempts):
+            tok = await self._acquire_token(token if attempt == 0 else None)
+            if not tok:
+                return False, ""
+            try:
+                async with session.put(
+                    self.THEME_ASSOCIATION_URL,
+                    json=payload,
+                    headers=self._headers(tok),
+                    timeout=aiohttp.ClientTimeout(total=20),
+                    ssl=False,
+                ) as resp:
+                    txt = (await resp.text()) if hasattr(resp, "text") else ""
+                    if resp.status in (200, 201):
+                        tdp_id = ""
+                        try:
+                            import json as _json
+                            parsed = _json.loads(txt) if txt.strip() else {}
+                            if isinstance(parsed, dict):
+                                obj = parsed.get("object") if isinstance(parsed.get("object"), dict) else parsed
+                                tdp_id = str(obj.get("tdpId") or obj.get("id") or parsed.get("tdpId") or parsed.get("id") or "").strip()
+                        except Exception:
+                            pass
+                        return True, tdp_id
+                    if resp.status == 422 and "Duplicate theme-company-association" in txt:
+                        import re as _re
+                        m_id = _re.search(r"Ids:\s*\[([a-zA-Z0-9_-]+)", txt)
+                        return True, (m_id.group(1) if m_id else "")
+                    if resp.status in (401, 403, 429) and self.token_rotator is not None:
+                        self._handle_token_error(tok, resp.status)
+                        continue
+                    logger.warning(f"Tracxn theme-company-association failed ({resp.status}) for {dp_id}/{f_id}: {txt[:150]}")
+                    return False, ""
+            except Exception as exc:
+                logger.warning(f"Tracxn theme-company-association error for {dp_id}/{f_id}: {exc}")
+                if attempt == max_attempts - 1:
+                    return False, ""
+        return False, ""
 
     async def snooze_domain(
         self,

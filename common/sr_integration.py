@@ -13,43 +13,53 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger("SRIntegration")
 
-# --- Operations 64-Column Schema Indices (0-based) ---
-OP_SCHEMA_COL_COUNT = 64  # Cols A (0) through BL (63)
+from common.schema_constants import (
+    OP_IDX_ADDRESS,
+    OP_IDX_CDP_SHEET,
+    OP_IDX_CF_IF_STATUS,
+    OP_IDX_COMPANY_NAME,
+    OP_IDX_CONTACT_DETAILS,
+    OP_IDX_CURATION_SHEET,
+    OP_IDX_CURATION_TYPE,
+    OP_IDX_DOMAIN,
+    OP_IDX_ELIGIBLE_CPT,
+    OP_IDX_EMAIL,
+    OP_IDX_FEED_ID,
+    OP_IDX_FEED_NAME,
+    OP_IDX_FEED_NUM,
+    OP_IDX_FEED_VERIFICATION,
+    OP_IDX_FY,
+    OP_IDX_HASHTAGS_ADDED,
+    OP_IDX_IF_ID,
+    OP_IDX_IF_NAME,
+    OP_IDX_IF_NUM,
+    OP_IDX_IF_PF_STATUS,
+    OP_IDX_LD,
+    OP_IDX_LINKEDIN,
+    OP_IDX_LOGO,
+    OP_IDX_MANUAL_REASON,
+    OP_IDX_MANUAL_TEAM,
+    OP_IDX_MANUAL_WORK,
+    OP_IDX_PHONE,
+    OP_IDX_PROFILE_ID,
+    OP_IDX_PUB_FUNNEL_ID,
+    OP_IDX_PUB_FUNNEL_NAME,
+    OP_IDX_PUBLISHED_STATUS,
+    OP_IDX_SD,
+    OP_IDX_SOCIAL_MEDIA,
+    OP_IDX_SOURCE,
+    OP_SCHEMA_COL_COUNT,
+)
 
-OP_IDX_DOMAIN = 0
-OP_IDX_PROFILE_ID = 10
+# Extra SR/Pipeline-only legacy index aliases not part of canonical 49-col sheet
 OP_IDX_HASHTAG_INPUT = 13
 OP_IDX_RAW_DATA = 29
-OP_IDX_NIM_STATUS = 34          # AI
-OP_IDX_NIM_SUMMARY = 35         # AJ
-OP_IDX_SUMMARY_INPUT = 36       # AK: Industry Prediction Summary Input
-OP_IDX_SD = 37                  # AL: SD
-OP_IDX_LD = 38                  # AM: LD
-OP_IDX_IF_NUM = 39              # AN: Industry Prediction (Industry Funnel Number)
-OP_IDX_IF_NAME = 40             # AO: Industry Prediction (Industry Funnel Name)
-OP_IDX_IF_ID = 41               # AP: Industry Funnel ID
-OP_IDX_IF_NAME_2 = 42           # AQ: Industry Funnel Name
-OP_IDX_IF_VALIDATION = 43       # AR: Flag - IF Verification
-OP_IDX_FEED_NUM = 44            # AS: Feed Prediction
-OP_IDX_FEED_NAME = 45           # AT: Feed Name
-OP_IDX_FEED_ID = 46             # AU: Feed ID
-OP_IDX_FEED_VERIFICATION = 47   # AV: Feed Verification (SR Prompts)
-OP_IDX_PUB_FUNNEL_NAME = 48     # AW: Publish Funnel Name
-OP_IDX_PUB_FUNNEL_ID = 49       # AX: Publish Funnel ID
-OP_IDX_FUNNEL_RECHECK = 50      # AY: Funnel Recheck
-OP_IDX_CF_IF_STATUS = 51        # AZ: CF->IF Movement
-OP_IDX_IF_PF_STATUS = 52        # BA: IF->PF Movement
-OP_IDX_HASHTAGS_ADDED = 53      # BB: Hashtags Added
-OP_IDX_ELIGIBLE_CPT = 54        # BC: Eligible for CPT?
-OP_IDX_COMPANY_NAME = 55        # BD: Company Name
-OP_IDX_FY = 56                  # BE: FY
-OP_IDX_LOGO = 57                # BF: Logo
-OP_IDX_ADDRESS = 58             # BG: Address
-OP_IDX_SOCIAL_MEDIA = 59        # BH: Social Media
-OP_IDX_CONTACT_DETAILS = 60     # BI: Contact Details
-OP_IDX_PUBLISHED_STATUS = 61    # BJ: Published Status
-OP_IDX_MANUAL_TEAM = 62         # BK: Manual Team Routing
-OP_IDX_MANUAL_REASON = 63       # BL: Manual Failure Reason
+OP_IDX_NIM_STATUS = 34
+OP_IDX_NIM_SUMMARY = 35
+OP_IDX_SUMMARY_INPUT = 36
+OP_IDX_IF_NAME_2 = OP_IDX_IF_NAME
+OP_IDX_IF_VALIDATION = 43
+OP_IDX_FUNNEL_RECHECK = 50
 
 DEFAULT_SR_PROMPTS_SHEET_ID = os.getenv(
     "CONSOLIDATED_PROMPTS_SHEET_ID",

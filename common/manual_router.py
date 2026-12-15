@@ -38,22 +38,42 @@ from common.cdp_integration import (
     publish_cdp_to_tracxn_async,
 )
 from common.pipeline_engine import _format_sheet_cell, get_gspread_client_General, is_row_tracxn_movement_completed
+from common.schema_constants import (
+    COL_ADDRESS,
+    COL_CDP_SHEET,
+    COL_COMPANY_NAME,
+    COL_CURATION_SHEET,
+    COL_CURATION_TYPE,
+    COL_DOMAIN,
+    COL_DOMAIN_PROFILE_ID,
+    COL_ELIGIBLE_CPT,
+    COL_EMAIL,
+    COL_ENGINE_CLEARED_TIME,
+    COL_ERROR_REASON,
+    COL_FEED_ID,
+    COL_FEED_NAME,
+    COL_FEED_NUM,
+    COL_FY,
+    COL_HASHTAGS_ADDED,
+    COL_IF_ID,
+    COL_IF_NAME,
+    COL_IF_NUM,
+    COL_LD,
+    COL_LINKEDIN,
+    COL_LOGO,
+    COL_MANUAL_WORK,
+    COL_PHONE,
+    COL_PUBLISHED_STATUS,
+    COL_PUBLISH_FUNNEL_ID,
+    COL_PUBLISH_FUNNEL_NAME,
+    COL_SD,
+    COL_SOCIAL_MEDIA,
+    COL_WRITE_API_PF_STATUS,
+    COL_WRITE_API_STATUS,
+    TOTAL_SCHEMA_COLUMNS,
+    col_letter,
+)
 from common.sr_integration import (
-    OP_IDX_CF_IF_STATUS,
-    OP_IDX_ELIGIBLE_CPT,
-    OP_IDX_FEED_ID,
-    OP_IDX_FEED_NAME,
-    OP_IDX_FEED_NUM,
-    OP_IDX_HASHTAGS_ADDED,
-    OP_IDX_IF_ID,
-    OP_IDX_IF_NAME,
-    OP_IDX_IF_NUM,
-    OP_IDX_IF_PF_STATUS,
-    OP_IDX_LD,
-    OP_IDX_PUB_FUNNEL_ID,
-    OP_IDX_PUB_FUNNEL_NAME,
-    OP_IDX_PUBLISHED_STATUS,
-    OP_IDX_SD,
     is_operations_row_eligible_for_cpt,
     is_valid_sd_ld,
     merge_sr_and_discovery_hashtags,
@@ -61,8 +81,8 @@ from common.sr_integration import (
 
 logger = logging.getLogger("ManualRouter")
 
-SOURCE_SHEET_ID = "1UX93IIAloSeGB-pIedxQnHZgR-aCQRtGLqCmq-QsXiA"
-SOURCE_TAB_NAME = "CF_IF_Engine_Database"
+SOURCE_SHEET_ID = os.getenv("SHEET1_ID", "1IWXqnR52IzpFewE0QS0tlJFT65nJE_fmIoJs8ps9nZo").strip()
+SOURCE_TAB_NAME = os.getenv("CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database").strip()
 CONFIG_SHEET_ID = "1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU"
 CONFIG_TAB_NAME = "IE - Assignment Schedule"
 BULK_TAB_GID = 241524115
@@ -72,6 +92,13 @@ MANUAL_MIS_GID = 317958520
 
 DEFAULT_IE_BATCH_CAP = 20
 STATUS_TO_BE_PICKED = "To be picked"
+
+
+def _ie_tab_status_col(vals: List[List[Any]]) -> int:
+    """Return 0-based status column index on an IE sheet (49/AX for 49-col, 64/BM for legacy 64-col)."""
+    if vals and len(vals[0]) >= 65:
+        return 64
+    return 49
 
 
 def _extract_sheet_id(link: str) -> str:
@@ -98,12 +125,16 @@ def _clean_manual_cell(val: Any) -> str:
 
 
 def _is_cdp_rule7_complete(row: List[str]) -> bool:
-    """Operations Rule 7 gate: Company Name valid AND >= 2 of (FY, Logo, Address, Social Media, Contact Details)."""
+    """Operations Rule 7 gate: Company Name (AJ) valid AND >= 2 of (FY..Phone, AK..AQ) valid."""
     invalid = {"", "-", VAL_NOT_FOUND.upper(), VAL_MISMATCH.upper()}
-    cn = _col(row, 55).upper()
+    cn = _col(row, COL_COMPANY_NAME).upper()
     if cn in invalid:
         return False
-    found_secondary = sum(1 for i in (56, 57, 58, 59, 60) if _col(row, i).upper() not in invalid)
+    found_secondary = sum(
+        1
+        for i in (COL_FY, COL_LOGO, COL_ADDRESS, COL_LINKEDIN, COL_SOCIAL_MEDIA, COL_EMAIL, COL_PHONE)
+        if _col(row, i).upper() not in invalid
+    )
     return found_secondary >= 2
 
 
@@ -155,6 +186,7 @@ def route_manual_failures_to_ies(
             for tab_name in ("Discovery", "CPT"):
                 ws_tab = ie_ss.worksheet(tab_name)
                 vals = ws_tab.get_all_values()
+                st_idx = _ie_tab_status_col(vals)
                 active_cnt = 0
                 done_cnt = 0
                 for r in vals[1:]:
@@ -165,13 +197,14 @@ def route_manual_failures_to_ies(
                         assigned_disc_domains.add(d_low)
                     else:
                         assigned_cpt_domains.add(d_low)
-                    if _col(r, 64).lower() == "done":
+                    if _col(r, st_idx).lower() == "done":
                         done_cnt += 1
                     else:
                         active_cnt += 1
                 tab_state[tab_name] = {
                     "ws": ws_tab,
                     "vals": vals,
+                    "st_idx": st_idx,
                     "active": active_cnt,
                     "done": done_cnt,
                     "slots": max(0, batch_cap - active_cnt),
@@ -196,7 +229,7 @@ def route_manual_failures_to_ies(
     seen_disc_cand = set(assigned_disc_domains)
     seen_cpt_cand = set(assigned_cpt_domains)
 
-    # 1. Source: CF_IF_Engine_Database
+    # 1. Source: CF_IF_Engine_Database (49-col A..AW)
     src_ws = gc.open_by_key(SOURCE_SHEET_ID).worksheet(SOURCE_TAB_NAME)
     src_rows = src_ws.get_all_values()[2:]
     for row in src_rows:
@@ -204,10 +237,13 @@ def route_manual_failures_to_ies(
         d_low = domain.lower()
         if not domain:
             continue
-        padded = [_format_sheet_cell(c) if i == 60 else c for i, c in enumerate((list(row) + [""] * 64)[:64])]
-        if _col(padded, 61).upper() in ("PUBLISHED", "ALREADY_PUBLISHED"):
+        padded = [
+            _format_sheet_cell(c) if i in (COL_EMAIL, COL_PHONE) else c
+            for i, c in enumerate((list(row) + [""] * TOTAL_SCHEMA_COLUMNS)[:TOTAL_SCHEMA_COLUMNS])
+        ]
+        if _col(padded, COL_PUBLISHED_STATUS).upper() in ("PUBLISHED", "ALREADY_PUBLISHED"):
             continue
-        team = _col(padded, 62)
+        team = _col(padded, COL_MANUAL_WORK)
         if team in ("Discovery - Manual", "SR - Manual") and d_low not in seen_disc_cand:
             seen_disc_cand.add(d_low)
             disc_candidates.append(padded)
@@ -224,9 +260,12 @@ def route_manual_failures_to_ies(
             d_low = domain.lower()
             if not domain:
                 continue
-            padded = [_format_sheet_cell(c) if i == 60 else c for i, c in enumerate((list(row) + [""] * 64)[:64])]
-            team = _col(padded, 62)
-            cpt_eligible = _col(padded, 54).upper() == "YES"
+            padded = [
+                _format_sheet_cell(c) if i in (COL_EMAIL, COL_PHONE) else c
+                for i, c in enumerate((list(row) + [""] * TOTAL_SCHEMA_COLUMNS)[:TOTAL_SCHEMA_COLUMNS])
+            ]
+            team = _col(padded, COL_MANUAL_WORK)
+            cpt_eligible = _col(padded, COL_ELIGIBLE_CPT).upper() == "YES"
             is_cpt = team == "CPT - Manual" or (not team and cpt_eligible)
             if is_cpt and d_low not in seen_cpt_cand:
                 seen_cpt_cand.add(d_low)
@@ -250,9 +289,9 @@ def route_manual_failures_to_ies(
             idx_rr += 1
             sid = ie["sheet_id"]
             ie_sheet_state[sid][tab_name]["slots"] -= 1
-            per_ie_buckets.setdefault(sid, {"Discovery": [], "CPT": []})[tab_name].append(
-                padded + [STATUS_TO_BE_PICKED, ie["email"]]
-            )
+            st_idx = ie_sheet_state[sid][tab_name].get("st_idx", TOTAL_SCHEMA_COLUMNS)
+            row_for_ie = (padded + [""] * max(0, st_idx - len(padded)))[:st_idx] + [STATUS_TO_BE_PICKED, ie["email"]]
+            per_ie_buckets.setdefault(sid, {"Discovery": [], "CPT": []})[tab_name].append(row_for_ie)
 
     _distribute(disc_candidates, "Discovery", "can_disc")
     _distribute(cpt_candidates, "CPT", "can_cpt")
@@ -286,7 +325,7 @@ def route_manual_failures_to_ies(
                 for r in vals[1:]:
                     if _col(r, 0):
                         assigned += 1
-                        if _col(r, 64).lower() == "done":
+                        if _col(r, t_info.get("st_idx", TOTAL_SCHEMA_COLUMNS)).lower() == "done":
                             completed += 1
             stats_values.append([assigned, completed])
         except Exception:
@@ -319,7 +358,7 @@ async def sync_completed_ie_rows_to_main_sheet_async(
     for r_num, m_row in enumerate(src_vals[2:], 3):
         dom = _col(m_row, 0).lower()
         if dom:
-            domain_to_main[dom] = (r_num, (list(m_row) + [""] * 64)[:64])
+            domain_to_main[dom] = (r_num, (list(m_row) + [""] * TOTAL_SCHEMA_COLUMNS)[:TOTAL_SCHEMA_COLUMNS])
 
     write_apis_enabled = os.getenv("ENABLE_TRACXN_WRITE_APIS", "true").strip().lower() != "false"
     close_sess = False
@@ -364,57 +403,69 @@ async def sync_completed_ie_rows_to_main_sheet_async(
                 except Exception:
                     continue
 
+                st_idx = _ie_tab_status_col(tab_rows)
+                st_col = col_letter(st_idx)
+                is_legacy_ie = st_idx == 64
                 ie_resets: List[Dict[str, Any]] = []
                 for ie_rnum, ie_row in enumerate(tab_rows[1:], 2):
                     dom = _col(ie_row, 0).lower()
-                    bm_status = _col(ie_row, 64).lower()
+                    bm_status = _col(ie_row, st_idx).lower()
                     if not dom or bm_status != "done" or dom not in domain_to_main:
                         continue
 
                     m_rnum, m_row = domain_to_main[dom]
-                    dpid = _col(m_row, 10) or _col(ie_row, 10)
-                    if dpid and not m_row[10]:
-                        m_row[10] = dpid
+                    dpid = _col(m_row, COL_DOMAIN_PROFILE_ID) or _col(ie_row, COL_DOMAIN_PROFILE_ID)
+                    if dpid and not m_row[COL_DOMAIN_PROFILE_ID]:
+                        m_row[COL_DOMAIN_PROFILE_ID] = dpid
 
                     if tab_name == "Discovery":
-                        # Sync SD, LD, IF, Feed, Pub Funnel back from IE row
-                        for c_idx in (37, 38, 39, 40, 41, 44, 45, 46, 48, 49):
-                            val_c = _clean_manual_cell(_col(ie_row, c_idx))
+                        # Map Discovery columns from IE row (49-col or legacy 64-col) to 49-col Main Console
+                        disc_map = (
+                            ((37, COL_SD), (38, COL_LD), (39, COL_IF_NUM), (40, COL_IF_NAME), (41, COL_IF_ID),
+                             (44, COL_FEED_NUM), (45, COL_FEED_NAME), (46, COL_FEED_ID),
+                             (48, COL_PUBLISH_FUNNEL_NAME), (49, COL_PUBLISH_FUNNEL_ID))
+                            if is_legacy_ie else
+                            tuple((c, c) for c in (COL_SD, COL_LD, COL_IF_NUM, COL_IF_NAME, COL_IF_ID,
+                                                   COL_FEED_NUM, COL_FEED_NAME, COL_FEED_ID,
+                                                   COL_PUBLISH_FUNNEL_NAME, COL_PUBLISH_FUNNEL_ID))
+                        )
+                        for src_i, dst_i in disc_map:
+                            val_c = _clean_manual_cell(_col(ie_row, src_i))
                             if val_c:
-                                m_row[c_idx] = val_c
+                                m_row[dst_i] = val_c
 
                         cur_complete = (
-                            is_valid_sd_ld(m_row[37], m_row[38])
-                            and bool(_col(m_row, 39) or _col(m_row, 40) or _col(m_row, 41))
-                            and bool(_col(m_row, 44) or _col(m_row, 45) or _col(m_row, 46))
+                            is_valid_sd_ld(m_row[COL_SD], m_row[COL_LD])
+                            and bool(_col(m_row, COL_IF_NUM) or _col(m_row, COL_IF_NAME) or _col(m_row, COL_IF_ID))
+                            and bool(_col(m_row, COL_FEED_NUM) or _col(m_row, COL_FEED_NAME) or _col(m_row, COL_FEED_ID))
                         )
                         if not cur_complete:
-                            ie_resets.append({"range": f"BM{ie_rnum}", "values": [[STATUS_TO_BE_PICKED]]})
+                            ie_resets.append({"range": f"{st_col}{ie_rnum}", "values": [[STATUS_TO_BE_PICKED]]})
                             rework_cnt += 1
                             continue
 
-                        if not _col(m_row, 49) and (_col(m_row, 44) or _col(m_row, 45)):
+                        if not _col(m_row, COL_PUBLISH_FUNNEL_ID) and (_col(m_row, COL_FEED_NUM) or _col(m_row, COL_FEED_NAME)):
                             try:
                                 fm = Return_Funnel_FeedWise(gc)
                                 matched_fm = _lookup_feed_mapping_row(
-                                    _col(m_row, 40),
-                                    _col(m_row, 45) or _col(m_row, 44),
+                                    _col(m_row, COL_IF_NAME),
+                                    _col(m_row, COL_FEED_NAME) or _col(m_row, COL_FEED_NUM),
                                     fm.get("FeedNumFunnelMap", {}),
                                     fm.get("FeedNameFunnelMap", {}),
                                 )
                                 if matched_fm and len(matched_fm) > 6 and matched_fm[6]:
-                                    m_row[48] = _col(m_row, 48) or str(matched_fm[5] or "")
-                                    m_row[49] = str(matched_fm[6])
+                                    m_row[COL_PUBLISH_FUNNEL_NAME] = _col(m_row, COL_PUBLISH_FUNNEL_NAME) or str(matched_fm[5] or "")
+                                    m_row[COL_PUBLISH_FUNNEL_ID] = str(matched_fm[6])
                             except Exception:
                                 pass
-                        if not _col(m_row, 49) and _col(m_row, 48):
-                            pf_name_r, pf_id_r = resolve_industry_funnel(_col(m_row, 48))
+                        if not _col(m_row, COL_PUBLISH_FUNNEL_ID) and _col(m_row, COL_PUBLISH_FUNNEL_NAME):
+                            pf_name_r, pf_id_r = resolve_industry_funnel(_col(m_row, COL_PUBLISH_FUNNEL_NAME))
                             if pf_id_r:
-                                m_row[48] = _col(m_row, 48) or pf_name_r
-                                m_row[49] = pf_id_r
+                                m_row[COL_PUBLISH_FUNNEL_NAME] = _col(m_row, COL_PUBLISH_FUNNEL_NAME) or pf_name_r
+                                m_row[COL_PUBLISH_FUNNEL_ID] = pf_id_r
 
-                        # Trigger Tracxn CF->IF, IF->PF, and Hashtags Write APIs ON MAIN CONSOLE
-                        if write_apis_enabled and http_sess is not None and dpid and _col(m_row, 41):
+                        # Trigger Tracxn CF->IF, Feed Assoc, IF->PF, and Hashtags Write APIs ON MAIN CONSOLE
+                        if write_apis_enabled and http_sess is not None and dpid and _col(m_row, COL_IF_ID):
                             try:
                                 tok = tracxn_token or (
                                     await TRACXN_CLIENT._acquire_token()
@@ -423,125 +474,143 @@ async def sync_completed_ie_rows_to_main_sheet_async(
                                 )
                                 cf_fid = getattr(TRACXN_CLIENT, "CENTRAL_FUNNEL_ID", "5dc559138787070a80be21ba") if TRACXN_CLIENT else "5dc559138787070a80be21ba"
                                 src_cf = _col(m_row, 2) or cf_fid
-                                ind_fid = _col(m_row, 41)
-                                pf_fid = _col(m_row, 49)
+                                ind_fid = _col(m_row, COL_IF_ID)
+                                feed_fid = _col(m_row, COL_FEED_ID)
+                                pf_fid = _col(m_row, COL_PUBLISH_FUNNEL_ID)
 
-                                if _col(m_row, 51).upper() not in ("DONE", "YES", "TRUE", "MOVED", "MOVED_OUT") and ind_fid:
+                                if _col(m_row, COL_WRITE_API_STATUS).upper() not in ("DONE", "YES", "TRUE", "MOVED", "MOVED_OUT") and ind_fid:
                                     cf_res = await WriteAPI_Domain_Funnel_async(
                                         dpid, src_cf, "", "", ind_fid, "MOVED_OUT", "IE Curation Sync", tok, session=http_sess
                                     )
-                                    m_row[51] = "DONE" if cf_res in ("TRUE", "DONE") else str(cf_res or "FAILED")
+                                    m_row[COL_WRITE_API_STATUS] = "DONE" if cf_res in ("TRUE", "DONE") else str(cf_res or "FAILED")
 
-                                if _col(m_row, 52).upper() not in ("DONE", "YES", "TRUE", "MOVED", "MOVED_OUT") and ind_fid and pf_fid:
+                                if TRACXN_CLIENT is not None and feed_fid and m_row[COL_WRITE_API_STATUS] == "DONE":
+                                    await TRACXN_CLIENT.associate_feed_to_company(http_sess, dpid, feed_fid)
+
+                                if _col(m_row, COL_WRITE_API_PF_STATUS).upper() not in ("DONE", "YES", "TRUE", "MOVED", "MOVED_OUT") and ind_fid and pf_fid:
                                     pf_res = await WriteAPI_Domain_Funnel_async(
                                         dpid, ind_fid, None, None, pf_fid, "MOVED_OUT", "IE Curation Sync", tok, session=http_sess, is_pf_move=True
                                     )
-                                    m_row[52] = "DONE" if pf_res in ("TRUE", "DONE") else str(pf_res or "FAILED")
+                                    m_row[COL_WRITE_API_PF_STATUS] = "DONE" if pf_res in ("TRUE", "DONE") else str(pf_res or "FAILED")
 
                                 t_if, t_pf, t_disc, _ = await sync_post_movement_hashtags_async(
                                     dom,
-                                    m_row[51],
-                                    m_row[52],
+                                    m_row[COL_WRITE_API_STATUS],
+                                    m_row[COL_WRITE_API_PF_STATUS],
                                     "",
                                     "",
-                                    _col(m_row, 53),
+                                    _col(m_row, COL_HASHTAGS_ADDED),
                                     industry_funnel_id=ind_fid,
-                                    output_data_if=_col(m_row, 39),
+                                    output_data_if=_col(m_row, COL_IF_NUM),
                                     token=tok,
                                     session=http_sess,
                                 )
-                                existing_tags = [t.strip() for t in _col(m_row, 53).split(",") if t.strip()]
+                                existing_tags = [t.strip() for t in _col(m_row, COL_HASHTAGS_ADDED).split(",") if t.strip()]
                                 merged_tags = merge_sr_and_discovery_hashtags(
                                     existing_tags,
-                                    m_row[37],
-                                    m_row[38],
-                                    m_row[51],
-                                    m_row[52],
+                                    m_row[COL_SD],
+                                    m_row[COL_LD],
+                                    m_row[COL_WRITE_API_STATUS],
+                                    m_row[COL_WRITE_API_PF_STATUS],
                                     tag_status_if=t_if,
                                     tag_status_pf=t_pf,
                                     tag_status_discovery=t_disc,
                                 )
                                 if merged_tags:
-                                    m_row[53] = ", ".join(merged_tags)
+                                    m_row[COL_HASHTAGS_ADDED] = ", ".join(merged_tags)
                             except Exception as move_err:
                                 logger.warning(f"Manual Sync movement error for {dom}: {move_err}")
 
-                        m_row[54] = "Yes" if is_operations_row_eligible_for_cpt(m_row) else "No"
-                        main_updates.append({"range": f"AL{m_rnum}:BC{m_rnum}", "values": [m_row[37:55]]})
+                        m_row[COL_ELIGIBLE_CPT] = "Yes" if is_operations_row_eligible_for_cpt(m_row) else "No"
+                        main_updates.append({"range": f"U{m_rnum}:AI{m_rnum}", "values": [m_row[COL_SD : COL_ELIGIBLE_CPT + 1]]})
 
                     else:  # tab_name == "CPT"
-                        for c_idx in (55, 56, 57, 58, 59, 60):
-                            val_c = _clean_manual_cell(_col(ie_row, c_idx))
+                        cdp_map = (
+                            ((55, COL_COMPANY_NAME), (56, COL_FY), (57, COL_LOGO), (58, COL_ADDRESS),
+                             (59, COL_SOCIAL_MEDIA), (60, COL_EMAIL))
+                            if is_legacy_ie else
+                            tuple((c, c) for c in (COL_COMPANY_NAME, COL_FY, COL_LOGO, COL_ADDRESS,
+                                                   COL_LINKEDIN, COL_SOCIAL_MEDIA, COL_EMAIL, COL_PHONE))
+                        )
+                        for src_i, dst_i in cdp_map:
+                            val_c = _clean_manual_cell(_col(ie_row, src_i))
                             if val_c:
-                                if c_idx == 55:
+                                if dst_i == COL_COMPANY_NAME:
                                     val_c = clean_company_name(val_c, domain=dom)
-                                elif c_idx == 57:
+                                elif dst_i == COL_LOGO:
                                     val_c = normalize_logo_url(val_c, domain=dom) or val_c
-                                elif c_idx == 58:
+                                elif dst_i == COL_ADDRESS:
                                     val_c = normalize_address(val_c)
-                                m_row[c_idx] = val_c
+                                m_row[dst_i] = val_c
 
                         if not _is_cdp_rule7_complete(m_row):
-                            ie_resets.append({"range": f"BM{ie_rnum}", "values": [[STATUS_TO_BE_PICKED]]})
+                            ie_resets.append({"range": f"{st_col}{ie_rnum}", "values": [[STATUS_TO_BE_PICKED]]})
                             rework_cnt += 1
                             continue
 
                         main_updates.append({
-                            "range": f"BD{m_rnum}:BI{m_rnum}",
-                            "values": [[_format_sheet_cell(v) for v in m_row[55:61]]],
+                            "range": f"AJ{m_rnum}:AQ{m_rnum}",
+                            "values": [[_format_sheet_cell(v) for v in m_row[COL_COMPANY_NAME : COL_PHONE + 1]]],
                         })
 
                     # Check full readiness on Main Sheet: valid Movements/Curation + Rule 7 CDP -> Publish
                     curation_ready = (
                         is_operations_row_eligible_for_cpt(m_row)
-                        or (is_row_tracxn_movement_completed(m_row) and is_valid_sd_ld(m_row[37], m_row[38]))
+                        or (is_row_tracxn_movement_completed(m_row) and is_valid_sd_ld(m_row[COL_SD], m_row[COL_LD]))
                     )
                     cdp_ready = _is_cdp_rule7_complete(m_row)
 
                     if curation_ready and cdp_ready:
-                        if _col(m_row, 61).upper() not in ("PUBLISHED", "ALREADY_PUBLISHED") and write_apis_enabled and dpid:
+                        if _col(m_row, COL_PUBLISHED_STATUS).upper() not in ("PUBLISHED", "ALREADY_PUBLISHED") and write_apis_enabled and dpid:
                             cdp_dict = {
-                                "company_name": _col(m_row, 55),
-                                "fy": _col(m_row, 56),
-                                "logo": _col(m_row, 57),
-                                "address": _col(m_row, 58),
-                                "social_media": _col(m_row, 59),
-                                "contact_details": _col(m_row, 60),
+                                "company_name": _col(m_row, COL_COMPANY_NAME),
+                                "fy": _col(m_row, COL_FY),
+                                "logo": _col(m_row, COL_LOGO),
+                                "address": _col(m_row, COL_ADDRESS),
+                                "linkedin": _col(m_row, COL_LINKEDIN),
+                                "social_media": _col(m_row, COL_SOCIAL_MEDIA),
+                                "email": _col(m_row, COL_EMAIL),
+                                "phone": _col(m_row, COL_PHONE),
+                                "sd": _col(m_row, COL_SD),
+                                "ld": _col(m_row, COL_LD),
                             }
                             tok_pub = tracxn_token or (
                                 await TRACXN_CLIENT._acquire_token()
                                 if TRACXN_CLIENT is not None
                                 else (await TRACXN_KEY_MANAGER.acquire() if hasattr(TRACXN_KEY_MANAGER, "acquire") else "")
                             )
-                            tags_pub = [t.strip() for t in _col(m_row, 53).split(",") if t.strip()]
+                            tags_pub = [t.strip() for t in _col(m_row, COL_HASHTAGS_ADDED).split(",") if t.strip()]
                             pub_status = await _cdp_mod.publish_cdp_to_tracxn_async(
                                 dom, dpid, cdp_dict, tok_pub, session=http_sess, hashtags=tags_pub or None
                             )
-                            m_row[61] = pub_status
+                            m_row[COL_PUBLISHED_STATUS] = pub_status
                             if pub_status in ("PUBLISHED", "ALREADY_PUBLISHED"):
-                                m_row[19] = now_ist
-                                m_row[62] = ""
-                                m_row[63] = ""
+                                m_row[COL_ENGINE_CLEARED_TIME] = now_ist
+                                m_row[COL_MANUAL_WORK] = ""
+                                m_row[COL_ERROR_REASON] = ""
                                 published_cnt += 1
-                            main_updates.append({"range": f"T{m_rnum}", "values": [[m_row[19]]]})
-                            main_updates.append({"range": f"BJ{m_rnum}:BL{m_rnum}", "values": [[m_row[61], m_row[62], m_row[63]]]})
+                            main_updates.append({"range": f"N{m_rnum}", "values": [[m_row[COL_ENGINE_CLEARED_TIME]]]})
+                            main_updates.append({"range": f"AR{m_rnum}", "values": [[m_row[COL_PUBLISHED_STATUS]]]})
+                            main_updates.append({"range": f"AT{m_rnum}", "values": [[m_row[COL_MANUAL_WORK]]]})
+                            main_updates.append({"range": f"T{m_rnum}", "values": [[m_row[COL_ERROR_REASON]]]})
                     elif curation_ready and not cdp_ready:
                         team_n, reason_n = classify_manual_team_with_reason(
-                            "DONE", "SUCCESS", m_row[39], m_row[44], m_row[37], m_row[38],
+                            "DONE", "SUCCESS", _col(m_row, COL_IF_NUM), _col(m_row, COL_FEED_NUM), _col(m_row, COL_SD), _col(m_row, COL_LD),
                             {
-                                "company_name": _col(m_row, 55) or VAL_NOT_FOUND,
-                                "fy": _col(m_row, 56) or VAL_NOT_FOUND,
-                                "logo": _col(m_row, 57) or VAL_NOT_FOUND,
-                                "address": _col(m_row, 58) or VAL_NOT_FOUND,
-                                "social_media": _col(m_row, 59) or VAL_NOT_FOUND,
-                                "contact_details": _col(m_row, 60) or VAL_NOT_FOUND,
+                                "company_name": _col(m_row, COL_COMPANY_NAME) or VAL_NOT_FOUND,
+                                "fy": _col(m_row, COL_FY) or VAL_NOT_FOUND,
+                                "logo": _col(m_row, COL_LOGO) or VAL_NOT_FOUND,
+                                "address": _col(m_row, COL_ADDRESS) or VAL_NOT_FOUND,
+                                "social_media": _col(m_row, COL_SOCIAL_MEDIA) or VAL_NOT_FOUND,
+                                "contact_details": _col(m_row, COL_EMAIL) or _col(m_row, COL_PHONE) or VAL_NOT_FOUND,
                             },
                         )
                         if team_n:
-                            m_row[62] = team_n
-                            m_row[63] = reason_n
+                            m_row[COL_MANUAL_WORK] = team_n
+                            m_row[COL_ERROR_REASON] = reason_n
                             rerouted_cpt_cnt += 1
-                            main_updates.append({"range": f"BK{m_rnum}:BL{m_rnum}", "values": [[m_row[62], m_row[63]]]})
+                            main_updates.append({"range": f"AT{m_rnum}", "values": [[m_row[COL_MANUAL_WORK]]]})
+                            main_updates.append({"range": f"T{m_rnum}", "values": [[m_row[COL_ERROR_REASON]]]})
 
                     synced_cnt += 1
 
@@ -603,13 +672,21 @@ def sync_manual_mis_and_history(date_str: str | None = None) -> dict:
             ie_ss = gc.open_by_key(sid)
             for tab_name in ("Discovery", "CPT"):
                 ws = ie_ss.worksheet(tab_name)
-                for row in ws.get_all_values()[1:]:
+                vals = ws.get_all_values()
+                st_idx = _ie_tab_status_col(vals)
+                is_legacy_ie = st_idx == 64
+                stat_cols = (
+                    (40, 44, 37, 38, 55, 56, 57, 58, 59, 60)
+                    if is_legacy_ie else
+                    (COL_IF_NAME, COL_FEED_NUM, COL_SD, COL_LD, COL_COMPANY_NAME, COL_FY, COL_LOGO, COL_ADDRESS, COL_SOCIAL_MEDIA, COL_EMAIL)
+                )
+                for row in vals[1:]:
                     if not _col(row, 0):
                         continue
                     counts[10] += 1
-                    if _col(row, 64).lower() == "done":
+                    if _col(row, st_idx).lower() == "done":
                         counts[11] += 1
-                    for idx_map, col_idx in enumerate((40, 44, 37, 38, 55, 56, 57, 58, 59, 60)):
+                    for idx_map, col_idx in enumerate(stat_cols):
                         if _col(row, col_idx):
                             counts[idx_map] += 1
         except Exception:

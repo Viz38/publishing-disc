@@ -17,6 +17,7 @@ from common.dashboard_metrics import (
 from common.domain_filter_validator import filter_unpublished_non_sameas_domains
 from common.gsheet_circuit_breaker import is_csv_only_mode
 from common.local_cache import IST_TZ, get_now_ist
+from common.schema_constants import COL_IF_NUM, COL_IF_NAME, COL_FEED_NUM
 
 logger = logging.getLogger(__name__)
 
@@ -81,9 +82,9 @@ def count_gemini_ran_from_rows_and_cache(
         nd = normalize_domain(str(r[0]))
         if not nd:
             continue
-        if_st = str(r[37]).strip() if len(r) > 37 and r[37] is not None else ""
-        if_nm = str(r[38]).strip() if len(r) > 38 and r[38] is not None else ""
-        feed_no = str(r[43]).strip() if len(r) > 43 and r[43] is not None else ""
+        if_st = str(r[COL_IF_NUM]).strip() if len(r) > COL_IF_NUM and r[COL_IF_NUM] is not None else ""
+        if_nm = str(r[COL_IF_NAME]).strip() if len(r) > COL_IF_NAME and r[COL_IF_NAME] is not None else ""
+        feed_no = str(r[COL_FEED_NUM]).strip() if len(r) > COL_FEED_NUM and r[COL_FEED_NUM] is not None else ""
         if if_st or if_nm or feed_no:
             seen_gemini.add(nd)
 

@@ -6,23 +6,33 @@ import os
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from common.gsheet_circuit_breaker import is_csv_only_mode
+from common.schema_constants import (
+    COL_DOMAIN,
+    COL_DOMAIN_PROFILE_ID,
+    COL_FEED_NUM,
+    COL_IF_NUM,
+    COL_PUBLISH_FUNNEL_ID,
+    COL_PUBLISH_FUNNEL_NAME,
+    COL_SCRAPING_STATUS,
+    COL_SD,
+    COL_WRITE_API_PF_STATUS,
+    COL_WRITE_API_STATUS,
+    TOTAL_SCHEMA_COLUMNS,
+)
 
 logger = logging.getLogger(__name__)
 
-# 57-column 0-based indices
-IDX_DOMAIN = 0                 # Col A
-IDX_PROFILE_ID = 10            # Col K
-IDX_TC_JOB_ID = 21             # Col V
-IDX_TC_STATUS = 23             # Col X
-IDX_RAW_DATA = 29              # Col AD
-IDX_NIM_STATUS = 34            # Col AI
-IDX_NIM_SUMMARY = 35           # Col AJ
-IDX_GEMINI_IF = 37             # Col AL
-IDX_GEMINI_FEED = 43           # Col AR
-IDX_PUB_FUNNEL_NAME = 46       # Col AU
-IDX_PUB_FUNNEL_ID = 47         # Col AV
-IDX_CF_IF_STATUS = 49          # Col AX
-IDX_IF_PF_STATUS = 51          # Col AZ
+# 49-column (A..AW) 0-based indices imported from common.schema_constants
+IDX_DOMAIN = COL_DOMAIN
+IDX_PROFILE_ID = COL_DOMAIN_PROFILE_ID
+IDX_TC_STATUS = COL_SCRAPING_STATUS
+IDX_SD = COL_SD
+IDX_GEMINI_IF = COL_IF_NUM
+IDX_GEMINI_FEED = COL_FEED_NUM
+IDX_PUB_FUNNEL_NAME = COL_PUBLISH_FUNNEL_NAME
+IDX_PUB_FUNNEL_ID = COL_PUBLISH_FUNNEL_ID
+IDX_CF_IF_STATUS = COL_WRITE_API_STATUS
+IDX_IF_PF_STATUS = COL_WRITE_API_PF_STATUS
 
 _DONE_STATUSES = {
     "DONE", "TRUE", "YES", "MOVED", "MOVED_OUT",
@@ -46,9 +56,9 @@ def normalize_domain(domain: Any) -> str:
 
 
 def _pad_57(row: Sequence[Any]) -> List[str]:
-    out = [str(x) if x is not None else "" for x in row[:57]]
-    if len(out) < 57:
-        out.extend([""] * (57 - len(out)))
+    out = [str(x) if x is not None else "" for x in row[:TOTAL_SCHEMA_COLUMNS]]
+    if len(out) < TOTAL_SCHEMA_COLUMNS:
+        out.extend([""] * (TOTAL_SCHEMA_COLUMNS - len(out)))
     return out
 
 
@@ -56,7 +66,7 @@ def hydrate_row_from_cache(
     row: Sequence[Any],
     cache_map: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[str]:
-    """Pads row to 57 cols and fills empty/stale phase fields from discovery cache."""
+    """Pads row to 49 cols and fills empty/stale phase fields from discovery cache."""
     padded = _pad_57(row)
     if not cache_map:
         return padded
@@ -67,10 +77,8 @@ def hydrate_row_from_cache(
         return padded
 
     field_map = (
-        ("tc_job_id", IDX_TC_JOB_ID),
         ("tc_status", IDX_TC_STATUS),
-        ("summary_status", IDX_NIM_STATUS),
-        ("output_data_summery", IDX_NIM_SUMMARY),
+        ("sd", IDX_SD),
         ("output_data_if", IDX_GEMINI_IF),
         ("output_data_feed", IDX_GEMINI_FEED),
         ("final_pub_funnel_name", IDX_PUB_FUNNEL_NAME),
@@ -235,10 +243,12 @@ def compute_sheet_metrics_from_rows(
             continue
         total += 1
         row = hydrate_row_from_cache(raw_row, cache_map=cache_map)
+        norm_d = normalize_domain(row[IDX_DOMAIN])
+        c_rec = (cache_map or {}).get(norm_d, {})
         tc_s = row[IDX_TC_STATUS].strip().upper()
-        raw_d = row[IDX_RAW_DATA].strip()
-        nim_s = row[IDX_NIM_STATUS].strip().upper()
-        nim_txt = row[IDX_NIM_SUMMARY].strip()
+        raw_d = str(c_rec.get("raw_data_excerpt") or c_rec.get("raw_data") or "").strip()
+        nim_s = str(c_rec.get("summary_status") or "").strip().upper()
+        nim_txt = str(c_rec.get("output_data_summery") or "").strip()
         if_val = row[IDX_GEMINI_IF].strip().upper()
         feed_val = row[IDX_GEMINI_FEED].strip()
         ax = row[IDX_CF_IF_STATUS].strip().upper()
@@ -246,7 +256,7 @@ def compute_sheet_metrics_from_rows(
 
         if tc_s == "SUCCESS" or (raw_d and not raw_d.startswith(("Error", "FAILED", "N/A"))):
             scraped += 1
-        if nim_s == "SUCCESS":
+        if nim_s == "SUCCESS" or bool(row[IDX_SD].strip()):
             nim += 1
         if feed_val:
             gemini += 1
@@ -317,7 +327,7 @@ def build_sheet_status_payload(
                 progress["progress_success"] = max(int(progress.get("progress_success", 0) or 0), progress["tc_success"])
             progress["eligible_completed"] = metrics["eligible_completed"]
         elif cache_map:
-            synth_rows = [[dom] + [""] * 56 for dom in cache_map.keys()]
+            synth_rows = [[dom] + [""] * (TOTAL_SCHEMA_COLUMNS - 1) for dom in cache_map.keys()]
             metrics = compute_sheet_metrics_from_rows(synth_rows, cache_map=cache_map)
             progress["total"] = max(int(progress.get("total", 0) or 0), metrics["total"])
             progress["scraped_count"] = max(int(progress.get("scraped_count", 0) or 0), metrics["scraped_count"])

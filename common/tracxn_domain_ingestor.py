@@ -190,7 +190,13 @@ class TracxnDomainIngestor:
         payload_str: str,
         added_time_str: str
     ) -> List[Any]:
-        row = [""] * 57
+        from common.schema_constants import (
+            COL_SCRAPING_STATUS,
+            COL_SCRAPING_TYPE,
+            COL_SOURCE,
+            TOTAL_SCHEMA_COLUMNS,
+        )
+        row = [""] * TOTAL_SCHEMA_COLUMNS
 
         domain = company.get("domain", "")
         row[0] = domain
@@ -205,51 +211,11 @@ class TracxnDomainIngestor:
         row[9] = company.get("domainStatus", "")
         row[10] = company.get("domainProfileId", "") or company.get("id", "")
         row[11] = company.get("globalPublishedStatus", "")
-
-        # Published date
-        pub_date = company.get("companyPublishDate") or {}
-        if pub_date and isinstance(pub_date, dict) and "year" in pub_date:
-            try:
-                d = datetime.date(pub_date["year"], pub_date.get("month", 1), pub_date.get("day", 1))
-                row[12] = d.strftime("%d/%b/%Y")
-            except Exception:
-                row[12] = ""
-
-        # Hashtags
-        kws = company.get("keywords", {}) or {}
-        hash_tags = kws.get("hashTags", [])
-        row[13] = ", ".join(hash_tags) if isinstance(hash_tags, list) else str(hash_tags or "-")
-
-        # PS2 Variable and Score
-        ps_list = company.get("publishabilityScoreList", []) or []
-        if ps_list and isinstance(ps_list, list) and len(ps_list) > 0:
-            vars_list = ps_list[0].get("variables", []) or []
-            if vars_list and len(vars_list) > 0:
-                row[14] = vars_list[0].get("source", {}).get("variableName", "")
-                row[15] = str(vars_list[0].get("score", ""))
-
-        # Tracxn Platform (Descriptions + Titles + Headings)
-        wk = company.get("websiteKeywords", {}).get("homePage", {}) or {}
-        head = wk.get("head", {}) or {}
-        body = wk.get("body", {}) or {}
-
-        title = head.get("title", {}).get("currentValue", "")
-        h1_list = body.get("h1", {}).get("value", []) or []
-        h2_list = body.get("h2", {}).get("value", []) or []
-        desc_list = head.get("description", {}).get("value", []) or []
-
-        desc_info = (
-            f"Title :- {title}\n"
-            f"Heading 1 :- {', '.join(h1_list) if isinstance(h1_list, list) else str(h1_list)}\n"
-            f"Heading 2 :- {', '.join(h2_list) if isinstance(h2_list, list) else str(h2_list)}\n"
-            f"Description :- {', '.join(desc_list) if isinstance(desc_list, list) else str(desc_list)}"
-        )
-        row[16] = desc_info
-
-        # Col 18 (R): Database Added Time
-        row[17] = added_time_str
+        row[COL_SOURCE] = filter_name or "CF Ingestion"
 
         # Check if hashtags contain bu_llm_sr_incorrectprediction
+        kws = company.get("keywords", {}) or {}
+        hash_tags = kws.get("hashTags", [])
         raw_tags = []
         if isinstance(hash_tags, list):
             raw_tags.extend(str(t).strip().lower() for t in hash_tags)
@@ -264,17 +230,11 @@ class TracxnDomainIngestor:
         if any("bu_llm_sr_incorrectprediction" in t for t in raw_tags):
             detailed_desc = str(company.get("detailedDescription") or "").strip()
             if detailed_desc and len(detailed_desc) > 10:
-                ld_summary = detailed_desc if detailed_desc.startswith("Domain URL :") else f"Domain URL : {domain}\n\nCompany Description: \n{detailed_desc}"
-                row[20] = "DONE"
-                row[21] = ""
-                row[23] = "SUCCESS"
-                row[29] = "Raw Data Appended - csv only"
-                row[34] = "SUCCESS"
-                row[35] = ld_summary
+                row[COL_SCRAPING_STATUS] = "SUCCESS"
+                row[COL_SCRAPING_TYPE] = "Tracxn Desc"
             # If detailedDescription is absent/empty, do NOT bypass scraping/summarization!
             # Domain proceeds through normal flow (live scraping via TC/Waterfall + NIM 70B summarization).
 
-        # Cols 19-57 remain empty strings for downstream processing (unless bypassed above)
         return row
 
     def repopulate_clean_domains(
@@ -487,13 +447,22 @@ class TracxnDomainIngestor:
 
         use_csv_only = is_csv_only_mode(sheet_dir) if sheet_dir else False
 
+        # Ensure sheet uses 49-col A..AW schema before clearing/writing
+        if not use_csv_only and db_ws is not None:
+            import asyncio
+            from common.schema_constants import ensure_operations_49col_schema
+            try:
+                asyncio.run(ensure_operations_49col_schema(db_ws))
+            except Exception as mig_err:
+                logger.warning(f"[{s_name}] 49-col schema check warning: {mig_err}")
+
         # 2. Clear Database if requested (Rows 3+)
         if clear_first and not use_csv_only:
             last_row = db_ws.row_count
             if last_row > 2:
                 try:
                     logger.info(f"[{s_name}] Clearing old data from Row 3 to Row {last_row}...")
-                    retry_call(lambda: db_ws.batch_clear([f"A3:BE{last_row}"]), max_retries=3, delay=2)
+                    retry_call(lambda: db_ws.batch_clear([f"A3:AW{last_row}"]), max_retries=3, delay=2)
                     logger.info(f"[{s_name}] Database cleared successfully.")
                 except Exception as ce:
                     logger.critical(f"[{s_name}] 🚨 Database clear failed ({ce})! Sheet appears read-only/too large. Switching to CSV-only mode.")
@@ -758,9 +727,10 @@ class TracxnDomainIngestor:
             if not use_csv_only:
                 try:
                     # Ensure row capacity
+                    from common.schema_constants import TOTAL_SCHEMA_COLUMNS
                     target_needed_rows = total_new + 10
                     if db_ws.row_count < target_needed_rows:
-                        retry_call(lambda: db_ws.resize(rows=target_needed_rows, cols=57), max_retries=3, delay=2)
+                        retry_call(lambda: db_ws.resize(rows=target_needed_rows, cols=TOTAL_SCHEMA_COLUMNS), max_retries=3, delay=2)
 
                     # Push in chunks of 500
                     CHUNK_SIZE = 500
@@ -768,7 +738,7 @@ class TracxnDomainIngestor:
                         chunk = new_rows_57[start_idx : start_idx + CHUNK_SIZE]
                         write_start_row = 3 + start_idx
                         write_end_row = write_start_row + len(chunk) - 1
-                        target_range = f"A{write_start_row}:BE{write_end_row}"
+                        target_range = f"A{write_start_row}:AW{write_end_row}"
                         logger.info(f"[{s_name}] Writing chunk {target_range} ({len(chunk)} rows)...")
                         retry_call(lambda: db_ws.update(range_name=target_range, values=chunk), max_retries=3, delay=2)
                         time.sleep(1.5)
