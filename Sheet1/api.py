@@ -386,9 +386,36 @@ async def _startup_precrawl_check() -> None:
         logger.warning(f"Startup pre-crawl upgrade/resume check skipped: {pc_err}")
 
 
+async def _startup_legacy_today_carryover() -> None:
+    """One-time transition: carries over today's legacy sheet rows into empty FWD sheet (Waterfall-Only today)."""
+    await asyncio.sleep(3)
+    try:
+        from common.daily_lifecycle import carryover_legacy_today_rows_if_empty
+        folder_name = os.path.basename(BASE_DIR)
+        sheet_num = int(folder_name.replace("Sheet", "")) if folder_name.startswith("Sheet") and folder_name[5:].isdigit() else 1
+        tab_name = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
+        carried = await asyncio.to_thread(
+            carryover_legacy_today_rows_if_empty,
+            sheet_num,
+            BASE_DIR,
+            settings.CF_SHEET_ID,
+            tab_name,
+        )
+        if carried > 0 and not is_5am_ist_cutoff() and state.get("status") not in ("running", "stopping"):
+            logger.info(
+                f"🚀 [Legacy Carryover] Carried over {carried} legacy rows into {settings.CF_SHEET_ID} "
+                "(Waterfall-Only today). Starting pipeline from Row 3..."
+            )
+            EXEC_TRACKER.reset_retry_count()
+            await run_pipeline_task(RunRequest(start_row=3, mode="full", sheet_id=settings.CF_SHEET_ID))
+    except Exception as lc_err:
+        logger.warning(f"Startup legacy today carryover check skipped: {lc_err}")
+
+
 @app.on_event("startup")
 async def startup_event():
     asyncio.create_task(_auto_migrate_ops_49col_on_startup())
+    asyncio.create_task(_startup_legacy_today_carryover())
     asyncio.create_task(_daily_5am_ist_watchdog())
     asyncio.create_task(_manual_ie_monitor_loop())
     asyncio.create_task(_startup_precrawl_check())

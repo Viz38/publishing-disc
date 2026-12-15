@@ -1,6 +1,20 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] One-Time Legacy Today Carryover (Date-Scoped Waterfall-Only Mode) & Async IE Monitor Fix
+Files changed:
+- `common/daily_lifecycle.py`
+- `common/pipeline_engine.py`
+- `common/ie_router.py`
+- `Sheet1/api.py`, `Sheet2/api.py`, `Sheet3/api.py`, `Sheet4/api.py`
+Reason:
+1. Added `carryover_legacy_today_rows_if_empty()`, `set_waterfall_only_today()`, and `is_waterfall_only_today()` in `common/daily_lifecycle.py` so empty `FWD Engine 1..4` sheets automatically pull today's legacy-fetched rows from `1IWXqn...`, `1QGraM...`, `1MHdkF...`, `1z3wH-...` (converted to 62-col `A..BJ`) once and run today ONLY on Waterfall-Scraper-only mode (reusing existing S3/cached scrapes without submitting new TC jobs), then automatically revert to the regular TC-included pipeline on tomorrow's rollover.
+2. Wired `_startup_legacy_today_carryover()` in `Sheet1..4/api.py` to execute the one-time carryover and auto-start the pipeline from Row 3.
+3. Fixed `_ws_get_all_values()` in `common/ie_router.py` to support `gspread_asyncio` worksheets exposing `get_values()`.
+Related tests:
+- `Temp_Test/test_legacy_today_waterfall_carryover.py` (4/4 passed)
+- Full Operations suite (47/47 passed)
+
 ## [2026-12-16] Preserve Cloudflare SSH Tunnel in `control.sh` `stop_all()` During Updates & Restarts
 Files changed:
 - `control.sh`

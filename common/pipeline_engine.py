@@ -57,6 +57,7 @@ from common import (
 from common.website_classifier import classify_website, TERMINAL_SKIP_STATUSES
 from common.cdp_integration import classify_manual_team_with_reason, is_cdp_ready_for_publish, publish_cdp_to_tracxn_async, run_cdp_for_domain_async
 from common.cpt_extractor import compute_cdp_needs_manual, execute_cpt_write_api, extract_company_data_points
+from common.daily_lifecycle import is_waterfall_only_today
 from common.redirecting_exporter import push_redirecting_domains_to_sheet
 from common.ss_handoff import push_published_domains_to_ss
 from common.schema_constants import (
@@ -5237,7 +5238,30 @@ async def Integrated_Process_domain(
                         "start_col": COL_CRAWLING_STATUS + 1,
                     }
             if not home_body and engineClearedStatus.strip().upper() not in TERMINAL_SKIP_STATUSES:
-              if tc_error_code or tc_error_reason:
+              if is_waterfall_only_today(_SHEET_DIR):
+                # Today-only legacy carryover mode: reuse existing S3 scraped content if already available,
+                # skip ALL Tech Crawler job generation/polling, and fall directly into Waterfall Scraper.
+                if tc_s3_markdown and str(tc_s3_markdown).strip().startswith("http"):
+                  try:
+                    async with session.get(str(tc_s3_markdown).strip().splitlines()[0], timeout=aiohttp.ClientTimeout(total=20), ssl=False) as s3r:
+                      if s3r.status == 200:
+                        s3_md_txt = await s3r.text(errors="replace")
+                        if s3_md_txt and len(s3_md_txt.strip()) >= 100:
+                          home_body = s3_md_txt
+                          scrappingBeautySoup = s3_md_txt
+                  except Exception as s3e:
+                    logging.debug(f"Legacy S3 markdown hydrate notice for {domain}: {s3e}")
+                if not tc_raw_html and tc_s3_html and str(tc_s3_html).strip().startswith("http"):
+                  try:
+                    async with session.get(str(tc_s3_html).strip().splitlines()[0], timeout=aiohttp.ClientTimeout(total=20), ssl=False) as s3h:
+                      if s3h.status == 200:
+                        tc_raw_html = await s3h.text(errors="replace")
+                  except Exception:
+                    pass
+                if not home_body:
+                  logging.info(f"🌊 [Waterfall-Only Today] Skipping Tech Crawler for {domain}; routing directly to Waterfall Scraper.")
+                tc_client = None
+              elif tc_error_code or tc_error_reason:
                 logging.info(f"Skipping TC network check for {domain} (TC Error {tc_error_code}: {tc_error_reason} in Col AF/AG). Proceeding directly to Waterfall Scraper.")
                 tc_client = None
               else:

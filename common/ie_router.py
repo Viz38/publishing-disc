@@ -190,10 +190,17 @@ async def _ensure_agc(client_or_mgr: Any) -> Any:
 
 
 async def _ws_get_all_values(ws: Any) -> List[List[Any]]:
-    try:
-        return await ws.get_all_values(value_render_option="FORMULA")
-    except TypeError:
-        return await ws.get_all_values()
+    if hasattr(ws, "get_all_values"):
+        try:
+            return await ws.get_all_values(value_render_option="FORMULA")
+        except TypeError:
+            return await ws.get_all_values()
+    if hasattr(ws, "get_values"):
+        try:
+            return await ws.get_values(value_render_option="FORMULA")
+        except TypeError:
+            return await ws.get_values()
+    return []
 
 
 async def _fetch_sheet_metadata(sh: Any, params: Dict[str, Any]) -> Dict[str, Any]:

@@ -30,11 +30,12 @@ from common.dashboard_metrics import (
 from common.gsheet_circuit_breaker import is_csv_only_mode
 from common.local_cache import (
     IST_TZ,
+    get_cycle_date_ist,
     get_now_ist,
     is_5am_ist_cutoff,
     is_pre_cutoff_window,
 )
-from common.schema_constants import TOTAL_SCHEMA_COLUMNS
+from common.schema_constants import TOTAL_SCHEMA_COLUMNS, convert_legacy_row_to_62col
 
 logger = logging.getLogger(__name__)
 
@@ -468,4 +469,149 @@ def append_carryover_backlog_sync(
         cache=local_cache,
         max_cap=BacklogManager.MAX_PER_SHEET_BACKLOG,
     )
+
+
+LEGACY_SHEET_IDS_BY_NUM: Dict[int, str] = {
+    1: "1IWXqnR52IzpFewE0QS0tlJFT65nJE_fmIoJs8ps9nZo",
+    2: "1QGraMZOJjc-EIZlt_CieOVpr1jxw6tLa_QnWgWHou5I",
+    3: "1MHdkFCsoAY0V7ix_pJ5SpWFq3EFpJEug2ntJk1FkEl8",
+    4: "1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM",
+}
+
+WATERFALL_ONLY_DATE_FILE = ".waterfall_only_date"
+LEGACY_TODAY_MIGRATED_FILE = ".legacy_today_migrated"
+
+
+def set_waterfall_only_today(
+    base_dir: str,
+    current_dt: Optional[datetime.datetime] = None,
+) -> str:
+    """Marks `base_dir` to run in Waterfall-Only mode for today's IST cycle date ONLY."""
+    cycle_date = get_cycle_date_ist(current_dt or get_now_ist())
+    if base_dir:
+        os.makedirs(base_dir, exist_ok=True)
+        path = os.path.join(base_dir, WATERFALL_ONLY_DATE_FILE)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(cycle_date + "\n")
+    return cycle_date
+
+
+def is_waterfall_only_today(
+    base_dir: Optional[str],
+    current_dt: Optional[datetime.datetime] = None,
+) -> bool:
+    """
+    Returns True ONLY if `<base_dir>/.waterfall_only_date` matches today's IST cycle date.
+    Automatically expires to False at the next day's rollover so tomorrow runs regular TC.
+    """
+    if not base_dir:
+        return False
+    path = os.path.join(base_dir, WATERFALL_ONLY_DATE_FILE)
+    if not os.path.exists(path):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            stored = f.read().strip()
+        if not stored:
+            return False
+        return stored == get_cycle_date_ist(current_dt or get_now_ist())
+    except Exception:
+        return False
+
+
+def carryover_legacy_today_rows_if_empty(
+    sheet_num: int,
+    base_dir: str,
+    target_sheet_id: str,
+    tab_name: str = "CF_IF_Engine_Database",
+    sync_gc: Any = None,
+    chunk_size: int = 500,
+) -> int:
+    """
+    One-time transition helper:
+      - If `<base_dir>/.legacy_today_migrated` already exists -> no-op (returns 0).
+      - If the new FWD Engine sheet (`target_sheet_id`) already has domain rows (Row 3+) ->
+        writes `.legacy_today_migrated` and returns 0 without overwriting.
+      - Otherwise reads Row 3+ from the corresponding legacy sheet (`LEGACY_SHEET_IDS_BY_NUM`),
+        converts all rows to canonical 62-col (`A..BJ`), writes them into `target_sheet_id`,
+        activates date-scoped Waterfall-Only mode for today ONLY (`.waterfall_only_date`),
+        writes `.legacy_today_migrated`, and returns the carried-over domain count.
+    """
+    if not base_dir or not target_sheet_id:
+        return 0
+
+    marker_path = os.path.join(base_dir, LEGACY_TODAY_MIGRATED_FILE)
+    if os.path.exists(marker_path):
+        return 0
+
+    legacy_sid = LEGACY_SHEET_IDS_BY_NUM.get(int(sheet_num), "")
+    if not legacy_sid or legacy_sid == target_sheet_id:
+        return 0
+
+    if sync_gc is None:
+        from common.pipeline_engine import get_gspread_client_General
+        sync_gc = get_gspread_client_General()
+
+    target_ss = sync_gc.open_by_key(target_sheet_id)
+    try:
+        target_ws = target_ss.worksheet(tab_name)
+    except Exception:
+        target_ws = target_ss.get_worksheet(0)
+
+    existing_vals = target_ws.get_all_values()
+    has_existing_domains = any(
+        r and str(r[0] or "").strip() for r in (existing_vals[2:] if len(existing_vals) > 2 else [])
+    )
+    if has_existing_domains:
+        with open(marker_path, "w", encoding="utf-8") as mf:
+            mf.write(f"skipped_non_empty:{get_cycle_date_ist(get_now_ist())}\n")
+        return 0
+
+    legacy_ss = sync_gc.open_by_key(legacy_sid)
+    try:
+        legacy_ws = legacy_ss.worksheet(tab_name)
+    except Exception:
+        legacy_ws = legacy_ss.get_worksheet(0)
+
+    legacy_vals = legacy_ws.get_all_values()
+    raw_legacy_rows = [
+        r for r in (legacy_vals[2:] if len(legacy_vals) > 2 else [])
+        if r and str(r[0] or "").strip()
+    ]
+    if not raw_legacy_rows:
+        logger.info(f"ℹ️ [Legacy Carryover] Legacy sheet {legacy_sid} has 0 domain rows; nothing to carry over.")
+        return 0
+
+    cache_map = load_cache_map(base_dir=base_dir)
+    converted_rows: List[List[str]] = []
+    for r in raw_legacy_rows:
+        dom_k = str(r[0] or "").strip().lower()
+        converted_rows.append(convert_legacy_row_to_62col(r, cache_rec=cache_map.get(dom_k)))
+
+    needed_rows = 2 + len(converted_rows)
+    if getattr(target_ws, "row_count", 0) < needed_rows:
+        try:
+            target_ws.add_rows(needed_rows - target_ws.row_count + 100)
+        except Exception as add_err:
+            logger.warning(f"Could not pre-expand {target_sheet_id} rows: {add_err}")
+
+    import time as _time
+    for i in range(0, len(converted_rows), chunk_size):
+        chunk = converted_rows[i : i + chunk_size]
+        r_start = 3 + i
+        r_end = 2 + i + len(chunk)
+        target_ws.update(range_name=f"A{r_start}:BJ{r_end}", values=chunk, value_input_option="USER_ENTERED")
+        if i + chunk_size < len(converted_rows):
+            _time.sleep(1.0)
+
+    cycle_date = set_waterfall_only_today(base_dir)
+    with open(marker_path, "w", encoding="utf-8") as mf:
+        mf.write(f"migrated:{len(converted_rows)}:{cycle_date}\n")
+
+    logger.info(
+        f"✅ [Legacy Carryover] Copied {len(converted_rows)} legacy rows ({legacy_sid} -> {target_sheet_id}) "
+        f"in 62-col format and enabled Waterfall-Only mode for today ({cycle_date}) only."
+    )
+    return len(converted_rows)
+
 
