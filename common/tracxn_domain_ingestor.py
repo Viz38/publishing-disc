@@ -460,6 +460,29 @@ class TracxnDomainIngestor:
             return ""
         return f"https://docs.google.com/spreadsheets/d/{sid}/edit?gid={int(gid)}#gid={int(gid)}"
 
+    @staticmethod
+    def _is_open_or_blank_status(val: Any) -> bool:
+        """Return True iff cell text is empty or 'open' (case-insensitive)."""
+        return str(val or "").strip().lower() in ("", "open")
+
+    @classmethod
+    def _is_ticket_row_eligible(
+        cls,
+        er: List[Any],
+        *,
+        is_ts1: bool,
+        is_secondary: bool,
+    ) -> bool:
+        """Check Col Q blank AND TS1 Cols J/K/L or TS2 Col I are empty/'open' (case-insensitive)."""
+        col_q = str(er[16] if len(er) > 16 else "").strip()
+        if col_q:
+            return False
+        if is_ts1:
+            return all(cls._is_open_or_blank_status(er[c] if len(er) > c else "") for c in (9, 10, 11))
+        if is_secondary:
+            return cls._is_open_or_blank_status(er[8] if len(er) > 8 else "")
+        return True
+
     def _collect_ticket_maps(
         self,
         extra_sheet_id: str,
@@ -511,8 +534,11 @@ class TracxnDomainIngestor:
                     dom_norm = self._clean_ticket_domain(er[2] if len(er) > 2 else "")
                     if not dom_norm or "tracxn.com" in dom_norm or "." not in dom_norm:
                         continue
-                    col_q = str(er[16] if len(er) > 16 else "").strip()
-                    is_open = not col_q
+                    is_open = self._is_ticket_row_eligible(
+                        er,
+                        is_ts1=is_ts1,
+                        is_secondary=is_secondary,
+                    )
                     ticket_id = str(er[0] or "").strip()
                     if ticket_id:
                         prev_open = ticket_is_open.get(dom_norm)

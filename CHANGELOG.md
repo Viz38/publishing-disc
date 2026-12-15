@@ -1,6 +1,15 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-15] Enforce Empty/'Open' Status Filter on TS1 Cols J-L & TS2 Col I
+Files changed:
+- common/tracxn_domain_ingestor.py
+- Temp_Test/test_domain_creator.py
+Reason:
+Added `_is_open_or_blank_status` and `_is_ticket_row_eligible` in `common/tracxn_domain_ingestor.py` (`_collect_ticket_maps`) so TS1 (`1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo`) rows require `Cols J, K, L` (`Discovery Status`, `SR Status`, `CPT Status`) to be empty or `"open"` (case-insensitive) and TS2 (`1N_eEkkNPaKSdNn_gQXVoILAza6uF9rm897eqT4svRMM`, `gid=1281303344`) rows require `Col I` (`DB-8`) to be empty or `"open"` (case-insensitive) alongside blank `Col Q`.
+Related tests:
+Temp_Test/test_domain_creator.py
+
 ## [2026-12-14] Daily Consolidated 'Out' Reject Digest Email & Apps Script-Python Concurrency Hardening
 Files changed:
 - common/pipeline_engine.py
