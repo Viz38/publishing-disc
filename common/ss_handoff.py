@@ -557,9 +557,8 @@ async def push_published_domains_to_ss(
             dom_feeds = [(_clean(r.get("domain")), _clean(r.get("feed_id")), _clean(r.get("feed"))) for r in pending]
             curation_types = await fetch_tracxn_curation_types(session, dom_feeds, token=token, tdp_out=tdp_ids_by_domain)
 
-            # tdpId is required in Col P; retry for any pending domains still missing tdpId
-            max_tdp_attempts = 5
-            for attempt in range(1, max_tdp_attempts):
+            # tdpId is required in Col P; retry 3 times for any pending domains still missing tdpId
+            for attempt in range(1, 4):
                 missing_dom_feeds = [
                     (_clean(r.get("domain")), _clean(r.get("feed_id")), _clean(r.get("feed")))
                     for r in pending
@@ -574,6 +573,31 @@ async def push_published_domains_to_ss(
                 for k, v in retry_ctypes.items():
                     if v and not curation_types.get(k):
                         curation_types[k] = v
+
+            # If tdpId is still missing after 3 retries, re-add Feed via theme-company-association to generate/fetch tdpId
+            still_missing = [
+                r for r in pending
+                if not _clean(r.get("tdp_id")) and not tdp_ids_by_domain.get(_norm_domain(r.get("domain", "")))
+            ]
+            if still_missing:
+                import sys as _sys
+                _pe_mod = _sys.modules.get("common.pipeline_engine")
+                _fmap = ((_pe_mod._RUN_CACHE.get("feed_mappings") or {}).get("FeedNameFunnelMap") or {}) if _pe_mod and isinstance(getattr(_pe_mod, "_RUN_CACHE", None), dict) else {}
+                from common.tracxn_client import TracxnClient
+                _tr_client = TracxnClient(token=token)
+                for r in still_missing:
+                    dom_norm = _norm_domain(r.get("domain", ""))
+                    dp_id = _clean(r.get("dp_id"))
+                    feed_id = _clean(r.get("feed_id"))
+                    if not feed_id and _fmap:
+                        fname = _clean(r.get("feed"))
+                        frow = _fmap.get(fname) or _fmap.get(fname.lower())
+                        if isinstance(frow, (list, tuple)) and len(frow) >= 4:
+                            feed_id = _clean(frow[3])
+                    if dp_id and feed_id:
+                        ok_assoc, tdp_assoc = await _tr_client.associate_feed_to_company(session, dp_id, feed_id)
+                        if ok_assoc and tdp_assoc:
+                            tdp_ids_by_domain[dom_norm] = tdp_assoc
         finally:
             if close_session:
                 await session.close()

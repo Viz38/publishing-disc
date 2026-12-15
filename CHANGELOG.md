@@ -1,6 +1,15 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-15] Re-add Feed to Generate tdpId After 3 Retries in SS Handoff
+Files changed:
+- common/ss_handoff.py
+- Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+Reason:
+Updated `push_published_domains_to_ss` in `common/ss_handoff.py` to retry `fetch_tracxn_curation_types` 3 times and, for any domain still missing `tdpId`, re-associate its Feed via `TracxnClient.associate_feed_to_company` to generate/capture `tdpId` before writing to the SS sheet.
+Related tests:
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+
 ## [2026-12-15] Strip '-' Placeholders in CPT Write & Re-run HTTP_400/422 Rows
 Files changed:
 - common/cpt_extractor.py
