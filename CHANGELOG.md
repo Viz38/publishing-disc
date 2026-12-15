@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Upgrade Fleet Dashboard to 20-Col Processing Team FWD Engine & OR Engine Layout + Gemini/TC Key Telemetry
+Files changed:
+- `status_dashboard.gs` (pushed to Apps Script `11P99Kmn...` via `clasp`)
+- `Sheet1/api.py`, `Sheet2/api.py`, `Sheet3/api.py`, `Sheet4/api.py`
+Reason:
+1. Upgraded Apps Script dashboard (`updateFleetDashboards()` preserved intact for existing 15-min trigger) to strictly maintain 3 tabs: `FWD Engine` (`Processing team - FWD Engine`), `OR Engine` (`Processing team - OR Engine`), and `Production Budget Allocation` (`gid=141654944`), pruning legacy & template tabs.
+2. Implemented 20-column (`A..T`) Table 1 with `CDP Passed`, all 8 CDP field counts (`Company Name`, `FY`, `Logo`, `Address`, `Linkedin`, `Social Media`, `Email`, `Phone`), `SD/LD`, `Feed Predicted`, `Manual Domains`, and `Published`, audited directly against 62-col FWD Engine (`1rAOTa...`, `1PxCnj...`, `1rjLjN...`, `1rAtY-...`) and 41-col OR Engine (`1cRk9A...`, `Console`, `https://9493-sheet1.rajath.world`).
+3. Added 6th KPI card (`ACTIVE GEMINI KEYS`), Table 2 `Active Gemini Keys` + live Roster `Active IE` (`1zdO4I...`, Managers & IEs), accurate key pools from `.env` (68 NIM / 3 TC / 1 Gemini) & `.env.or` (20 NIM / 3 TC / 1 Gemini), and exposed `active_gemini_keys` / `total_gemini_keys` / dynamic `total_tc_keys` in `Sheet1..4/api.py`.
+Related tests:
+- `Temp_Test/test_dashboard_20col.py` (2/2 passed)
+- Full Operations suite (43/43 passed)
+
 ## [2026-12-16] Production Upgrade Hardening: Legacy 49/57/67-Col CSV Auto-Converter, Option A Sheet Cutover, Partial Pre-Crawl Resume & API/Script Fixes
 Files changed:
 - `common/schema_constants.py`

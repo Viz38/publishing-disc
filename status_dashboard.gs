@@ -1,35 +1,31 @@
 /**
  * ============================================================================
- * DISCOVERY ENGINE — FLEET STATUS & DEVICE HEALTH DASHBOARD (APPS SCRIPT)
+ * PROCESSING TEAM — FWD ENGINE & OR ENGINE FLEET DASHBOARD (APPS SCRIPT)
  * ============================================================================
- * 
- * Generates executive-grade operational dashboards across two dedicated sheets:
- *  1. "Production Fleet" Sheet (Main Fleet):
- *     - Tracks Sheets 1–4 across Desktop-5080 and Desktop-5321 (P0 leads, capped at <=5k).
- *     - Table 1 (10 Columns): Sheet Pipeline, Assigned Desktop, Status, Completed,
- *       Total Rows, Progress %, Tech Crawler, NIM, Gemini Predictions, Tracxn Movements.
- *     - Table 2: Device Health Report for Desktop-5080 and Desktop-5321.
- * 
- *  2. "Testing Fleet" Sheet (NIM Fleet):
- *     - Tracks high-volume candidate sheet on Desktop-9048 (44k+ leads, 40 NIM keys).
- *     - Table 1 (11 Columns): Sheet Pipeline, Assigned Desktop, Status, Completed,
- *       Total Rows, Progress %, Tech Crawler, NIM Summary, NIM Industry, NIM Feed,
- *       Tracxn Movements.
- *     - Table 2: Device Health Report for Desktop-9048.
  *
- * All cells are strictly center-aligned (horizontal & vertical). Values are crisp and
- * fitted to column dimensions without truncation.
+ * Generates executive-grade 20-column (A..T) operational dashboards across
+ * two dedicated tabs inside `1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA`:
  *
- * Strict 4-Sheet Workbook Rule:
- * The spreadsheet is strictly restricted to exactly four sheets:
- *  1. "Production Fleet"
- *  2. "Testing Fleet"
- *  3. "Production Budget Allocation"
- *  4. "Test Fleet Budget Allocation"
- * Any other sheet (such as legacy "Status") is automatically pruned on refresh.
+ *  1. "FWD Engine" (Fleet Name: "Processing team - FWD Engine"):
+ *     - Tracks FWD Engine Sheets 1–4 (62-col `CF_IF_Engine_Database` schema)
+ *       across Desktop-5080 and Desktop-5321.
+ *     - Key pool (.env): 68 NIM Keys (19 SD/LD · 19 IF · 19 Feed · 11 CDP),
+ *       3 Tracxn Tokens, 1 Gemini Key.
  *
- * Dual-Refresh: Running `updateFleetDashboards()` (or alias `updateStatusSheet()`)
- * refreshes BOTH dashboards synchronously.
+ *  2. "OR Engine" (Fleet Name: "Processing team - OR Engine"):
+ *     - Tracks OR Engine Console (41-col `Console` schema) on Desktop-9493
+ *       (`https://9493-sheet1.rajath.world`).
+ *     - Key pool (.env.or): 20 NIM Keys (7 SD/LD · 7 IF · 6 Feed),
+ *       3 Tracxn Tokens, 1 Gemini Key.
+ *
+ * Strict 3-Sheet Workbook Rule:
+ *   1. "FWD Engine"
+ *   2. "OR Engine"
+ *   3. "Production Budget Allocation" (gid=141654944)
+ * All other sheets are pruned automatically on refresh.
+ *
+ * Preserves `updateFleetDashboards()` (and alias `updateStatusSheet()`) so the
+ * existing 15-minute time-driven trigger continues running without changes.
  */
 
 function buildAuthHeaders_(token) {
@@ -45,52 +41,79 @@ var STATUS_CONFIG = {
   AUTH_TOKEN: PropertiesService.getScriptProperties().getProperty('SERVICE_AUTH_TOKEN') || '',
   CF_ACCESS_CLIENT_ID: PropertiesService.getScriptProperties().getProperty('CF_ACCESS_CLIENT_ID') || '',
   CF_ACCESS_CLIENT_SECRET: PropertiesService.getScriptProperties().getProperty('CF_ACCESS_CLIENT_SECRET') || '',
-  STATUS_SHEET_NAME: 'Production Fleet',
-  TESTING_SHEET_NAME: 'Testing Fleet',
+
+  FWD_SHEET_NAME: 'FWD Engine',
+  OR_SHEET_NAME: 'OR Engine',
+  BUDGET_SHEET_NAME: 'Production Budget Allocation',
+  BUDGET_SHEET_GID: 141654944,
+
   ALLOWED_WORKBOOK_SHEETS: [
-    'Production Fleet',
-    'Testing Fleet',
-    'Production Budget Allocation',
-    'Test Fleet Budget Allocation'
+    'FWD Engine',
+    'OR Engine',
+    'Production Budget Allocation'
   ],
+
   DEFAULT_SPREADSHEET_ID: '1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA',
+
+  // Active IE / Manager Roster (`IE - Assignment Schedule`)
+  ROSTER_SHEET_ID: '1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU',
+  ROSTER_SHEET_GID: 462483284,
+
+  // Key capacities derived directly from `.env` (FWD) and `.env.or` (OR)
+  FWD_KEYS: {
+    totalTracxnTokens: 3,
+    totalNimKeys: 68,       // 19 SD/LD + 19 IF + 19 Feed + 11 CDP (NVIDIA_KEY_1..11)
+    perHostNimKeys: 34,     // 68 split across 2 production desktops
+    totalGeminiKeys: 1
+  },
+  OR_KEYS: {
+    totalTracxnTokens: 3,
+    totalNimKeys: 20,       // 7 SD/LD + 7 IF + 6 Feed
+    totalGeminiKeys: 1
+  },
+
+  // Processing team - FWD Engine (62-col `CF_IF_Engine_Database` sheets)
   TARGET_SHEETS: [
     {
       num: 1,
-      name: 'Discovery Operations - Engine 1',
-      shortName: 'Engine 1',
-      sheetId: '1IWXqnR52IzpFewE0QS0tlJFT65nJE_fmIoJs8ps9nZo',
-      sheetUrl: 'https://docs.google.com/spreadsheets/d/1IWXqnR52IzpFewE0QS0tlJFT65nJE_fmIoJs8ps9nZo/edit',
+      name: 'FWD Engine - Sheet 1',
+      shortName: 'FWD-1',
+      sheetId: '1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg',
+      sheetUrl: 'https://docs.google.com/spreadsheets/d/1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg/edit?gid=0#gid=0',
+      tabName: 'CF_IF_Engine_Database',
       endpoints: [
         { host: 'Desktop-5080', url: 'https://5080-sheet1.rajath.world' }
       ]
     },
     {
       num: 2,
-      name: 'Discovery Operations - Engine 2',
-      shortName: 'Engine 2',
-      sheetId: '1QGraMZOJjc-EIZlt_CieOVpr1jxw6tLa_QnWgWHou5I',
-      sheetUrl: 'https://docs.google.com/spreadsheets/d/1QGraMZOJjc-EIZlt_CieOVpr1jxw6tLa_QnWgWHou5I/edit',
+      name: 'FWD Engine - Sheet 2',
+      shortName: 'FWD-2',
+      sheetId: '1PxCnjnDPBhgwSz53hs3mXMXdSkHB3LqDM_oZe00Cy00',
+      sheetUrl: 'https://docs.google.com/spreadsheets/d/1PxCnjnDPBhgwSz53hs3mXMXdSkHB3LqDM_oZe00Cy00/edit?gid=0#gid=0',
+      tabName: 'CF_IF_Engine_Database',
       endpoints: [
         { host: 'Desktop-5080', url: 'https://5080-sheet2.rajath.world' }
       ]
     },
     {
       num: 3,
-      name: 'Discovery Operations - Engine 3',
-      shortName: 'Engine 3',
-      sheetId: '1MHdkFCsoAY0V7ix_pJ5SpWFq3EFpJEug2ntJk1FkEl8',
-      sheetUrl: 'https://docs.google.com/spreadsheets/d/1MHdkFCsoAY0V7ix_pJ5SpWFq3EFpJEug2ntJk1FkEl8/edit',
+      name: 'FWD Engine - Sheet 3',
+      shortName: 'FWD-3',
+      sheetId: '1rjLjNxnwwAkU5u2pH42bCOXRN-aSoIpac7c-Ffdd2dg',
+      sheetUrl: 'https://docs.google.com/spreadsheets/d/1rjLjNxnwwAkU5u2pH42bCOXRN-aSoIpac7c-Ffdd2dg/edit?gid=0#gid=0',
+      tabName: 'CF_IF_Engine_Database',
       endpoints: [
         { host: 'Desktop-5321', url: 'https://5321-sheet3.rajath.world' }
       ]
     },
     {
       num: 4,
-      name: 'Discovery Operations - Engine 4',
-      shortName: 'Engine 4',
-      sheetId: '1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM',
-      sheetUrl: 'https://docs.google.com/spreadsheets/d/1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM/edit',
+      name: 'FWD Engine - Sheet 4',
+      shortName: 'FWD-4',
+      sheetId: '1rAtY-yHOv2by40hHlqybf3RiMOxuizukoIpAeXyYsls',
+      sheetUrl: 'https://docs.google.com/spreadsheets/d/1rAtY-yHOv2by40hHlqybf3RiMOxuizukoIpAeXyYsls/edit?gid=0#gid=0',
+      tabName: 'CF_IF_Engine_Database',
       endpoints: [
         { host: 'Desktop-5321', url: 'https://5321-sheet4.rajath.world' }
       ]
@@ -101,280 +124,434 @@ var STATUS_CONFIG = {
       name: 'Desktop-5080',
       baseUrl: 'https://5080-sheet1.rajath.world',
       fallbackUrl: 'https://5080-sheet2.rajath.world',
-      networkRoute: '5080-*.rajath.world (Cloudflare Tunnel)',
+      networkRoute: '5080-*.rajath.world',
       maxSlots: 2
     },
     {
       name: 'Desktop-5321',
       baseUrl: 'https://5321-sheet3.rajath.world',
       fallbackUrl: 'https://5321-sheet4.rajath.world',
-      networkRoute: '5321-*.rajath.world (Cloudflare Tunnel)',
+      networkRoute: '5321-*.rajath.world',
       maxSlots: 2
     }
   ],
-  NIM_TARGET_SHEETS: [
+
+  // Processing team - OR Engine (41-col `Console` sheet on Desktop-9493)
+  OR_TARGET_SHEETS: [
     {
       num: 1,
-      name: 'Discovery Operations - NIM Fleet 1',
-      shortName: 'NIM Fleet 1',
-      sheetId: '1XT_GlvBf2BGO4cEiskpUsK2Fzc5PzB-tcRHFMubDXbk',
-      sheetUrl: 'https://docs.google.com/spreadsheets/d/1XT_GlvBf2BGO4cEiskpUsK2Fzc5PzB-tcRHFMubDXbk/edit?gid=115980342#gid=115980342',
+      name: 'OR Engine - Console',
+      shortName: 'OR-1',
+      sheetId: '1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA',
+      sheetUrl: 'https://docs.google.com/spreadsheets/d/1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA/edit?gid=0#gid=0',
+      tabName: 'Console',
       endpoints: [
-        { host: 'Desktop-9048', url: 'https://9048-sheet1.rajath.world' }
+        { host: 'Desktop-9493', url: 'https://9493-sheet1.rajath.world' }
       ]
     }
   ],
-  NIM_DEVICES: [
+  OR_DEVICES: [
     {
-      name: 'Desktop-9048',
-      baseUrl: 'https://9048-sheet1.rajath.world',
-      networkRoute: '9048-*.rajath.world (Cloudflare Tunnel)',
-      maxSlots: 2
+      name: 'Desktop-9493',
+      baseUrl: 'https://9493-sheet1.rajath.world',
+      networkRoute: '9493-sheet1.rajath.world',
+      maxSlots: 1
     }
   ]
 };
 
 /**
- * Shortens live stage details cleanly so that they fit the column without truncation.
- */
-function shortenStageDetails(stage) {
-  if (!stage) return 'Running';
-  var m = stage.match(/batch\s+(\d+\/\d+).*?(\d+)\s+SUCCESS.*?(\d+)\s+FAILED/i);
-  if (m) {
-    var okCount = parseInt(m[2], 10);
-    return 'TC Batch ' + m[1] + ' (' + okCount.toLocaleString() + ' OK, ' + m[3] + ' Fail)';
-  }
-  var m2 = stage.match(/Streaming:\s*(\d+)\/(\d+).*?\((\d+)\s+success.*?(\d+)\s+fail\)/i);
-  if (m2) {
-    return 'Streaming ' + m2[1] + '/' + m2[2] + ' (' + m2[3] + ' OK)';
-  }
-  if (stage.indexOf('Starting batch') !== -1) {
-    return 'Starting Domain Batch...';
-  }
-  if (stage.length > 45) {
-    return stage.substring(0, 42) + '...';
-  }
-  return stage;
-}
-
-/**
- * Dynamically audits true ground-truth stage counts directly from CF_IF_Engine_Database.
- * Reads Col X (24) to Col BA (53) in a single fast range query. Zero hardcoded values.
- * Counts resolved domains across all stages for cascading waterfall denominators.
- */
-function auditSheetDynamically(sheetId) {
-  if (!sheetId) return null;
-  try {
-    var extSheet = SpreadsheetApp.openById(sheetId).getSheetByName('CF_IF_Engine_Database');
-    if (!extSheet) return null;
-    var lastRow = extSheet.getLastRow();
-    var tot = Math.max(0, lastRow - 2);
-    if (tot === 0) return {
-      total: 0, tcResolved: 0, tcSuccess: 0, nimResolved: 0, nimSuccess: 0,
-      nimSummaryResolved: 0, nimSummarySuccess: 0, nimIfResolved: 0, nimIfSuccess: 0,
-      nimFeedResolved: 0, nimFeedSuccess: 0, geminiResolved: 0, tracxnResolved: 0,
-      fullyCompleted: 0, eligibleCompleted: 0
-    };
-
-    // Range X3:BA[lastRow] spans 30 columns (Column 24 to Column 53)
-    var dataSlice = extSheet.getRange(3, 24, tot, 30).getValues();
-    var dynTcSuccess = 0;
-    var dynTcFailed = 0;
-    var dynNimSuccess = 0;
-    var dynNimNoContent = 0;
-    var dynNimIfResolved = 0;
-    var dynNimFeedResolved = 0;
-    var dynGeminiResolved = 0;
-    var dynTracxnMoved = 0;
-    var dynTracxnUnassignable = 0;
-    var dynFullyCompleted = 0;
-    var dynEligibleCompleted = 0;
-
-    var validTrxTerminals = {
-      'DONE': true, 'TRUE': true, 'YES': true, 'MOVED': true,
-      'MOVED_OUT': true, 'SNOOZED': true, 'MARKED_IRRELEVANT': true,
-      'MARKED_FOR_LATER': true, 'ESCALATED': true
-    };
-
-    function isTs(s) {
-      if (!s) return false;
-      var str = String(s).trim();
-      return str.length >= 8 && (str.indexOf(':') !== -1 || str.indexOf('/') !== -1 || str.indexOf('-') !== -1) && !validTrxTerminals[str.toUpperCase()] && str.indexOf('http') !== 0;
-    }
-
-    for (var i = 0; i < dataSlice.length; i++) {
-      var r = dataSlice[i];
-      // Col X (index 0: 24 - 24)
-      var cX = r[0] ? String(r[0]).trim().toUpperCase() : '';
-      // Col AD (index 6: 30 - 24, Raw Data)
-      var cAd = r[6] ? String(r[6]).trim() : '';
-
-      var isTcSucc = (cX === 'SUCCESS' || cAd !== '');
-      var isTcFail = (cX === 'FAILED');
-      if (isTcSucc) dynTcSuccess++;
-      else if (isTcFail) dynTcFailed++;
-
-      // Col AI (index 11: 35 - 24, NIM Status) & Col AJ (index 12: 36 - 24, NIM Summary)
-      var cAi = r[11] ? String(r[11]).trim().toUpperCase() : '';
-      var cAj = r[12] ? String(r[12]).trim() : '';
-      var isNimSucc = (cAi === 'SUCCESS' || cAj.length > 10);
-      var isNimNoContent = (cAi === 'NO_CONTENT' || cAi === 'FAILED_NO_CONTENT');
-      if (isNimSucc) dynNimSuccess++;
-      else if (isNimNoContent) dynNimNoContent++;
-
-      // Col AL (index 14: 38 - 24, IF Status) & Col AR (index 20: 44 - 24, Feed Number)
-      var cAl = r[14] ? String(r[14]).trim().toUpperCase() : '';
-      var cAr = r[20] ? String(r[20]).trim() : '';
-      var hasFeed = (cAr !== '');
-      var hasTerminalIf = (cAl.indexOf('ESCALATED') !== -1 || cAl.indexOf('MARKED_IRRELEVANT') !== -1 || cAl.indexOf('SNOOZED') !== -1);
-      var hasIfPrediction = (cAl !== '');
-      
-      // NIM Industry Funnel resolution
-      var isIfResolved = (hasTerminalIf || hasIfPrediction);
-      if (isIfResolved) dynNimIfResolved++;
-
-      // NIM Feed resolution
-      var isFeedResolved = (hasFeed || hasTerminalIf);
-      if (isFeedResolved) dynNimFeedResolved++;
-
-      var isGeminiResolved = (hasFeed || hasTerminalIf || hasIfPrediction);
-      if (isGeminiResolved) dynGeminiResolved++;
-
-      // Col AU (index 23: 47 - 24, Publish Funnel Name)
-      var cAu = r[23] ? String(r[23]).trim().toLowerCase() : '';
-      // Col AX (index 26: 50 - 24, Write API Status CF)
-      var cAx = r[26] ? String(r[26]).trim().toUpperCase() : '';
-      var cAy = r[27] ? String(r[27]).trim() : '';
-      var cAz = r[28] ? String(r[28]).trim().toUpperCase() : '';
-      var cBa = r[29] ? String(r[29]).trim() : '';
-
-      if (cAx === 'DONE' && cAz === 'DONE' && cAu.indexOf('publishing funnel') === 0) {
-        dynEligibleCompleted++;
-      }
-
-      var isCfMoved = (validTrxTerminals[cAx] || isTs(cAy));
-      var isPfMoved = (validTrxTerminals[cAz] || isTs(cBa));
-      var isTrxMoved = (isCfMoved || isPfMoved);
-      var isTrxUnassignable = (cAx === 'SKIPPED_UNASSIGNABLE');
-      if (isGeminiResolved || isTrxMoved || isTrxUnassignable) {
-        if (isTrxMoved) dynTracxnMoved++;
-        else if (isTrxUnassignable) dynTracxnUnassignable++;
-      }
-
-      // Exact End-to-End Completion (matching is_row_fully_completed)
-      var isRowDone = false;
-      if (hasFeed) {
-        if (isCfMoved && isPfMoved) isRowDone = true;
-      } else if (hasTerminalIf) {
-        if (isCfMoved) isRowDone = true;
-      } else if (isCfMoved && isPfMoved) {
-        isRowDone = true;
-      } else if (isTcFail || isNimNoContent) {
-        isRowDone = true;
-      }
-      if (isRowDone) dynFullyCompleted++;
-    }
-
-    var dynTcResolved = Math.min(tot, dynTcSuccess + dynTcFailed);
-    var dynNimResolved = Math.min(tot, dynNimSuccess + dynNimNoContent);
-    dynGeminiResolved = (dynNimSuccess > 0) ? Math.min(dynNimSuccess, dynGeminiResolved) : dynGeminiResolved;
-    dynNimIfResolved = (dynNimSuccess > 0) ? Math.min(dynNimSuccess, dynNimIfResolved) : Math.min(tot, dynNimIfResolved);
-    dynNimFeedResolved = (dynNimIfResolved > 0) ? Math.min(dynNimIfResolved, dynNimFeedResolved) : Math.min(tot, dynNimFeedResolved);
-    var dynTracxnResolved = (dynGeminiResolved > 0) ? Math.min(dynGeminiResolved, dynTracxnMoved + dynTracxnUnassignable) : Math.min(tot, dynTracxnMoved + dynTracxnUnassignable);
-    if (dynNimFeedResolved > 0) {
-      dynTracxnResolved = Math.min(dynNimFeedResolved, dynTracxnResolved);
-    }
-
-    return {
-      total: tot,
-      tcResolved: dynTcResolved,
-      tcSuccess: dynTcSuccess,
-      nimResolved: dynNimResolved,
-      nimSuccess: dynNimSuccess,
-      nimSummaryResolved: dynNimResolved,
-      nimSummarySuccess: dynNimSuccess,
-      nimIfResolved: dynNimIfResolved,
-      nimIfSuccess: dynNimIfResolved,
-      nimFeedResolved: dynNimFeedResolved,
-      nimFeedSuccess: dynNimFeedResolved,
-      geminiResolved: dynGeminiResolved,
-      tracxnResolved: dynTracxnResolved,
-      fullyCompleted: dynFullyCompleted,
-      eligibleCompleted: dynEligibleCompleted
-    };
-  } catch (err) {
-    Logger.log('auditSheetDynamically error for ' + sheetId + ': ' + err);
-    return null;
-  }
-}
-
-/**
- * Returns active spreadsheet instance with fallback.
+ * Resolves the target dashboard spreadsheet.
  */
 function getDashboardSpreadsheet() {
   var ss = null;
   try {
     ss = SpreadsheetApp.getActiveSpreadsheet();
-  } catch (e) {
-    ss = null;
-  }
+  } catch (e) {}
   if (!ss) {
     try {
       ss = SpreadsheetApp.openById(STATUS_CONFIG.DEFAULT_SPREADSHEET_ID);
     } catch (e) {
-      Logger.log('Could not open spreadsheet by ID: ' + e);
+      Logger.log('Could not open spreadsheet by DEFAULT_SPREADSHEET_ID: ' + e.message);
     }
   }
   if (!ss) {
-    throw new Error('Spreadsheet could not be determined. Please run inside a Google Spreadsheet or grant access to ' + STATUS_CONFIG.DEFAULT_SPREADSHEET_ID);
+    throw new Error('Dashboard spreadsheet could not be opened: ' + STATUS_CONFIG.DEFAULT_SPREADSHEET_ID);
   }
   return ss;
 }
 
 /**
- * Enforces that the workbook strictly contains only the 4 allowed sheets:
- *  1. "Production Fleet"
- *  2. "Testing Fleet"
- *  3. "Production Budget Allocation"
- *  4. "Test Fleet Budget Allocation"
- * Any other sheet (such as legacy "Status") is immediately and safely removed.
+ * Enforces strictly 3 sheets in the workbook:
+ *   1. "FWD Engine"
+ *   2. "OR Engine"
+ *   3. "Production Budget Allocation" (gid=141654944)
+ * Renames legacy "Production Fleet" -> "FWD Engine" and "Testing Fleet" -> "OR Engine"
+ * when possible, and deletes all other sheets (including templates & Test Fleet Budget Allocation).
  */
-function enforceExactFourSheets(ss) {
+function enforceExactThreeSheets(ss) {
   if (!ss) return;
-  var allowed = STATUS_CONFIG.ALLOWED_WORKBOOK_SHEETS || [
-    'Production Fleet',
-    'Testing Fleet',
-    'Production Budget Allocation',
-    'Test Fleet Budget Allocation'
-  ];
 
-  // Ensure Production Fleet exists first so we can safely activate it
-  var prodSheet = ss.getSheetByName(STATUS_CONFIG.STATUS_SHEET_NAME);
-  if (!prodSheet) {
-    prodSheet = ss.insertSheet(STATUS_CONFIG.STATUS_SHEET_NAME, 0);
+  var fwdSheet = ss.getSheetByName(STATUS_CONFIG.FWD_SHEET_NAME);
+  if (!fwdSheet) {
+    var legacyProd = ss.getSheetByName('Production Fleet');
+    if (legacyProd) {
+      legacyProd.setName(STATUS_CONFIG.FWD_SHEET_NAME);
+      fwdSheet = legacyProd;
+    } else {
+      fwdSheet = ss.insertSheet(STATUS_CONFIG.FWD_SHEET_NAME, 0);
+    }
   }
+
+  var orSheet = ss.getSheetByName(STATUS_CONFIG.OR_SHEET_NAME);
+  if (!orSheet) {
+    var legacyTest = ss.getSheetByName('Testing Fleet');
+    if (legacyTest) {
+      legacyTest.setName(STATUS_CONFIG.OR_SHEET_NAME);
+      orSheet = legacyTest;
+    } else {
+      orSheet = ss.insertSheet(STATUS_CONFIG.OR_SHEET_NAME, 1);
+    }
+  }
+
   try {
-    ss.setActiveSheet(prodSheet);
+    ss.setActiveSheet(fwdSheet);
   } catch (e) {}
 
+  var allowed = STATUS_CONFIG.ALLOWED_WORKBOOK_SHEETS;
   var allSheets = ss.getSheets();
   for (var i = 0; i < allSheets.length; i++) {
     var s = allSheets[i];
     var sName = s.getName();
-    if (allowed.indexOf(sName) === -1) {
+    var sId = s.getSheetId();
+    if (allowed.indexOf(sName) === -1 && sId !== STATUS_CONFIG.BUDGET_SHEET_GID) {
       try {
         ss.deleteSheet(s);
-        Logger.log('Deleted extraneous sheet: ' + sName);
+        Logger.log('Deleted extraneous sheet: ' + sName + ' (gid=' + sId + ')');
       } catch (err) {
         Logger.log('Could not delete sheet ' + sName + ': ' + err);
       }
     }
   }
+
+  // Ensure tab order: 1) FWD Engine, 2) OR Engine, 3) Production Budget Allocation
+  try {
+    ss.setActiveSheet(fwdSheet);
+    ss.moveActiveSheet(1);
+    ss.setActiveSheet(orSheet);
+    ss.moveActiveSheet(2);
+  } catch (e) {}
 }
 
 /**
- * Main execution entrypoint: Refreshes BOTH Production Fleet and Testing Fleet dashboards.
- * Strictly enforces the 4-sheet workbook rule.
+ * Helper: checks whether a CDP field cell contains a genuine extracted value.
+ */
+function isValidCdpVal_(val) {
+  if (val === null || val === undefined) return false;
+  var s = String(val).trim();
+  if (!s) return false;
+  var low = s.toLowerCase();
+  if (
+    low === '-' ||
+    low === 'n/a' ||
+    low === 'na' ||
+    low === 'none' ||
+    low === 'null' ||
+    low === 'not found' ||
+    low === 'mismatch' ||
+    low === 'error'
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Empty audit structure matching all 20-column dashboard metrics.
+ */
+function emptyAuditMetrics_() {
+  return {
+    total: 0,
+    completed: 0,
+    tcResolved: 0,
+    tcSuccess: 0,
+    sdLd: 0,
+    feedPredicted: 0,
+    manualDomains: 0,
+    cdpPassed: 0,
+    companyName: 0,
+    fy: 0,
+    logo: 0,
+    address: 0,
+    linkedin: 0,
+    socialMedia: 0,
+    email: 0,
+    phone: 0,
+    published: 0
+  };
+}
+
+/**
+ * Ground-truth auditor for 62-column FWD Engine sheets (`CF_IF_Engine_Database`, Cols A..BJ).
+ */
+function auditFwdSheetDynamically(sheetId, tabName) {
+  var m = emptyAuditMetrics_();
+  if (!sheetId) return m;
+  try {
+    var ss = SpreadsheetApp.openById(sheetId);
+    var ws = ss.getSheetByName(tabName || 'CF_IF_Engine_Database') || ss.getSheets()[0];
+    if (!ws) return m;
+    var lastRow = ws.getLastRow();
+    var lastCol = Math.min(62, ws.getLastColumn());
+    if (lastRow <= 2 || lastCol < 1) return m;
+
+    var numRows = lastRow - 2;
+    var data = ws.getRange(3, 1, numRows, lastCol).getValues();
+
+    var terminalTc = { 'FAILED': true, 'PARKED': true, 'NOT WORKING': true, 'REDIRECTION': true };
+    var doneMovements = {
+      'DONE': true, 'TRUE': true, 'YES': true, 'MOVED': true, 'MOVED_OUT': true,
+      'SNOOZED': true, 'MARKED_IRRELEVANT': true, 'MARKED_FOR_LATER': true,
+      'ESCALATED': true, 'SKIPPED_UNASSIGNABLE': true
+    };
+
+    for (var i = 0; i < data.length; i++) {
+      var r = data[i];
+      var dom = r[0] ? String(r[0]).trim() : '';
+      if (!dom) continue;
+      m.total++;
+
+      // Col W (22): TC Status, Col AC (28): Raw Data
+      var tcStatus = (lastCol > 22 && r[22]) ? String(r[22]).trim().toUpperCase() : '';
+      var rawData = (lastCol > 28 && r[28]) ? String(r[28]).trim() : '';
+      var isTcSucc = (tcStatus.indexOf('SUCCESS') !== -1 || tcStatus === 'DONE' || tcStatus === 'WORKING' || (rawData !== '' && rawData.indexOf('Error') !== 0 && rawData.indexOf('FAILED') !== 0));
+      var isTcTerm = Boolean(terminalTc[tcStatus]);
+      if (isTcSucc) {
+        m.tcSuccess++;
+        m.tcResolved++;
+      } else if (isTcTerm) {
+        m.tcResolved++;
+      }
+
+      // Col AH (33): SD, Col AI (34): LD
+      var sd = (lastCol > 33 && r[33]) ? String(r[33]).trim() : '';
+      var ld = (lastCol > 34 && r[34]) ? String(r[34]).trim() : '';
+      var hasSdLd = (sd.length >= 10 && sd.toUpperCase() !== 'SUCCESS' && ld.length >= 20);
+      if (hasSdLd) m.sdLd++;
+
+      // Col AM (38): Feed Number, Col AN (39): Feed Name
+      var feedNum = (lastCol > 38 && r[38]) ? String(r[38]).trim() : '';
+      var feedName = (lastCol > 39 && r[39]) ? String(r[39]).trim() : '';
+      if (feedNum || feedName) m.feedPredicted++;
+
+      // Cols AX..BE (49..56): 8 Company Data Points
+      var hasName = (lastCol > 49) && isValidCdpVal_(r[49]);
+      var hasFy = (lastCol > 50) && isValidCdpVal_(r[50]);
+      var hasLogo = (lastCol > 51) && isValidCdpVal_(r[51]);
+      var hasAddr = (lastCol > 52) && isValidCdpVal_(r[52]);
+      var hasLi = (lastCol > 53) && isValidCdpVal_(r[53]);
+      var hasSocial = (lastCol > 54) && isValidCdpVal_(r[54]);
+      var hasEmail = (lastCol > 55) && isValidCdpVal_(r[55]);
+      var hasPhone = (lastCol > 56) && isValidCdpVal_(r[56]);
+
+      if (hasName) m.companyName++;
+      if (hasFy) m.fy++;
+      if (hasLogo) m.logo++;
+      if (hasAddr) m.address++;
+      if (hasLi) m.linkedin++;
+      if (hasSocial) m.socialMedia++;
+      if (hasEmail) m.email++;
+      if (hasPhone) m.phone++;
+
+      var cdpCoreCount = (hasFy ? 1 : 0) + (hasAddr ? 1 : 0) + (hasLi ? 1 : 0);
+      if (hasName && cdpCoreCount >= 2) m.cdpPassed++;
+
+      // Col BF (57): Published Status
+      var pubStatus = (lastCol > 57 && r[57]) ? String(r[57]).trim().toUpperCase() : '';
+      var isPublished = (pubStatus === 'PUBLISHED' || pubStatus === 'ALREADY_PUBLISHED' || pubStatus === 'ALREADY PUBLISHED');
+      if (isPublished) m.published++;
+
+      // Cols BG..BJ (58..61): Manual Curation routing
+      var curType = (lastCol > 58 && r[58]) ? String(r[58]).trim() : '';
+      var manWork = (lastCol > 59 && r[59]) ? String(r[59]).trim() : '';
+      var curSheet = (lastCol > 60 && r[60]) ? String(r[60]).trim() : '';
+      var cdpSheet = (lastCol > 61 && r[61]) ? String(r[61]).trim() : '';
+      var isManual = Boolean(curType || manWork || curSheet || cdpSheet);
+      if (isManual) m.manualDomains++;
+
+      // Completed definition: Published, Rejected, Manual Routed, Terminal Scrape Exit, or Movements Done
+      var cfIf = (lastCol > 44 && r[44]) ? String(r[44]).trim().toUpperCase() : '';
+      var ifPf = (lastCol > 46 && r[46]) ? String(r[46]).trim().toUpperCase() : '';
+      var isCompleted = (
+        isPublished ||
+        pubStatus === 'REJECTED' ||
+        isManual ||
+        isTcTerm ||
+        (doneMovements[cfIf] && (doneMovements[ifPf] || cfIf !== 'DONE'))
+      );
+      if (isCompleted) m.completed++;
+    }
+  } catch (e) {
+    Logger.log('auditFwdSheetDynamically error (' + sheetId + '): ' + e.message);
+  }
+  return m;
+}
+
+/**
+ * Ground-truth auditor for 41-column OR Engine sheet (`Console`, Cols A..AO).
+ */
+function auditOrSheetDynamically(sheetId, tabName) {
+  var m = emptyAuditMetrics_();
+  if (!sheetId) return m;
+  try {
+    var ss = SpreadsheetApp.openById(sheetId);
+    var ws = ss.getSheetByName(tabName || 'Console') || ss.getSheets()[0];
+    if (!ws) return m;
+    var lastRow = ws.getLastRow();
+    var lastCol = Math.min(41, ws.getLastColumn());
+    if (lastRow <= 2 || lastCol < 2) return m;
+
+    var numRows = lastRow - 2;
+    var data = ws.getRange(3, 1, numRows, lastCol).getValues();
+
+    var terminalTc = { 'FAILED': true, 'PARKED': true, 'NOT WORKING': true, 'REDIRECTION': true };
+    var doneMovements = {
+      'DONE': true, 'TRUE': true, 'YES': true, 'MOVED': true, 'MOVED_OUT': true,
+      'SNOOZED': true, 'MARKED_IRRELEVANT': true, 'MARKED_FOR_LATER': true,
+      'ESCALATED': true, 'SKIPPED_UNASSIGNABLE': true
+    };
+
+    for (var i = 0; i < data.length; i++) {
+      var r = data[i];
+      // Col B (1): Domain
+      var dom = r[1] ? String(r[1]).trim() : '';
+      if (!dom) continue;
+      m.total++;
+
+      // Col I (8): Scraping Status ('Done' / 'SUCCESS' / 'WORKING' vs 'Failed' / terminal)
+      var tcStatus = (lastCol > 8 && r[8]) ? String(r[8]).trim().toUpperCase() : '';
+      var isTcSucc = (tcStatus.indexOf('SUCCESS') !== -1 || tcStatus === 'DONE' || tcStatus === 'WORKING');
+      var isTcTerm = Boolean(terminalTc[tcStatus]);
+      if (isTcSucc) {
+        m.tcSuccess++;
+        m.tcResolved++;
+      } else if (isTcTerm) {
+        m.tcResolved++;
+      }
+
+      // Col M (12): SD, Col N (13): LD
+      var sd = (lastCol > 12 && r[12]) ? String(r[12]).trim() : '';
+      var ld = (lastCol > 13 && r[13]) ? String(r[13]).trim() : '';
+      if (sd.length >= 10 && sd.toUpperCase() !== 'SUCCESS' && ld.length >= 20) m.sdLd++;
+
+      // Col R (17): Feed Number, Col S (18): Feed Name
+      var feedNum = (lastCol > 17 && r[17]) ? String(r[17]).trim() : '';
+      var feedName = (lastCol > 18 && r[18]) ? String(r[18]).trim() : '';
+      if (feedNum || feedName) m.feedPredicted++;
+
+      // Cols AB..AI (27..34): 8 Company Data Points
+      var hasName = (lastCol > 27) && isValidCdpVal_(r[27]);
+      var hasFy = (lastCol > 28) && isValidCdpVal_(r[28]);
+      var hasLogo = (lastCol > 29) && isValidCdpVal_(r[29]);
+      var hasAddr = (lastCol > 30) && isValidCdpVal_(r[30]);
+      var hasLi = (lastCol > 31) && isValidCdpVal_(r[31]);
+      var hasSocial = (lastCol > 32) && isValidCdpVal_(r[32]);
+      var hasEmail = (lastCol > 33) && isValidCdpVal_(r[33]);
+      var hasPhone = (lastCol > 34) && isValidCdpVal_(r[34]);
+
+      if (hasName) m.companyName++;
+      if (hasFy) m.fy++;
+      if (hasLogo) m.logo++;
+      if (hasAddr) m.address++;
+      if (hasLi) m.linkedin++;
+      if (hasSocial) m.socialMedia++;
+      if (hasEmail) m.email++;
+      if (hasPhone) m.phone++;
+
+      var cdpCoreCount = (hasFy ? 1 : 0) + (hasAddr ? 1 : 0) + (hasLi ? 1 : 0);
+      if (hasName && cdpCoreCount >= 2) m.cdpPassed++;
+
+      // Col AJ (35): Published Status
+      var pubStatus = (lastCol > 35 && r[35]) ? String(r[35]).trim().toUpperCase() : '';
+      var isPublished = (pubStatus === 'PUBLISHED' || pubStatus === 'ALREADY_PUBLISHED' || pubStatus === 'ALREADY PUBLISHED');
+      if (isPublished) m.published++;
+
+      // Cols AK..AN (36..39): Failure / Manual Curation
+      var curType = (lastCol > 36 && r[36]) ? String(r[36]).trim() : '';
+      var manWork = (lastCol > 37 && r[37]) ? String(r[37]).trim() : '';
+      var curSheet = (lastCol > 38 && r[38]) ? String(r[38]).trim() : '';
+      var cdpSheet = (lastCol > 39 && r[39]) ? String(r[39]).trim() : '';
+      var isManual = Boolean(curType || manWork || curSheet || cdpSheet);
+      if (isManual) m.manualDomains++;
+
+      // Completed definition
+      var cfIf = (lastCol > 23 && r[23]) ? String(r[23]).trim().toUpperCase() : '';
+      var ifPf = (lastCol > 24 && r[24]) ? String(r[24]).trim().toUpperCase() : '';
+      var isCompleted = (
+        isPublished ||
+        pubStatus === 'REJECTED' ||
+        isManual ||
+        isTcTerm ||
+        (doneMovements[cfIf] && (doneMovements[ifPf] || cfIf !== 'DONE'))
+      );
+      if (isCompleted) m.completed++;
+    }
+  } catch (e) {
+    Logger.log('auditOrSheetDynamically error (' + sheetId + '): ' + e.message);
+  }
+  return m;
+}
+
+/**
+ * Fetches live Active Managers & Active IEs from Roster (`1zdO4I...`, gid=462483284).
+ * Col A (idx 0): Name + Role (e.g. "Divya P K (Manager Data Ops)", "Sandhiya (IE)")
+ * Col C (idx 2): Availability (Today) == "In"
+ */
+function fetchActiveRosterCounts() {
+  var res = { activeManagers: 0, totalManagers: 0, activeIes: 0, totalIes: 0 };
+  try {
+    var ss = SpreadsheetApp.openById(STATUS_CONFIG.ROSTER_SHEET_ID);
+    var ws = null;
+    var sheets = ss.getSheets();
+    for (var i = 0; i < sheets.length; i++) {
+      if (sheets[i].getSheetId() === STATUS_CONFIG.ROSTER_SHEET_GID) {
+        ws = sheets[i];
+        break;
+      }
+    }
+    if (!ws) ws = ss.getSheetByName('IE - Assignment Schedule') || sheets[0];
+    if (!ws) return res;
+
+    var vals = ws.getDataRange().getValues();
+    for (var r = 1; r < vals.length; r++) {
+      var nameRole = vals[r][0] ? String(vals[r][0]).trim() : '';
+      var email = vals[r][1] ? String(vals[r][1]).trim() : '';
+      var avail = vals[r][2] ? String(vals[r][2]).trim().toLowerCase() : '';
+      if (!nameRole && !email) continue;
+
+      var isIn = (avail === 'in' || avail === 'available' || avail === 'active' || avail === 'yes');
+      var low = nameRole.toLowerCase();
+      if (low.indexOf('(ie)') !== -1) {
+        res.totalIes++;
+        if (isIn) res.activeIes++;
+      } else if (
+        low.indexOf('manager') !== -1 ||
+        low.indexOf('avp') !== -1 ||
+        low.indexOf('(pm)') !== -1
+      ) {
+        res.totalManagers++;
+        if (isIn) res.activeManagers++;
+      }
+    }
+  } catch (e) {
+    Logger.log('fetchActiveRosterCounts error: ' + e.message);
+  }
+  return res;
+}
+
+/**
+ * Main execution entrypoint: Refreshes BOTH "FWD Engine" and "OR Engine" dashboards.
+ * Keeps exact function name so the existing 15-minute Apps Script trigger stays intact.
  */
 function updateFleetDashboards() {
   var ss = getDashboardSpreadsheet();
@@ -382,25 +559,54 @@ function updateFleetDashboards() {
   var timestampStr = Utilities.formatDate(now, 'Asia/Kolkata', 'dd MMM yyyy, hh:mm:ss a') + ' IST';
   var token = STATUS_CONFIG.AUTH_TOKEN;
 
-  // 0. Enforce exact 4-sheet workbook layout (pruning "Status" or any extra sheets)
-  enforceExactFourSheets(ss);
+  // 0. Enforce strict 3-sheet workbook (FWD Engine, OR Engine, Production Budget Allocation)
+  enforceExactThreeSheets(ss);
 
-  // 1. Refresh Main Fleet Dashboard ("Production Fleet" tab)
-  renderMainFleetDashboard(ss, timestampStr, token);
+  // Fetch Roster active Manager/IE counts once for both tabs
+  var rosterCounts = fetchActiveRosterCounts();
 
-  // 2. Refresh NIM Testing Fleet Dashboard ("Testing Fleet" tab)
-  renderTestingFleetDashboard(ss, timestampStr, token);
+  // 1. Refresh Processing team - FWD Engine ("FWD Engine" tab)
+  renderFleetTab_(ss, {
+    tabName: STATUS_CONFIG.FWD_SHEET_NAME,
+    fleetTitle: '🚀 PROCESSING TEAM — FWD ENGINE',
+    table1Title: '📊 TABLE 1: Processing team - FWD Engine (Pipeline Execution & Phase Progress)',
+    table2Title: '🖥️  TABLE 2: Processing team - FWD Engine — Device Health Report',
+    totalRowLabel: 'TOTAL FWD ENGINE',
+    totalHostLabel: 'Both Desktops',
+    fleetSummaryLabel: 'TOTAL FWD FLEET',
+    keySubtitle: '68 NIM Keys (19 SD/LD · 19 IF · 19 Feed · 11 CDP)  |  3 Tracxn Tokens  |  1 Gemini Key',
+    targets: STATUS_CONFIG.TARGET_SHEETS,
+    devices: STATUS_CONFIG.DEVICES,
+    keys: STATUS_CONFIG.FWD_KEYS,
+    auditorFn: auditFwdSheetDynamically
+  }, timestampStr, token, rosterCounts);
 
-  // 3. Post-render check to ensure no extra sheet was created
-  enforceExactFourSheets(ss);
+  // 2. Refresh Processing team - OR Engine ("OR Engine" tab)
+  renderFleetTab_(ss, {
+    tabName: STATUS_CONFIG.OR_SHEET_NAME,
+    fleetTitle: '🚀 PROCESSING TEAM — OR ENGINE',
+    table1Title: '📊 TABLE 1: Processing team - OR Engine (Pipeline Execution & Phase Progress)',
+    table2Title: '🖥️  TABLE 2: Processing team - OR Engine — Device Health Report',
+    totalRowLabel: 'TOTAL OR ENGINE',
+    totalHostLabel: 'Desktop-9493',
+    fleetSummaryLabel: 'TOTAL OR FLEET',
+    keySubtitle: '20 NIM Keys (7 SD/LD · 7 IF · 6 Feed)  |  3 Tracxn Tokens  |  1 Gemini Key',
+    targets: STATUS_CONFIG.OR_TARGET_SHEETS,
+    devices: STATUS_CONFIG.OR_DEVICES,
+    keys: STATUS_CONFIG.OR_KEYS,
+    auditorFn: auditOrSheetDynamically
+  }, timestampStr, token, rosterCounts);
+
+  // 3. Post-render guarantee of exact 3 tabs
+  enforceExactThreeSheets(ss);
 
   try {
-    ss.toast('✅ Production Fleet & Testing Fleet updated successfully!', 'Discovery Fleet', 4);
+    ss.toast('✅ FWD Engine & OR Engine dashboards updated successfully!', 'Processing Team Fleet', 4);
   } catch (e) {}
 }
 
 /**
- * Backward-compatible alias for existing time-driven triggers or legacy callers.
+ * Backward-compatible alias for legacy triggers/callers.
  */
 function updateStatusSheet() {
   updateFleetDashboards();
@@ -408,37 +614,31 @@ function updateStatusSheet() {
 
 /**
  * ============================================================================
- * RENDER MAIN FLEET DASHBOARD ("Production Fleet" Tab - 10 Columns)
+ * UNIFIED 20-COLUMN (A..T) DASHBOARD RENDERER FOR FWD ENGINE & OR ENGINE
  * ============================================================================
  */
-function renderMainFleetDashboard(ss, timestampStr, token) {
-  var sheet = ss.getSheetByName(STATUS_CONFIG.STATUS_SHEET_NAME);
+function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
+  var sheet = ss.getSheetByName(cfg.tabName);
   if (!sheet) {
-    sheet = ss.insertSheet(STATUS_CONFIG.STATUS_SHEET_NAME, 0);
+    sheet = ss.insertSheet(cfg.tabName);
   }
-  
+
+  var TOTAL_COLS = 20;
+  // Ensure grid has at least 20 columns and enough rows before clearing/writing
+  if (sheet.getMaxColumns() < TOTAL_COLS) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), TOTAL_COLS - sheet.getMaxColumns());
+  }
+  var expectedRows = 14 + cfg.targets.length + cfg.devices.length;
+  if (sheet.getMaxRows() < expectedRows + 2) {
+    sheet.insertRowsAfter(sheet.getMaxRows(), (expectedRows + 2) - sheet.getMaxRows());
+  }
+
   sheet.clear();
   sheet.setHiddenGridlines(true);
 
-  var sheetRows = [];
-  var totalCurrent = 0;
-  var totalMax = 0;
-  var totalSuccess = 0;
-  var totalFail = 0;
-  var totalFleetTcResolved = 0;
-  var totalFleetTcSuccess = 0;
-  var totalFleetNimResolved = 0;
-  var totalFleetNimSuccess = 0;
-  var totalFleetGeminiResolved = 0;
-  var totalFleetTracxnResolved = 0;
-  var totalEligibleCompleted = 0;
-  var activePipelines = 0;
-  var totalWorkersActive = 0;
-  var maxActiveTcKeys = 0;
-  var maxActiveNimKeys = 0;
-
+  // Initialize device telemetry map
   var deviceMetrics = {};
-  STATUS_CONFIG.DEVICES.forEach(function(dev) {
+  cfg.devices.forEach(function(dev) {
     deviceMetrics[dev.name] = {
       isOnline: false,
       activeSheets: 0,
@@ -449,61 +649,72 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
       runningSheets: [],
       networkRoute: dev.networkRoute,
       activeTcKeys: 0,
+      totalTcKeys: cfg.keys.totalTracxnTokens,
       activeNimKeys: 0,
+      totalNimKeys: cfg.keys.perHostNimKeys || cfg.keys.totalNimKeys,
+      activeGeminiKeys: 0,
+      totalGeminiKeys: cfg.keys.totalGeminiKeys,
       activeWorkers: 0
     };
   });
 
-  // Query all 4 Main Fleet sheets in a single parallel fetchAll batch
-  var mainRequests = [];
-  var mainReqMeta = [];
-  STATUS_CONFIG.TARGET_SHEETS.forEach(function(target) {
+  // Parallel status fetch across all endpoints in this fleet
+  var reqs = [];
+  var reqMeta = [];
+  cfg.targets.forEach(function(target) {
     for (var i = 0; i < target.endpoints.length; i++) {
       var ep = target.endpoints[i];
-      mainRequests.push({
+      reqs.push({
         url: ep.url + '/discovery/status',
         headers: buildAuthHeaders_(token),
         muteHttpExceptions: true
       });
-      mainReqMeta.push({ target: target, ep: ep });
+      reqMeta.push({ target: target, ep: ep });
     }
   });
-  var mainResponses = [];
+
+  var responses = [];
   try {
-    mainResponses = UrlFetchApp.fetchAll(mainRequests);
+    responses = UrlFetchApp.fetchAll(reqs);
   } catch (e) {
-    Logger.log('fetchAll error: ' + e.message);
+    Logger.log('fetchAll error (' + cfg.tabName + '): ' + e.message);
   }
   var respByKey = {};
-  for (var rIdx = 0; rIdx < mainReqMeta.length; rIdx++) {
-    var m = mainReqMeta[rIdx];
-    respByKey[m.target.sheetId + '|' + m.ep.url] = mainResponses[rIdx] || null;
+  for (var idx = 0; idx < reqMeta.length; idx++) {
+    respByKey[reqMeta[idx].target.sheetId + '|' + reqMeta[idx].ep.url] = responses[idx] || null;
   }
 
-  STATUS_CONFIG.TARGET_SHEETS.forEach(function(target) {
+  // Fleet aggregates
+  var totals = emptyAuditMetrics_();
+  var activePipelines = 0;
+  var totalWorkersActive = 0;
+  var maxActiveTcKeys = 0;
+  var maxActiveNimKeys = 0;
+  var maxActiveGeminiKeys = 0;
+  var sheetRows = [];
+
+  cfg.targets.forEach(function(target) {
     var bestData = null;
     var assignedHost = 'Idle / Offline';
-    
+
     for (var i = 0; i < target.endpoints.length; i++) {
       var ep = target.endpoints[i];
       var resp = respByKey[target.sheetId + '|' + ep.url] || null;
-
       try {
         if (resp && resp.getResponseCode() === 200) {
           var data = JSON.parse(resp.getContentText());
-          
-          if (deviceMetrics[ep.host]) {
-            deviceMetrics[ep.host].isOnline = true;
-            if (data.cpu_percent !== undefined) deviceMetrics[ep.host].cpuUsage = data.cpu_percent;
-            if (data.memory_percent !== undefined) deviceMetrics[ep.host].ramUsage = data.memory_percent;
-            if (data.device_active_sheets !== undefined) deviceMetrics[ep.host].activeSheets = data.device_active_sheets;
-            if (data.device_health) deviceMetrics[ep.host].health = data.device_health;
-            if (data.active_tc_keys !== undefined) deviceMetrics[ep.host].activeTcKeys = Math.max(deviceMetrics[ep.host].activeTcKeys, data.active_tc_keys);
-            if (data.active_nim_keys !== undefined) {
-              var hostSheets = deviceMetrics[ep.host].activeSheets;
-              var devNim = (hostSheets > 1 && data.total_nim_keys) ? data.total_nim_keys : data.active_nim_keys;
-              deviceMetrics[ep.host].activeNimKeys = Math.max(deviceMetrics[ep.host].activeNimKeys, devNim);
-            }
+          var dm = deviceMetrics[ep.host];
+          if (dm) {
+            dm.isOnline = true;
+            if (data.cpu_percent !== undefined) dm.cpuUsage = data.cpu_percent;
+            if (data.memory_percent !== undefined) dm.ramUsage = data.memory_percent;
+            if (data.device_active_sheets !== undefined) dm.activeSheets = data.device_active_sheets;
+            if (data.device_health) dm.health = data.device_health;
+            if (data.active_tc_keys !== undefined) dm.activeTcKeys = Math.max(dm.activeTcKeys, data.active_tc_keys);
+            if (data.total_tc_keys !== undefined && data.total_tc_keys > 0) dm.totalTcKeys = data.total_tc_keys;
+            if (data.active_nim_keys !== undefined) dm.activeNimKeys = Math.max(dm.activeNimKeys, data.active_nim_keys);
+            if (data.active_gemini_keys !== undefined) dm.activeGeminiKeys = Math.max(dm.activeGeminiKeys, data.active_gemini_keys);
+            if (data.total_gemini_keys !== undefined && data.total_gemini_keys > 0) dm.totalGeminiKeys = data.total_gemini_keys;
           }
 
           if (data.active || data.status === 'running') {
@@ -512,91 +723,32 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
             break;
           } else if (!bestData) {
             bestData = data;
-            assignedHost = ep.host + (data.progress_current > 0 ? ' (Idle)' : ' (Ready)');
-          } else if (data.progress_current > (bestData.progress_current || 0)) {
-            bestData = data;
-            assignedHost = ep.host + ' (Idle)';
+            assignedHost = ep.host + ((data.progress_current || 0) > 0 ? ' (Idle)' : ' (Ready)');
           }
         }
       } catch (e) {}
     }
 
+    // Ground-truth sheet audit for all 20 columns (TC, SD/LD, Feed, Manual, CDP Passed, 8 CDPs, Published)
+    var audit = cfg.auditorFn(target.sheetId, target.tabName);
+
     var rawStatus = (bestData && bestData.status) || 'offline';
     var isActive = Boolean(bestData && (bestData.active === true || bestData.status === 'running'));
+    var tot = audit.total;
+    var completed = audit.completed;
+    var pct = tot > 0 ? Math.min(1.0, completed / tot) : 0;
+
     var statusDisplay = (!bestData) ? '🔴 OFFLINE' : (
       isActive ? '🟢 RUNNING' : (
-        (rawStatus === 'succeeded' || (bestData && bestData.phase === 'Completed') || (tot > 0 && completedCount >= tot)) ? '✅ COMPLETED' : (
+        (rawStatus === 'succeeded' || (bestData && bestData.phase === 'Completed') || (tot > 0 && completed >= tot)) ? '✅ COMPLETED' : (
           rawStatus === 'stopped' ? '⏹️ STOPPED' : '⏸️ IDLE'
         )
       )
     );
-    var rawStage = (bestData && bestData.stage_details) ? String(bestData.stage_details) : '';
 
-    var stageCompleted = 0;
-    var mComp = rawStage.match(/(?:(\d+)\/\d+\s+fully completed|(\d+)\s+already completed)/i);
-    if (mComp) stageCompleted = parseInt(mComp[1] || mComp[2], 10);
-
-    var tot = (bestData && (bestData.progress_total > 0 || bestData.total_rows > 0)) ? (bestData.progress_total || bestData.total_rows) : 0;
-    var succ = (bestData && bestData.progress_success !== undefined) ? bestData.progress_success : 0;
-    var fail = (bestData && bestData.progress_fail !== undefined) ? bestData.progress_fail : 0;
-
-    var scrapedCount = (bestData && bestData.scraped_count !== undefined) 
-      ? bestData.scraped_count 
-      : ((bestData && bestData.progress_success !== undefined) ? bestData.progress_success : 0);
-
-    var tcSuccessCount = (bestData && bestData.tc_success !== undefined)
-      ? bestData.tc_success
-      : ((bestData && bestData.progress_success !== undefined && bestData.progress_success !== bestData.scraped_count) ? bestData.progress_success : scrapedCount);
-
-    var nimCount = (bestData && bestData.nim_count !== undefined) ? bestData.nim_count : 0;
-    var geminiCount = (bestData && bestData.gemini_count !== undefined) ? bestData.gemini_count : 0;
-    var tracxnCount = (bestData && bestData.tracxn_count !== undefined && bestData.tracxn_count > 0)
-      ? bestData.tracxn_count
-      : ((bestData && bestData.progress_current !== undefined) ? bestData.progress_current : stageCompleted);
-
-    var isCsvOnlyMode = (bestData && bestData.csv_only_mode === true);
-    var needsDynamicAudit = (!bestData && target.sheetId);
-    var tcResolved = scrapedCount;
-    var tcSuccess = tcSuccessCount;
-    var nimResolved = nimCount;
-    var nimSuccess = nimCount;
-    var geminiResolved = geminiCount;
-    var tracxnResolved = tracxnCount;
-    var dynAudit = null;
-
-    if (needsDynamicAudit && target.sheetId) {
-      dynAudit = auditSheetDynamically(target.sheetId);
-      if (dynAudit) {
-        tot = dynAudit.total;
-        tcResolved = dynAudit.tcResolved;
-        tcSuccess = dynAudit.tcSuccess;
-        nimResolved = dynAudit.nimResolved;
-        nimSuccess = dynAudit.nimSuccess;
-        geminiResolved = dynAudit.geminiResolved;
-        tracxnResolved = dynAudit.tracxnResolved;
-      }
-    }
-
-    if (nimSuccess > 0) {
-      geminiResolved = Math.min(geminiResolved, nimSuccess);
-      tracxnResolved = Math.min(tracxnResolved, geminiResolved);
-    }
-
-    var tcDen = tot;
-    var nimDen = tcSuccess;
-    var geminiDen = nimSuccess;
-    var tracxnDen = geminiResolved;
-
-    var completedCount = (dynAudit && dynAudit.fullyCompleted !== undefined) ? dynAudit.fullyCompleted : tracxnResolved;
-    var eligibleCompletedCount = (dynAudit && dynAudit.eligibleCompleted !== undefined)
-      ? dynAudit.eligibleCompleted
-      : ((bestData && bestData.eligible_completed !== undefined && bestData.eligible_completed !== null) ? bestData.eligible_completed : 0);
-    var pct = tot > 0 ? (completedCount / tot) : 0;
-    pct = Math.min(pct, 1.0);
-
-    if (isActive || rawStatus === 'running') {
+    if (isActive) {
       activePipelines++;
-      var sheetWorkers = (bestData && bestData.active_workers) ? bestData.active_workers : 48;
+      var sheetWorkers = (bestData && bestData.active_workers) ? bestData.active_workers : 22;
       totalWorkersActive += sheetWorkers;
       if (deviceMetrics[assignedHost]) {
         deviceMetrics[assignedHost].runningSheets.push(target.shortName);
@@ -604,50 +756,68 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
       }
     }
 
-    if (bestData && bestData.active_tc_keys) maxActiveTcKeys = Math.max(maxActiveTcKeys, bestData.active_tc_keys);
+    if (bestData && bestData.active_tc_keys) {
+      maxActiveTcKeys = Math.max(maxActiveTcKeys, Math.min(bestData.active_tc_keys, cfg.keys.totalTracxnTokens));
+    }
     if (bestData && bestData.active_nim_keys) {
-      var nimPool = (activePipelines > 1 && bestData.total_nim_keys) ? bestData.total_nim_keys : bestData.active_nim_keys;
-      maxActiveNimKeys = Math.max(maxActiveNimKeys, nimPool);
+      maxActiveNimKeys = Math.min(cfg.keys.totalNimKeys, maxActiveNimKeys + bestData.active_nim_keys);
+    }
+    if (bestData && bestData.active_gemini_keys) {
+      maxActiveGeminiKeys = Math.max(maxActiveGeminiKeys, Math.min(bestData.active_gemini_keys, cfg.keys.totalGeminiKeys));
+    } else if (isActive) {
+      maxActiveGeminiKeys = Math.max(maxActiveGeminiKeys, cfg.keys.totalGeminiKeys);
     }
 
-    totalCurrent += completedCount;
-    totalMax += tot;
-    totalSuccess += succ;
-    totalFail += fail;
-    totalFleetTcResolved += tcResolved;
-    totalFleetTcSuccess += tcSuccess;
-    totalFleetNimResolved += nimResolved;
-    totalFleetNimSuccess += nimSuccess;
-    totalFleetGeminiResolved += geminiResolved;
-    totalFleetTracxnResolved += tracxnResolved;
-    totalEligibleCompleted += eligibleCompletedCount;
-
-    var tcStr = Utilities.formatString('%s / %s', tcResolved.toLocaleString(), tcDen.toLocaleString());
-    var nimStr = Utilities.formatString('%s / %s', nimResolved.toLocaleString(), nimDen.toLocaleString());
-    var geminiStr = Utilities.formatString('%s / %s', geminiResolved.toLocaleString(), geminiDen.toLocaleString());
-    var tracxnStr = Utilities.formatString('%s / %s', tracxnResolved.toLocaleString(), tracxnDen.toLocaleString());
+    // Accumulate fleet totals
+    totals.total += audit.total;
+    totals.completed += audit.completed;
+    totals.tcResolved += audit.tcResolved;
+    totals.tcSuccess += audit.tcSuccess;
+    totals.sdLd += audit.sdLd;
+    totals.feedPredicted += audit.feedPredicted;
+    totals.manualDomains += audit.manualDomains;
+    totals.cdpPassed += audit.cdpPassed;
+    totals.companyName += audit.companyName;
+    totals.fy += audit.fy;
+    totals.logo += audit.logo;
+    totals.address += audit.address;
+    totals.linkedin += audit.linkedin;
+    totals.socialMedia += audit.socialMedia;
+    totals.email += audit.email;
+    totals.phone += audit.phone;
+    totals.published += audit.published;
 
     sheetRows.push({
-      name: target.name,
-      sheetUrl: target.sheetUrl,
       hyperlinkFormula: '=HYPERLINK("' + target.sheetUrl + '", "' + target.name + '")',
+      name: target.name,
       host: assignedHost,
       status: statusDisplay,
-      current: completedCount,
+      completed: completed,
       total: tot,
       pct: pct,
-      tc: tcStr,
-      nim: nimStr,
-      gemini: geminiStr,
-      tracxn: tracxnStr
+      tc: Utilities.formatString('%s / %s', audit.tcResolved.toLocaleString(), tot.toLocaleString()),
+      sdLd: Utilities.formatString('%s / %s', audit.sdLd.toLocaleString(), Math.max(audit.tcSuccess, audit.sdLd).toLocaleString()),
+      feedPredicted: Utilities.formatString('%s / %s', audit.feedPredicted.toLocaleString(), audit.sdLd.toLocaleString()),
+      manualDomains: audit.manualDomains,
+      cdpPassed: Utilities.formatString('%s / %s', audit.cdpPassed.toLocaleString(), tot.toLocaleString()),
+      companyName: audit.companyName,
+      fy: audit.fy,
+      logo: audit.logo,
+      address: audit.address,
+      linkedin: audit.linkedin,
+      socialMedia: audit.socialMedia,
+      email: audit.email,
+      phone: audit.phone,
+      published: audit.published
     });
   });
 
-  var overallFleetPct = totalMax > 0 ? (totalCurrent / totalMax) : 0;
+  var overallPct = totals.total > 0 ? Math.min(1.0, totals.completed / totals.total) : 0;
 
-  // Header Banner (Rows 1-2, Columns A-J)
-  sheet.getRange('A1:J1').merge();
-  sheet.getRange('A1').setValue('🚀 DISCOVERY ENGINE — MAIN FLEET (P0 / OD / OR LEADS)')
+  // --------------------------------------------------------------------------
+  // HEADER BANNER (Rows 1–2, Columns A..T)
+  // --------------------------------------------------------------------------
+  sheet.getRange(1, 1, 1, TOTAL_COLS).merge().setValue(cfg.fleetTitle)
     .setBackground('#0F172A')
     .setFontColor('#FFFFFF')
     .setFontFamily('Arial')
@@ -657,8 +827,10 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
     .setVerticalAlignment('middle');
   sheet.setRowHeight(1, 40);
 
-  sheet.getRange('A2:J2').merge();
-  sheet.getRange('A2').setValue('Last Synced: ' + timestampStr + ' (Auto Refreshed Every 15Min)  |  Fleet State: ' + activePipelines + '/4 Pipelines Active  |  40 Dedicated NIM Keys (10 per Sheet)')
+  sheet.getRange(2, 1, 1, TOTAL_COLS).merge().setValue(
+    'Last Synced: ' + timestampStr + ' (Auto Refreshed Every 15Min)  |  Fleet State: ' +
+    activePipelines + '/' + cfg.targets.length + ' Pipelines Active  |  ' + cfg.keySubtitle
+  )
     .setBackground('#1E293B')
     .setFontColor('#94A3B8')
     .setFontFamily('Arial')
@@ -666,43 +838,46 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
     .setHorizontalAlignment('center')
     .setVerticalAlignment('middle');
   sheet.setRowHeight(2, 24);
-
-  // Top KPI Metric Cards (Rows 4-5)
   sheet.setRowHeight(3, 10);
+
+  // --------------------------------------------------------------------------
+  // TOP 6 KPI CARDS (Rows 4–5: A:B, C:D, E:F, G:H, I:J, K:T)
+  // --------------------------------------------------------------------------
   var kpiCards = [
     {
-      rangeTitle: 'A4:B4',
-      rangeVal: 'A5:B5',
+      rangeTitle: 'A4:B4', rangeVal: 'A5:B5',
       title: 'FLEET DOMAINS PROCESSED',
-      val: Utilities.formatString('%s / %s (%s%%)', totalCurrent.toLocaleString(), totalMax.toLocaleString(), (overallFleetPct * 100).toFixed(1)),
+      val: Utilities.formatString('%s / %s (%s%%)', totals.completed.toLocaleString(), totals.total.toLocaleString(), (overallPct * 100).toFixed(1)),
       bg: '#F8FAFC'
     },
     {
-      rangeTitle: 'C4:D4',
-      rangeVal: 'C5:D5',
+      rangeTitle: 'C4:D4', rangeVal: 'C5:D5',
       title: 'ACTIVE PIPELINES',
-      val: activePipelines + ' / 4 Running',
+      val: activePipelines + ' / ' + cfg.targets.length + ' Running',
       bg: activePipelines > 0 ? '#F0FDF4' : '#F8FAFC'
     },
     {
-      rangeTitle: 'E4:F4',
-      rangeVal: 'E5:F5',
+      rangeTitle: 'E4:F4', rangeVal: 'E5:F5',
       title: 'WORKERS RUNNING IN PHASES',
       val: totalWorkersActive + ' Active Workers',
       bg: '#F8FAFC'
     },
     {
-      rangeTitle: 'G4:H4',
-      rangeVal: 'G5:H5',
+      rangeTitle: 'G4:H4', rangeVal: 'G5:H5',
       title: 'ACTIVE TRACXN KEYS',
-      val: maxActiveTcKeys + ' / 13 Active',
+      val: maxActiveTcKeys + ' / ' + cfg.keys.totalTracxnTokens + ' Active',
       bg: '#EFF6FF'
     },
     {
-      rangeTitle: 'I4:J4',
-      rangeVal: 'I5:J5',
+      rangeTitle: 'I4:J4', rangeVal: 'I5:J5',
       title: 'ACTIVE NIM KEYS',
-      val: maxActiveNimKeys + ' / 40 Active',
+      val: maxActiveNimKeys + ' / ' + cfg.keys.totalNimKeys + ' Active',
+      bg: '#EFF6FF'
+    },
+    {
+      rangeTitle: 'K4:T4', rangeVal: 'K5:T5',
+      title: 'ACTIVE GEMINI KEYS',
+      val: maxActiveGeminiKeys + ' / ' + cfg.keys.totalGeminiKeys + ' Active',
       bg: '#EFF6FF'
     }
   ];
@@ -733,8 +908,10 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
   sheet.setRowHeight(5, 32);
   sheet.setRowHeight(6, 14);
 
-  // TABLE 1: Engine Status (Rows 7-13, Columns A-J)
-  sheet.getRange('A7:J7').merge().setValue('📊 TABLE 1: Main Fleet Engine Status (Pipeline Execution & Phase Progress)')
+  // --------------------------------------------------------------------------
+  // TABLE 1: ENGINE STATUS (20 Columns A..T)
+  // --------------------------------------------------------------------------
+  sheet.getRange(7, 1, 1, TOTAL_COLS).merge().setValue(cfg.table1Title)
     .setBackground('#1E293B')
     .setFontColor('#F8FAFC')
     .setFontFamily('Arial')
@@ -752,12 +929,22 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
     'Total Rows',
     'Progress %',
     'Tech Crawler',
-    'NIM',
-    'Gemini Predictions',
-    'Tracxn Movements'
+    'SD/LD',
+    'Feed Predicted',
+    'Manual Domains',
+    'CDP Passed',
+    'Company Name',
+    'FY',
+    'Logo',
+    'Address',
+    'Linkedin',
+    'Social Media',
+    'Email',
+    'Phone',
+    'Published'
   ];
 
-  sheet.getRange(8, 1, 1, engineHeaders.length).setValues([engineHeaders])
+  sheet.getRange(8, 1, 1, TOTAL_COLS).setValues([engineHeaders])
     .setBackground('#334155')
     .setFontColor('#FFFFFF')
     .setFontFamily('Arial')
@@ -767,67 +954,90 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
     .setVerticalAlignment('middle');
   sheet.setRowHeight(8, 28);
 
-  var engineRowValues = [];
-  sheetRows.forEach(function(r) {
-    engineRowValues.push([
+  var engineRowValues = sheetRows.map(function(r) {
+    return [
       r.hyperlinkFormula,
       r.host,
       r.status,
-      r.current,
+      r.completed,
       r.total,
       r.pct,
       r.tc,
-      r.nim,
-      r.gemini,
-      r.tracxn
-    ]);
+      r.sdLd,
+      r.feedPredicted,
+      r.manualDomains,
+      r.cdpPassed,
+      r.companyName,
+      r.fy,
+      r.logo,
+      r.address,
+      r.linkedin,
+      r.socialMedia,
+      r.email,
+      r.phone,
+      r.published
+    ];
   });
 
-  var engineDataRange = sheet.getRange(9, 1, engineRowValues.length, engineHeaders.length);
-  engineDataRange.setValues(engineRowValues)
+  var dataStartRow = 9;
+  sheet.getRange(dataStartRow, 1, engineRowValues.length, TOTAL_COLS).setValues(engineRowValues)
     .setFontFamily('Arial')
     .setFontSize(10)
     .setHorizontalAlignment('center')
     .setVerticalAlignment('middle');
 
-  sheet.getRange(9, 4, engineRowValues.length, 2).setNumberFormat('#,##0').setHorizontalAlignment('center');
-  sheet.getRange(9, 6, engineRowValues.length, 1).setNumberFormat('0.0%').setHorizontalAlignment('center');
+  sheet.getRange(dataStartRow, 4, engineRowValues.length, 2).setNumberFormat('#,##0');
+  sheet.getRange(dataStartRow, 6, engineRowValues.length, 1).setNumberFormat('0.0%');
+  sheet.getRange(dataStartRow, 10, engineRowValues.length, 1).setNumberFormat('#,##0');
+  sheet.getRange(dataStartRow, 12, engineRowValues.length, 9).setNumberFormat('#,##0');
 
   for (var r = 0; r < engineRowValues.length; r++) {
-    var rowIdx = 9 + r;
+    var rIdx = dataStartRow + r;
     var rowBg = (r % 2 === 0) ? '#FFFFFF' : '#F8FAFC';
-    sheet.getRange(rowIdx, 1, 1, engineHeaders.length).setBackground(rowBg);
-    sheet.setRowHeight(rowIdx, 36);
+    sheet.getRange(rIdx, 1, 1, TOTAL_COLS).setBackground(rowBg);
+    sheet.setRowHeight(rIdx, 34);
 
-    var statusCell = sheet.getRange(rowIdx, 3);
+    var statusCell = sheet.getRange(rIdx, 3);
     var stVal = engineRowValues[r][2];
     if (stVal.indexOf('RUNNING') !== -1) {
-      statusCell.setBackground('#DCFCE7').setFontColor('#166534').setFontWeight('bold').setHorizontalAlignment('center');
+      statusCell.setBackground('#DCFCE7').setFontColor('#166534').setFontWeight('bold');
     } else if (stVal.indexOf('COMPLETED') !== -1) {
-      statusCell.setBackground('#DBEAFE').setFontColor('#1E40AF').setFontWeight('bold').setHorizontalAlignment('center');
+      statusCell.setBackground('#DBEAFE').setFontColor('#1E40AF').setFontWeight('bold');
     } else if (stVal.indexOf('STOPPED') !== -1) {
-      statusCell.setBackground('#FEF3C7').setFontColor('#92400E').setFontWeight('bold').setHorizontalAlignment('center');
+      statusCell.setBackground('#FEF3C7').setFontColor('#92400E').setFontWeight('bold');
+    } else if (stVal.indexOf('OFFLINE') !== -1) {
+      statusCell.setBackground('#FEE2E2').setFontColor('#991B1B').setFontWeight('bold');
     } else {
-      statusCell.setBackground('#F1F5F9').setFontColor('#475569').setFontWeight('bold').setHorizontalAlignment('center');
+      statusCell.setBackground('#F1F5F9').setFontColor('#475569').setFontWeight('bold');
     }
   }
 
-  // Main Fleet Total Row (Row 13)
-  var engineTotalIdx = 9 + engineRowValues.length;
+  // Table 1 Total Row
+  var engineTotalIdx = dataStartRow + engineRowValues.length;
   var fleetTotalRow = [
-    'TOTAL MAIN FLEET',
-    'Both Desktops',
-    activePipelines + '/4 RUNNING',
-    totalCurrent,
-    totalMax,
-    overallFleetPct,
-    Utilities.formatString('%s / %s', totalFleetTcResolved.toLocaleString(), totalMax.toLocaleString()),
-    Utilities.formatString('%s / %s', totalFleetNimResolved.toLocaleString(), totalFleetTcSuccess.toLocaleString()),
-    Utilities.formatString('%s / %s', totalFleetGeminiResolved.toLocaleString(), totalFleetNimSuccess.toLocaleString()),
-    Utilities.formatString('%s / %s', totalFleetTracxnResolved.toLocaleString(), totalFleetGeminiResolved.toLocaleString())
+    cfg.totalRowLabel,
+    cfg.totalHostLabel,
+    activePipelines + '/' + cfg.targets.length + ' RUNNING',
+    totals.completed,
+    totals.total,
+    overallPct,
+    Utilities.formatString('%s / %s', totals.tcResolved.toLocaleString(), totals.total.toLocaleString()),
+    Utilities.formatString('%s / %s', totals.sdLd.toLocaleString(), Math.max(totals.tcSuccess, totals.sdLd).toLocaleString()),
+    Utilities.formatString('%s / %s', totals.feedPredicted.toLocaleString(), totals.sdLd.toLocaleString()),
+    totals.manualDomains,
+    Utilities.formatString('%s / %s', totals.cdpPassed.toLocaleString(), totals.total.toLocaleString()),
+    totals.companyName,
+    totals.fy,
+    totals.logo,
+    totals.address,
+    totals.linkedin,
+    totals.socialMedia,
+    totals.email,
+    totals.phone,
+    totals.published
   ];
 
-  sheet.getRange(engineTotalIdx, 1, 1, engineHeaders.length).setValues([fleetTotalRow])
+  sheet.getRange(engineTotalIdx, 1, 1, TOTAL_COLS).setValues([fleetTotalRow])
     .setBackground('#0F172A')
     .setFontColor('#FFFFFF')
     .setFontFamily('Arial')
@@ -836,18 +1046,22 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
     .setHorizontalAlignment('center')
     .setVerticalAlignment('middle');
 
-  sheet.getRange(engineTotalIdx, 4, 1, 2).setNumberFormat('#,##0').setHorizontalAlignment('center');
-  sheet.getRange(engineTotalIdx, 6).setNumberFormat('0.0%').setHorizontalAlignment('center');
+  sheet.getRange(engineTotalIdx, 4, 1, 2).setNumberFormat('#,##0');
+  sheet.getRange(engineTotalIdx, 6).setNumberFormat('0.0%');
+  sheet.getRange(engineTotalIdx, 10).setNumberFormat('#,##0');
+  sheet.getRange(engineTotalIdx, 12, 1, 9).setNumberFormat('#,##0');
   sheet.setRowHeight(engineTotalIdx, 30);
 
-  sheet.getRange(8, 1, engineRowValues.length + 2, engineHeaders.length)
+  sheet.getRange(8, 1, engineRowValues.length + 2, TOTAL_COLS)
     .setBorder(true, true, true, true, true, true, '#CBD5E1', SpreadsheetApp.BorderStyle.SOLID);
 
-  // TABLE 2: Fleet Status (Device Health Report) (Rows 15-19, Columns A-J)
-  var fleetTableStart = engineTotalIdx + 2;
-  sheet.setRowHeight(fleetTableStart - 1, 14);
+  // --------------------------------------------------------------------------
+  // TABLE 2: DEVICE HEALTH REPORT + ACTIVE IE (Cols A..K + Col T)
+  // --------------------------------------------------------------------------
+  var t2BannerRow = engineTotalIdx + 2;
+  sheet.setRowHeight(t2BannerRow - 1, 14);
 
-  sheet.getRange(fleetTableStart, 1, 1, 10).merge().setValue('🖥️  TABLE 2: Main Fleet Status (Device Health Report)')
+  sheet.getRange(t2BannerRow, 1, 1, TOTAL_COLS).merge().setValue(cfg.table2Title)
     .setBackground('#1E293B')
     .setFontColor('#F8FAFC')
     .setFontFamily('Arial')
@@ -855,9 +1069,10 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
     .setFontWeight('bold')
     .setHorizontalAlignment('center')
     .setVerticalAlignment('middle');
-  sheet.setRowHeight(fleetTableStart, 28);
+  sheet.setRowHeight(t2BannerRow, 28);
 
-  var fleetHeaders = [
+  var t2HeaderRow = t2BannerRow + 1;
+  var t2LeftHeaders = [
     'Device Name',
     'Host Status',
     '# Sheets Running',
@@ -867,10 +1082,11 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
     'RAM Usage',
     'Device Health State',
     'Active TC Tokens',
-    'Active NIM Keys'
+    'Active NIM Keys',
+    'Active Gemini Keys'
   ];
 
-  sheet.getRange(fleetTableStart + 1, 1, 1, fleetHeaders.length).setValues([fleetHeaders])
+  sheet.getRange(t2HeaderRow, 1, 1, 11).setValues([t2LeftHeaders])
     .setBackground('#334155')
     .setFontColor('#FFFFFF')
     .setFontFamily('Arial')
@@ -878,34 +1094,54 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
     .setFontSize(10)
     .setHorizontalAlignment('center')
     .setVerticalAlignment('middle');
-  sheet.setRowHeight(fleetTableStart + 1, 28);
+  sheet.getRange(t2HeaderRow, 12, 1, 8).merge().setValue('Network Route')
+    .setBackground('#334155')
+    .setFontColor('#FFFFFF')
+    .setFontFamily('Arial')
+    .setFontWeight('bold')
+    .setFontSize(10)
+    .setHorizontalAlignment('center')
+    .setVerticalAlignment('middle');
+  sheet.getRange(t2HeaderRow, 20).setValue('Active IE')
+    .setBackground('#334155')
+    .setFontColor('#FFFFFF')
+    .setFontFamily('Arial')
+    .setFontWeight('bold')
+    .setFontSize(10)
+    .setHorizontalAlignment('center')
+    .setVerticalAlignment('middle');
+  sheet.setRowHeight(t2HeaderRow, 28);
 
-  var fleetRows = [];
-  var devNames = ['Desktop-5080', 'Desktop-5321'];
+  var mgrLabel = rosterCounts.activeManagers + '/' + rosterCounts.totalManagers + ' Managers';
+  var ieLabel = rosterCounts.activeIes + '/' + rosterCounts.totalIes + ' IEs';
+
   var onlineDevCount = 0;
   var sumCpu = 0;
   var sumRam = 0;
 
-  devNames.forEach(function(dName) {
-    var d = deviceMetrics[dName];
+  for (var dIdx = 0; dIdx < cfg.devices.length; dIdx++) {
+    var dev = cfg.devices[dIdx];
+    var d = deviceMetrics[dev.name];
     if (d.isOnline) onlineDevCount++;
     sumCpu += d.cpuUsage;
     sumRam += d.ramUsage;
 
+    var rowNum = t2HeaderRow + 1 + dIdx;
     var statusText = d.isOnline ? '🟢 Online' : '🔴 Offline';
     var sheetsRunningStr = d.activeSheets + ' / ' + d.maxSlots + ' Running';
     var cpuVal = d.isOnline ? (d.cpuUsage / 100) : 0;
     var ramVal = d.isOnline ? (d.ramUsage / 100) : 0;
     var runningSheetsStr = d.runningSheets.length > 0 ? d.runningSheets.join(' + ') : 'Idle';
-    var workersCount = d.activeWorkers > 0 ? d.activeWorkers : (d.activeSheets * 48);
+    var workersCount = d.activeWorkers > 0 ? d.activeWorkers : 0;
     var avgSheetWorkers = d.activeSheets > 0 ? Math.round(workersCount / d.activeSheets) : 0;
     var workersStr = d.isOnline ? (workersCount + ' Workers (' + (d.activeSheets > 0 ? '~' + avgSheetWorkers + '/sheet' : 'Idle') + ')') : '0 Workers';
     var healthStr = d.isOnline ? (d.cpuUsage > 80 || d.ramUsage > 80 ? '⚠️ High Load' : '🟢 Healthy') : 'Offline';
-    var tcTokensStr = d.isOnline ? (d.activeTcKeys + ' / 10 Active Tokens') : '0 / 10 Active Tokens';
-    var nimKeysStr = d.isOnline ? (d.activeNimKeys + ' / 10 Active Keys') : '0 / 10 Active Keys';
+    var tcTokensStr = (d.isOnline ? d.activeTcKeys : 0) + ' / ' + d.totalTcKeys + ' Active';
+    var nimKeysStr = (d.isOnline ? d.activeNimKeys : 0) + ' / ' + d.totalNimKeys + ' Active';
+    var gemKeysStr = (d.isOnline ? d.activeGeminiKeys : 0) + ' / ' + d.totalGeminiKeys + ' Active';
 
-    fleetRows.push([
-      dName,
+    var rowValsLeft = [
+      dev.name,
       statusText,
       sheetsRunningStr,
       runningSheetsStr,
@@ -914,643 +1150,66 @@ function renderMainFleetDashboard(ss, timestampStr, token) {
       ramVal,
       healthStr,
       tcTokensStr,
-      nimKeysStr
-    ]);
-  });
+      nimKeysStr,
+      gemKeysStr
+    ];
 
-  var fleetDataRange = sheet.getRange(fleetTableStart + 2, 1, fleetRows.length, fleetHeaders.length);
-  fleetDataRange.setValues(fleetRows)
-    .setFontFamily('Arial')
-    .setFontSize(10)
-    .setHorizontalAlignment('center')
-    .setVerticalAlignment('middle');
-
-  sheet.getRange(fleetTableStart + 2, 6, fleetRows.length, 2).setNumberFormat('0.0%').setHorizontalAlignment('center');
-
-  for (var f = 0; f < fleetRows.length; f++) {
-    var fRowIdx = fleetTableStart + 2 + f;
-    sheet.getRange(fRowIdx, 1, 1, fleetHeaders.length).setBackground('#FFFFFF');
-    sheet.setRowHeight(fRowIdx, 30);
-    sheet.getRange(fRowIdx, 2).setBackground('#DCFCE7').setFontColor('#166534').setFontWeight('bold').setHorizontalAlignment('center');
-    sheet.getRange(fRowIdx, 7).setBackground('#F0FDF4').setFontColor('#166534').setFontWeight('bold').setHorizontalAlignment('center');
-  }
-
-  var fleetTotalIdx = fleetTableStart + 2 + fleetRows.length;
-  var avgCpu = (onlineDevCount > 0) ? (sumCpu / onlineDevCount / 100) : 0;
-  var avgRam = (onlineDevCount > 0) ? (sumRam / onlineDevCount / 100) : 0;
-  var fleetOverallHealth = (onlineDevCount === devNames.length) ? '🟢 Optimal Load' : (onlineDevCount > 0 ? '⚠️ Degraded' : '🔴 Offline');
-
-  var fleetSummaryRow = [
-    'TOTAL PRODUCTION FLEET',
-    '🟢 ' + onlineDevCount + '/' + devNames.length + ' Online',
-    activePipelines + ' / 4 Running',
-    (activePipelines > 0 ? 'Sheets ' + (sheetRows.filter(function(r){ return r.status.indexOf('RUNNING') !== -1; }).map(function(r){ return r.name; }).join(', ')) : 'All Idle'),
-    totalWorkersActive + ' Total Workers',
-    avgCpu,
-    avgRam,
-    fleetOverallHealth,
-    maxActiveTcKeys + ' / 10 Active Tokens',
-    maxActiveNimKeys + ' / 40 Active Keys'
-  ];
-
-  sheet.getRange(fleetTotalIdx, 1, 1, fleetHeaders.length).setValues([fleetSummaryRow])
-    .setBackground('#0F172A')
-    .setFontColor('#FFFFFF')
-    .setFontFamily('Arial')
-    .setFontWeight('bold')
-    .setFontSize(10)
-    .setHorizontalAlignment('center')
-    .setVerticalAlignment('middle');
-
-  sheet.getRange(fleetTotalIdx, 6, 1, 2).setNumberFormat('0.0%').setHorizontalAlignment('center');
-  sheet.setRowHeight(fleetTotalIdx, 30);
-
-  sheet.getRange(fleetTableStart + 1, 1, fleetRows.length + 2, fleetHeaders.length)
-    .setBorder(true, true, true, true, true, true, '#CBD5E1', SpreadsheetApp.BorderStyle.SOLID);
-
-  var colWidths = [239, 140, 170, 204, 167, 105, 140, 140, 155, 155];
-  for (var c = 0; c < colWidths.length; c++) {
-    sheet.setColumnWidth(c + 1, colWidths[c]);
-  }
-
-  if (sheet.getMaxRows() > 19) {
-    sheet.deleteRows(20, sheet.getMaxRows() - 19);
-  }
-  if (sheet.getMaxColumns() > 10) {
-    sheet.deleteColumns(11, sheet.getMaxColumns() - 10);
-  }
-}
-
-/**
- * ============================================================================
- * RENDER NIM TESTING FLEET DASHBOARD ("Testing Fleet" Tab - 11 Columns)
- * ============================================================================
- * 
- * Tracks the NIM Fleet on Desktop-9048.
- * Table 1 (11 Columns):
- *   Sheet Pipeline, Assigned Desktop, Status, Completed, Total Rows, Progress %,
- *   Tech Crawler, NIM Summary, NIM Industry, NIM Feed, Tracxn Movements.
- */
-function renderTestingFleetDashboard(ss, timestampStr, token) {
-  var sheet = ss.getSheetByName(STATUS_CONFIG.TESTING_SHEET_NAME);
-  if (!sheet) {
-    sheet = ss.insertSheet(STATUS_CONFIG.TESTING_SHEET_NAME, 1);
-  }
-
-  sheet.clear();
-  sheet.setHiddenGridlines(true);
-
-  var sheetRows = [];
-  var totalCurrent = 0;
-  var totalMax = 0;
-  var totalSuccess = 0;
-  var totalFail = 0;
-  var totalNimTcResolved = 0;
-  var totalNimTcSuccess = 0;
-  var totalNimSummaryResolved = 0;
-  var totalNimSummarySuccess = 0;
-  var totalNimIfResolved = 0;
-  var totalNimFeedResolved = 0;
-  var totalNimTracxnResolved = 0;
-  var totalEligibleCompleted = 0;
-  var activePipelines = 0;
-  var totalWorkersActive = 0;
-  var maxActiveTcKeys = 0;
-  var maxActiveNimKeys = 0;
-
-  var deviceMetrics = {};
-  STATUS_CONFIG.NIM_DEVICES.forEach(function(dev) {
-    deviceMetrics[dev.name] = {
-      isOnline: false,
-      activeSheets: 0,
-      maxSlots: dev.maxSlots,
-      cpuUsage: 0.0,
-      ramUsage: 0.0,
-      health: 'Offline',
-      runningSheets: [],
-      networkRoute: dev.networkRoute,
-      activeTcKeys: 0,
-      activeNimKeys: 0,
-      activeWorkers: 0
-    };
-  });
-
-  // Query NIM Fleet sheet
-  STATUS_CONFIG.NIM_TARGET_SHEETS.forEach(function(target) {
-    var bestData = null;
-    var assignedHost = 'Idle / Offline';
-
-    for (var i = 0; i < target.endpoints.length; i++) {
-      var ep = target.endpoints[i];
-      var resp = null;
-      for (var attempt = 0; attempt < 2; attempt++) {
-        try {
-          resp = UrlFetchApp.fetch(ep.url + '/discovery/status', {
-            headers: {
-              'Authorization': 'Bearer ' + token
-            },
-            muteHttpExceptions: true
-          });
-          if (resp && resp.getResponseCode() === 200) {
-            break;
-          }
-        } catch (e) {
-          if (attempt === 0) Utilities.sleep(500);
-        }
-      }
-
-      try {
-        if (resp && resp.getResponseCode() === 200) {
-          var data = JSON.parse(resp.getContentText());
-
-          if (deviceMetrics[ep.host]) {
-            deviceMetrics[ep.host].isOnline = true;
-            if (data.cpu_percent !== undefined) deviceMetrics[ep.host].cpuUsage = data.cpu_percent;
-            if (data.memory_percent !== undefined) deviceMetrics[ep.host].ramUsage = data.memory_percent;
-            if (data.device_active_sheets !== undefined) deviceMetrics[ep.host].activeSheets = data.device_active_sheets;
-            if (data.device_health) deviceMetrics[ep.host].health = data.device_health;
-            if (data.active_tc_keys !== undefined) deviceMetrics[ep.host].activeTcKeys = Math.max(deviceMetrics[ep.host].activeTcKeys, data.active_tc_keys);
-            if (data.active_nim_keys !== undefined) {
-              var devNim = data.total_nim_keys || data.active_nim_keys || 40;
-              deviceMetrics[ep.host].activeNimKeys = Math.max(deviceMetrics[ep.host].activeNimKeys, devNim);
-            }
-          }
-
-          if (data.active || data.status === 'running') {
-            bestData = data;
-            assignedHost = ep.host;
-            break;
-          } else if (!bestData) {
-            bestData = data;
-            assignedHost = ep.host + (data.progress_current > 0 ? ' (Idle)' : ' (Ready)');
-          } else if (data.progress_current > (bestData.progress_current || 0)) {
-            bestData = data;
-            assignedHost = ep.host + ' (Idle)';
-          }
-        }
-      } catch (e) {}
-    }
-
-    var rawStatus = (bestData && bestData.status) || 'offline';
-    var isActive = Boolean(bestData && (bestData.active === true || bestData.status === 'running'));
-    var statusDisplay = (!bestData) ? '🔴 OFFLINE' : (
-      isActive ? '🟢 RUNNING' : (
-        (rawStatus === 'succeeded' || (bestData && bestData.phase === 'Completed') || (tot > 0 && completedCount >= tot)) ? '✅ COMPLETED' : (
-          rawStatus === 'stopped' ? '⏹️ STOPPED' : '⏸️ IDLE'
-        )
-      )
-    );
-    var rawStage = (bestData && bestData.stage_details) ? String(bestData.stage_details) : '';
-
-    var stageCompleted = 0;
-    var mComp = rawStage.match(/(?:(\d+)\/\d+\s+fully completed|(\d+)\s+already completed)/i);
-    if (mComp) stageCompleted = parseInt(mComp[1] || mComp[2], 10);
-
-    var tot = (bestData && bestData.progress_total > 0) ? bestData.progress_total : 0;
-    var succ = (bestData && bestData.progress_success !== undefined) ? bestData.progress_success : 0;
-    var fail = (bestData && bestData.progress_fail !== undefined) ? bestData.progress_fail : 0;
-
-    var scrapedCount = (bestData && bestData.scraped_count !== undefined) 
-      ? bestData.scraped_count 
-      : ((bestData && bestData.progress_success !== undefined) ? bestData.progress_success : 0);
-
-    var tcSuccessCount = (bestData && bestData.tc_success !== undefined)
-      ? bestData.tc_success
-      : ((bestData && bestData.progress_success !== undefined && bestData.progress_success !== bestData.scraped_count) ? bestData.progress_success : scrapedCount);
-
-    var nimCount = (bestData && bestData.nim_count !== undefined) ? bestData.nim_count : 0;
-    var ifCount = (bestData && bestData.gemini_count !== undefined) ? bestData.gemini_count : 0;
-    var feedCount = (bestData && bestData.pf_completed !== undefined) ? bestData.pf_completed : ifCount;
-    var tracxnCount = (bestData && bestData.tracxn_count !== undefined && bestData.tracxn_count > 0)
-      ? bestData.tracxn_count
-      : ((bestData && bestData.progress_current !== undefined) ? bestData.progress_current : stageCompleted);
-
-    var isCsvOnlyMode = (bestData && bestData.csv_only_mode === true);
-    var needsDynamicAudit = (!bestData && target.sheetId);
-    
-    var tcResolved = scrapedCount;
-    var tcSuccess = tcSuccessCount;
-    var nimSummaryResolved = nimCount;
-    var nimSummarySuccess = nimCount;
-    var nimIfResolved = ifCount;
-    var nimFeedResolved = feedCount;
-    var tracxnResolved = tracxnCount;
-    var dynAudit = null;
-
-    if (needsDynamicAudit && target.sheetId) {
-      dynAudit = auditSheetDynamically(target.sheetId);
-      if (dynAudit) {
-        tot = dynAudit.total;
-        tcResolved = dynAudit.tcResolved;
-        tcSuccess = dynAudit.tcSuccess;
-        nimSummaryResolved = dynAudit.nimSummaryResolved;
-        nimSummarySuccess = dynAudit.nimSummarySuccess;
-        nimIfResolved = dynAudit.nimIfResolved;
-        nimFeedResolved = dynAudit.nimFeedResolved;
-        tracxnResolved = dynAudit.tracxnResolved;
-      }
-    }
-
-    // Cascading waterfall constraints: Tracxn <= (Feed || IF) <= Summary <= TC <= Total
-    if (nimSummarySuccess > 0) {
-      nimIfResolved = Math.min(nimIfResolved, nimSummarySuccess);
-      if (nimFeedResolved > 0) {
-        nimFeedResolved = Math.min(nimFeedResolved, nimIfResolved);
-        tracxnResolved = Math.min(tracxnResolved, nimFeedResolved);
-      } else {
-        tracxnResolved = Math.min(tracxnResolved, nimIfResolved);
-      }
-    }
-
-    var tcDen = tot;
-    var nimSummaryDen = tcSuccess;
-    var nimIfDen = nimSummarySuccess;
-    var nimFeedDen = nimIfResolved;
-    var tracxnDen = (nimFeedResolved > 0) ? nimFeedResolved : (nimIfResolved > 0 ? nimIfResolved : tot);
-
-    var completedCount = (dynAudit && dynAudit.fullyCompleted !== undefined) ? dynAudit.fullyCompleted : tracxnResolved;
-    var eligibleCompletedCount = (dynAudit && dynAudit.eligibleCompleted !== undefined)
-      ? dynAudit.eligibleCompleted
-      : ((bestData && bestData.eligible_completed !== undefined && bestData.eligible_completed !== null) ? bestData.eligible_completed : 0);
-    var pct = tot > 0 ? (completedCount / tot) : 0;
-    pct = Math.min(pct, 1.0);
-
-    if (isActive || rawStatus === 'running') {
-      activePipelines++;
-      var sheetWorkers = (bestData && bestData.active_workers) ? bestData.active_workers : 61;
-      totalWorkersActive += sheetWorkers;
-      if (deviceMetrics[assignedHost]) {
-        deviceMetrics[assignedHost].runningSheets.push(target.shortName);
-        deviceMetrics[assignedHost].activeWorkers += sheetWorkers;
-      }
-    }
-
-    if (bestData && bestData.active_tc_keys) maxActiveTcKeys = Math.max(maxActiveTcKeys, bestData.active_tc_keys);
-    maxActiveNimKeys = 10; // Desktop-9048 is allocated 10 dedicated keys
-
-    totalCurrent += completedCount;
-    totalMax += tot;
-    totalSuccess += succ;
-    totalFail += fail;
-    totalNimTcResolved += tcResolved;
-    totalNimTcSuccess += tcSuccess;
-    totalNimSummaryResolved += nimSummaryResolved;
-    totalNimSummarySuccess += nimSummarySuccess;
-    totalNimIfResolved += nimIfResolved;
-    totalNimFeedResolved += nimFeedResolved;
-    totalNimTracxnResolved += tracxnResolved;
-    totalEligibleCompleted += eligibleCompletedCount;
-
-    var tcStr = Utilities.formatString('%s / %s', tcResolved.toLocaleString(), tcDen.toLocaleString());
-    var nimSumStr = Utilities.formatString('%s / %s', nimSummaryResolved.toLocaleString(), nimSummaryDen.toLocaleString());
-    var nimIfStr = Utilities.formatString('%s / %s', nimIfResolved.toLocaleString(), nimIfDen.toLocaleString());
-    var nimFeedStr = Utilities.formatString('%s / %s', nimFeedResolved.toLocaleString(), nimFeedDen.toLocaleString());
-    var tracxnStr = Utilities.formatString('%s / %s', tracxnResolved.toLocaleString(), tracxnDen.toLocaleString());
-
-    sheetRows.push({
-      name: target.name,
-      sheetUrl: target.sheetUrl,
-      hyperlinkFormula: '=HYPERLINK("' + target.sheetUrl + '", "' + target.name + '")',
-      host: assignedHost,
-      status: statusDisplay,
-      current: completedCount,
-      total: tot,
-      pct: pct,
-      tc: tcStr,
-      nimSummary: nimSumStr,
-      nimIf: nimIfStr,
-      nimFeed: nimFeedStr,
-      tracxn: tracxnStr
-    });
-  });
-
-  var overallFleetPct = totalMax > 0 ? (totalCurrent / totalMax) : 0;
-
-  // Header Banner (Rows 1-2, Columns A-K)
-  sheet.getRange('A1:K1').merge();
-  sheet.getRange('A1').setValue('🚀 DISCOVERY ENGINE — NIM TESTING FLEET (END-TO-END NIM INFERENCE)')
-    .setBackground('#0F172A')
-    .setFontColor('#FFFFFF')
-    .setFontFamily('Arial')
-    .setFontSize(14)
-    .setFontWeight('bold')
-    .setHorizontalAlignment('center')
-    .setVerticalAlignment('middle');
-  sheet.setRowHeight(1, 40);
-
-  sheet.getRange('A2:K2').merge();
-  sheet.getRange('A2').setValue('Last Synced: ' + timestampStr + ' (Auto Refreshed Every 15Min)  |  Fleet State: ' + activePipelines + '/1 Pipeline Active  |  Dedicated 10 NIM Keys (Zero Collision)')
-    .setBackground('#1E293B')
-    .setFontColor('#94A3B8')
-    .setFontFamily('Arial')
-    .setFontSize(10)
-    .setHorizontalAlignment('center')
-    .setVerticalAlignment('middle');
-  sheet.setRowHeight(2, 24);
-
-  // Top KPI Metric Cards (Rows 4-5 across 11 Columns A-K)
-  sheet.setRowHeight(3, 10);
-  var kpiCards = [
-    {
-      rangeTitle: 'A4:B4',
-      rangeVal: 'A5:B5',
-      title: 'NIM FLEET DOMAINS PROCESSED',
-      val: Utilities.formatString('%s / %s (%s%%)', totalCurrent.toLocaleString(), totalMax.toLocaleString(), (overallFleetPct * 100).toFixed(1)),
-      bg: '#F8FAFC'
-    },
-    {
-      rangeTitle: 'C4:D4',
-      rangeVal: 'C5:D5',
-      title: 'ACTIVE PIPELINES',
-      val: activePipelines + ' / 1 Running',
-      bg: activePipelines > 0 ? '#F0FDF4' : '#F8FAFC'
-    },
-    {
-      rangeTitle: 'E4:F4',
-      rangeVal: 'E5:F5',
-      title: 'WORKERS RUNNING IN PHASES',
-      val: totalWorkersActive + ' Active Workers',
-      bg: '#F8FAFC'
-    },
-    {
-      rangeTitle: 'G4:H4',
-      rangeVal: 'G5:H5',
-      title: 'ACTIVE TRACXN KEYS',
-      val: maxActiveTcKeys + ' / 16 Active',
-      bg: '#EFF6FF'
-    },
-    {
-      rangeTitle: 'I4:K4',
-      rangeVal: 'I5:K5',
-      title: 'ACTIVE NIM KEYS',
-      val: '10 Dedicated Keys (4 Sum / 3 IF / 3 Feed)',
-      bg: '#EFF6FF'
-    }
-  ];
-
-  kpiCards.forEach(function(card) {
-    sheet.getRange(card.rangeTitle).merge().setValue(card.title)
-      .setBackground('#E2E8F0')
+    sheet.getRange(rowNum, 1, 1, 11).setValues([rowValsLeft])
+      .setBackground('#FFFFFF')
+      .setFontFamily('Arial')
+      .setFontSize(10)
+      .setHorizontalAlignment('center')
+      .setVerticalAlignment('middle');
+    sheet.getRange(rowNum, 12, 1, 8).merge().setValue(d.networkRoute)
+      .setBackground('#FFFFFF')
       .setFontColor('#475569')
       .setFontFamily('Arial')
-      .setFontSize(9)
-      .setFontWeight('bold')
+      .setFontSize(10)
       .setHorizontalAlignment('center')
-      .setVerticalAlignment('middle')
-      .setBorder(true, true, true, true, true, true, '#CBD5E1', SpreadsheetApp.BorderStyle.SOLID);
+      .setVerticalAlignment('middle');
 
-    sheet.getRange(card.rangeVal).merge().setValue(card.val)
-      .setBackground(card.bg)
+    var activeIeCellVal = (dIdx === 0) ? mgrLabel : (dIdx === 1 ? ieLabel : '');
+    sheet.getRange(rowNum, 20).setValue(activeIeCellVal)
+      .setBackground('#F8FAFC')
       .setFontColor('#0F172A')
       .setFontFamily('Arial')
-      .setFontSize(11)
       .setFontWeight('bold')
+      .setFontSize(10)
       .setHorizontalAlignment('center')
-      .setVerticalAlignment('middle')
-      .setBorder(true, true, true, true, true, true, '#CBD5E1', SpreadsheetApp.BorderStyle.SOLID);
-  });
+      .setVerticalAlignment('middle');
 
-  sheet.setRowHeight(4, 20);
-  sheet.setRowHeight(5, 32);
-  sheet.setRowHeight(6, 14);
+    sheet.getRange(rowNum, 6, 1, 2).setNumberFormat('0.0%');
+    sheet.setRowHeight(rowNum, 30);
 
-  // TABLE 1: NIM Fleet Engine Status (Rows 7-10, Columns A-K)
-  sheet.getRange('A7:K7').merge().setValue('📊 TABLE 1: NIM Fleet Engine Status (5-Stage NIM Pipeline Progress)')
-    .setBackground('#1E293B')
-    .setFontColor('#F8FAFC')
-    .setFontFamily('Arial')
-    .setFontSize(11)
-    .setFontWeight('bold')
-    .setHorizontalAlignment('center')
-    .setVerticalAlignment('middle');
-  sheet.setRowHeight(7, 28);
-
-  // Exact 11 Columns per user instruction:
-  // "Tech Crawler" "NIM Summary" "NIM Industry" "NIM Feed" "Tracxn Movements"
-  var engineHeaders = [
-    'Sheet Pipeline',
-    'Assigned Desktop',
-    'Status',
-    'Completed',
-    'Total Rows',
-    'Progress %',
-    'Tech Crawler',
-    'NIM Summary',
-    'NIM Industry',
-    'NIM Feed',
-    'Tracxn Movements'
-  ];
-
-  sheet.getRange(8, 1, 1, engineHeaders.length).setValues([engineHeaders])
-    .setBackground('#334155')
-    .setFontColor('#FFFFFF')
-    .setFontFamily('Arial')
-    .setFontWeight('bold')
-    .setFontSize(10)
-    .setHorizontalAlignment('center')
-    .setVerticalAlignment('middle');
-  sheet.setRowHeight(8, 28);
-
-  var engineRowValues = [];
-  sheetRows.forEach(function(r) {
-    engineRowValues.push([
-      r.hyperlinkFormula,
-      r.host,
-      r.status,
-      r.current,
-      r.total,
-      r.pct,
-      r.tc,
-      r.nimSummary,
-      r.nimIf,
-      r.nimFeed,
-      r.tracxn
-    ]);
-  });
-
-  var engineDataRange = sheet.getRange(9, 1, engineRowValues.length, engineHeaders.length);
-  engineDataRange.setValues(engineRowValues)
-    .setFontFamily('Arial')
-    .setFontSize(10)
-    .setHorizontalAlignment('center')
-    .setVerticalAlignment('middle');
-
-  sheet.getRange(9, 4, engineRowValues.length, 2).setNumberFormat('#,##0').setHorizontalAlignment('center');
-  sheet.getRange(9, 6, engineRowValues.length, 1).setNumberFormat('0.0%').setHorizontalAlignment('center');
-
-  for (var r = 0; r < engineRowValues.length; r++) {
-    var rowIdx = 9 + r;
-    var rowBg = (r % 2 === 0) ? '#FFFFFF' : '#F8FAFC';
-    sheet.getRange(rowIdx, 1, 1, engineHeaders.length).setBackground(rowBg);
-    sheet.setRowHeight(rowIdx, 36);
-
-    var statusCell = sheet.getRange(rowIdx, 3);
-    var stVal = engineRowValues[r][2];
-    if (stVal.indexOf('RUNNING') !== -1) {
-      statusCell.setBackground('#DCFCE7').setFontColor('#166534').setFontWeight('bold').setHorizontalAlignment('center');
-    } else if (stVal.indexOf('COMPLETED') !== -1) {
-      statusCell.setBackground('#DBEAFE').setFontColor('#1E40AF').setFontWeight('bold').setHorizontalAlignment('center');
-    } else if (stVal.indexOf('STOPPED') !== -1) {
-      statusCell.setBackground('#FEF3C7').setFontColor('#92400E').setFontWeight('bold').setHorizontalAlignment('center');
+    if (d.isOnline) {
+      sheet.getRange(rowNum, 2).setBackground('#DCFCE7').setFontColor('#166534').setFontWeight('bold');
     } else {
-      statusCell.setBackground('#F1F5F9').setFontColor('#475569').setFontWeight('bold').setHorizontalAlignment('center');
+      sheet.getRange(rowNum, 2).setBackground('#FEE2E2').setFontColor('#991B1B').setFontWeight('bold');
     }
   }
 
-  // NIM Fleet Total Row (Row 10)
-  var engineTotalIdx = 9 + engineRowValues.length;
-  var totalCompletedVal = totalCurrent;
-  var totalTracxnDen = (totalNimFeedResolved > 0) ? totalNimFeedResolved : (totalNimIfResolved > 0 ? totalNimIfResolved : totalMax);
-  var fleetTotalRow = [
-    'TOTAL NIM FLEET',
-    'Desktop-9048',
-    activePipelines + '/1 RUNNING',
-    totalCompletedVal,
-    totalMax,
-    overallFleetPct,
-    Utilities.formatString('%s / %s', totalNimTcResolved.toLocaleString(), totalMax.toLocaleString()),
-    Utilities.formatString('%s / %s', totalNimSummaryResolved.toLocaleString(), totalNimTcSuccess.toLocaleString()),
-    Utilities.formatString('%s / %s', totalNimIfResolved.toLocaleString(), totalNimSummarySuccess.toLocaleString()),
-    Utilities.formatString('%s / %s', totalNimFeedResolved.toLocaleString(), totalNimIfResolved.toLocaleString()),
-    Utilities.formatString('%s / %s', totalNimTracxnResolved.toLocaleString(), totalTracxnDen.toLocaleString())
-  ];
-
-  sheet.getRange(engineTotalIdx, 1, 1, engineHeaders.length).setValues([fleetTotalRow])
-    .setBackground('#0F172A')
-    .setFontColor('#FFFFFF')
-    .setFontFamily('Arial')
-    .setFontWeight('bold')
-    .setFontSize(10)
-    .setHorizontalAlignment('center')
-    .setVerticalAlignment('middle');
-
-  sheet.getRange(engineTotalIdx, 4, 1, 2).setNumberFormat('#,##0').setHorizontalAlignment('center');
-  sheet.getRange(engineTotalIdx, 6).setNumberFormat('0.0%').setHorizontalAlignment('center');
-  sheet.setRowHeight(engineTotalIdx, 30);
-
-  sheet.getRange(8, 1, engineRowValues.length + 2, engineHeaders.length)
-    .setBorder(true, true, true, true, true, true, '#CBD5E1', SpreadsheetApp.BorderStyle.SOLID);
-
-  // TABLE 2: NIM Device Health Report (Rows 12-16)
-  var fleetTableStart = engineTotalIdx + 2;
-  sheet.setRowHeight(fleetTableStart - 1, 14);
-
-  sheet.getRange(fleetTableStart, 1, 1, 11).merge().setValue('🖥️  TABLE 2: NIM Fleet Status (Device Health Report)')
-    .setBackground('#1E293B')
-    .setFontColor('#F8FAFC')
-    .setFontFamily('Arial')
-    .setFontSize(11)
-    .setFontWeight('bold')
-    .setHorizontalAlignment('center')
-    .setVerticalAlignment('middle');
-  sheet.setRowHeight(fleetTableStart, 28);
-
-  var fleetHeaders = [
-    'Device Name',
-    'Host Status',
-    '# Sheets Running',
-    'Assigned Sheets',
-    'Workers in Phase',
-    'CPU Usage',
-    'RAM Usage',
-    'Device Health State',
-    'Active TC Tokens',
-    'Active NIM Keys'
-  ];
-
-  // Set 10 headers; merge columns J & K for Active NIM Keys to span all 11 columns cleanly
-  sheet.getRange(fleetTableStart + 1, 1, 1, 9).setValues([fleetHeaders.slice(0, 9)])
-    .setBackground('#334155')
-    .setFontColor('#FFFFFF')
-    .setFontFamily('Arial')
-    .setFontWeight('bold')
-    .setFontSize(10)
-    .setHorizontalAlignment('center')
-    .setVerticalAlignment('middle');
-  sheet.getRange(fleetTableStart + 1, 10, 1, 2).merge().setValue('Active NIM Keys')
-    .setBackground('#334155')
-    .setFontColor('#FFFFFF')
-    .setFontFamily('Arial')
-    .setFontWeight('bold')
-    .setFontSize(10)
-    .setHorizontalAlignment('center')
-    .setVerticalAlignment('middle');
-  sheet.setRowHeight(fleetTableStart + 1, 28);
-
-  var fleetRows = [];
-  var devNames = ['Desktop-9048'];
-  var onlineDevCount = 0;
-  var sumCpu = 0;
-  var sumRam = 0;
-
-  devNames.forEach(function(dName) {
-    var d = deviceMetrics[dName];
-    if (d.isOnline) onlineDevCount++;
-    sumCpu += d.cpuUsage;
-    sumRam += d.ramUsage;
-
-    var statusText = d.isOnline ? '🟢 Online' : '🔴 Offline';
-    var sheetsRunningStr = d.activeSheets + ' / ' + d.maxSlots + ' Running';
-    var cpuVal = d.isOnline ? (d.cpuUsage / 100) : 0;
-    var ramVal = d.isOnline ? (d.ramUsage / 100) : 0;
-    var runningSheetsStr = 'NIM Fleet (CF-1)';
-    var workersCount = d.activeWorkers > 0 ? d.activeWorkers : 61;
-    var workersStr = d.isOnline ? (workersCount + ' Workers (~' + workersCount + '/sheet)') : '0 Workers';
-    var healthStr = d.isOnline ? (d.cpuUsage > 80 || d.ramUsage > 80 ? '⚠️ High Load' : '🟢 Healthy') : 'Offline';
-    var tcTokensStr = d.isOnline ? (d.activeTcKeys + ' / 3 Active Tokens') : '0 / 3 Active Tokens';
-    var nimKeysStr = '10 Dedicated Keys (4 Sum / 3 IF / 3 Feed)';
-
-    fleetRows.push([
-      dName,
-      statusText,
-      sheetsRunningStr,
-      runningSheetsStr,
-      workersStr,
-      cpuVal,
-      ramVal,
-      healthStr,
-      tcTokensStr,
-      nimKeysStr
-    ]);
-  });
-
-  sheet.getRange(fleetTableStart + 2, 1, fleetRows.length, 9).setValues([fleetRows[0].slice(0, 9)])
-    .setFontFamily('Arial')
-    .setFontSize(10)
-    .setHorizontalAlignment('center')
-    .setVerticalAlignment('middle');
-  sheet.getRange(fleetTableStart + 2, 10, 1, 2).merge().setValue(fleetRows[0][9])
-    .setFontFamily('Arial')
-    .setFontSize(10)
-    .setHorizontalAlignment('center')
-    .setVerticalAlignment('middle');
-
-  sheet.getRange(fleetTableStart + 2, 6, fleetRows.length, 2).setNumberFormat('0.0%').setHorizontalAlignment('center');
-
-  var fRowIdx = fleetTableStart + 2;
-  sheet.getRange(fRowIdx, 1, 1, 11).setBackground('#FFFFFF');
-  sheet.setRowHeight(fRowIdx, 30);
-  sheet.getRange(fRowIdx, 2).setBackground('#DCFCE7').setFontColor('#166534').setFontWeight('bold').setHorizontalAlignment('center');
-  sheet.getRange(fRowIdx, 7).setBackground('#F0FDF4').setFontColor('#166534').setFontWeight('bold').setHorizontalAlignment('center');
-
-  var fleetTotalIdx = fleetTableStart + 3;
+  // Table 2 Total Row
+  var t2TotalRow = t2HeaderRow + 1 + cfg.devices.length;
   var avgCpu = (onlineDevCount > 0) ? (sumCpu / onlineDevCount / 100) : 0;
   var avgRam = (onlineDevCount > 0) ? (sumRam / onlineDevCount / 100) : 0;
-  var fleetOverallHealth = (onlineDevCount === devNames.length) ? '🟢 Optimal Load' : '🔴 Offline';
+  var fleetOverallHealth = (onlineDevCount === cfg.devices.length) ? '🟢 Optimal Load' : (onlineDevCount > 0 ? '⚠️ Degraded' : '🔴 Offline');
+  var runningNames = sheetRows.filter(function(r) { return r.status.indexOf('RUNNING') !== -1; }).map(function(r) { return r.name; }).join(', ');
 
-  var fleetSummaryRow = [
-    'TOTAL NIM TESTING FLEET',
-    '🟢 ' + onlineDevCount + '/' + devNames.length + ' Online',
-    activePipelines + ' / 1 Running',
-    (activePipelines > 0 ? 'NIM Fleet Active' : 'All Idle'),
+  var t2SummaryLeft = [
+    cfg.fleetSummaryLabel,
+    (onlineDevCount > 0 ? '🟢 ' : '🔴 ') + onlineDevCount + '/' + cfg.devices.length + ' Online',
+    activePipelines + ' / ' + cfg.targets.length + ' Running',
+    runningNames || 'All Idle',
     totalWorkersActive + ' Total Workers',
     avgCpu,
     avgRam,
     fleetOverallHealth,
-    maxActiveTcKeys + ' / 3 Active Tokens'
+    maxActiveTcKeys + ' / ' + cfg.keys.totalTracxnTokens + ' Active',
+    maxActiveNimKeys + ' / ' + cfg.keys.totalNimKeys + ' Active',
+    maxActiveGeminiKeys + ' / ' + cfg.keys.totalGeminiKeys + ' Active'
   ];
 
-  sheet.getRange(fleetTotalIdx, 1, 1, 9).setValues([fleetSummaryRow])
+  sheet.getRange(t2TotalRow, 1, 1, 11).setValues([t2SummaryLeft])
     .setBackground('#0F172A')
     .setFontColor('#FFFFFF')
     .setFontFamily('Arial')
@@ -1558,7 +1217,20 @@ function renderTestingFleetDashboard(ss, timestampStr, token) {
     .setFontSize(10)
     .setHorizontalAlignment('center')
     .setVerticalAlignment('middle');
-  sheet.getRange(fleetTotalIdx, 10, 1, 2).merge().setValue('40 Dedicated Keys (3-Way Split)')
+  sheet.getRange(t2TotalRow, 12, 1, 8).merge().setValue('Cloudflare Zero Trust Tunnel')
+    .setBackground('#0F172A')
+    .setFontColor('#94A3B8')
+    .setFontFamily('Arial')
+    .setFontWeight('bold')
+    .setFontSize(10)
+    .setHorizontalAlignment('center')
+    .setVerticalAlignment('middle');
+
+  var t2SummaryIe = (cfg.devices.length === 1) ? ieLabel : (
+    (rosterCounts.activeManagers + rosterCounts.activeIes) + '/' +
+    (rosterCounts.totalManagers + rosterCounts.totalIes) + ' Active'
+  );
+  sheet.getRange(t2TotalRow, 20).setValue(t2SummaryIe)
     .setBackground('#0F172A')
     .setFontColor('#FFFFFF')
     .setFontFamily('Arial')
@@ -1567,23 +1239,27 @@ function renderTestingFleetDashboard(ss, timestampStr, token) {
     .setHorizontalAlignment('center')
     .setVerticalAlignment('middle');
 
-  sheet.getRange(fleetTotalIdx, 6, 1, 2).setNumberFormat('0.0%').setHorizontalAlignment('center');
-  sheet.setRowHeight(fleetTotalIdx, 30);
+  sheet.getRange(t2TotalRow, 6, 1, 2).setNumberFormat('0.0%');
+  sheet.setRowHeight(t2TotalRow, 30);
 
-  sheet.getRange(fleetTableStart + 1, 1, 3, 11)
+  sheet.getRange(t2HeaderRow, 1, cfg.devices.length + 2, TOTAL_COLS)
     .setBorder(true, true, true, true, true, true, '#CBD5E1', SpreadsheetApp.BorderStyle.SOLID);
 
-  // Exact 11 Column Widths for Testing Fleet
-  var colWidths = [230, 135, 155, 140, 130, 95, 130, 130, 130, 130, 150];
+  // Clean 20 Column Widths
+  var colWidths = [
+    220, 145, 130, 105, 105, 95, 125, 120, 125, 125,
+    125, 120, 85, 85, 95, 95, 105, 85, 85, 125
+  ];
   for (var c = 0; c < colWidths.length; c++) {
     sheet.setColumnWidth(c + 1, colWidths[c]);
   }
 
-  if (sheet.getMaxRows() > 19) {
-    sheet.deleteRows(20, sheet.getMaxRows() - 19);
+  // Trim excess rows & columns so each tab fits crisply
+  if (sheet.getMaxRows() > t2TotalRow) {
+    sheet.deleteRows(t2TotalRow + 1, sheet.getMaxRows() - t2TotalRow);
   }
-  if (sheet.getMaxColumns() > 11) {
-    sheet.deleteColumns(12, sheet.getMaxColumns() - 11);
+  if (sheet.getMaxColumns() > TOTAL_COLS) {
+    sheet.deleteColumns(TOTAL_COLS + 1, sheet.getMaxColumns() - TOTAL_COLS);
   }
 }
 
@@ -1596,35 +1272,31 @@ function onOpen() {
   var ss = null;
   try {
     ss = SpreadsheetApp.getActiveSpreadsheet();
-    if (ss) enforceExactFourSheets(ss);
+    if (ss) enforceExactThreeSheets(ss);
   } catch (e) {}
 
   var ui = SpreadsheetApp.getUi();
-  ui.createMenu('⚡ Discovery Fleet')
-    .addItem('📊 Update Fleet Dashboards (Production & Testing)', 'updateFleetDashboards')
-    .addItem('📊 Refresh Status (Alias)', 'updateStatusSheet')
+  ui.createMenu('⚡ Processing Team Fleet')
+    .addItem('📊 Update Fleet Dashboards (FWD & OR)', 'updateFleetDashboards')
     .addSeparator()
-    .addItem('▶️ Resume Sheet 1 (CF-1)', 'resumeSheet1')
-    .addItem('▶️ Resume Sheet 2 (CF-2)', 'resumeSheet2')
-    .addItem('▶️ Resume Sheet 3 (CF-3)', 'resumeSheet3')
-    .addItem('▶️ Resume Sheet 4 (Filter-V2)', 'resumeSheet4')
-    .addItem('▶️ Resume NIM Fleet (Desktop-9048)', 'resumeNimFleet')
-    .addItem('🚀 Resume All Sheets (Main Fleet)', 'resumeAllSheets')
+    .addItem('▶️ Resume FWD Engine 1', 'resumeSheet1')
+    .addItem('▶️ Resume FWD Engine 2', 'resumeSheet2')
+    .addItem('▶️ Resume FWD Engine 3', 'resumeSheet3')
+    .addItem('▶️ Resume FWD Engine 4', 'resumeSheet4')
+    .addItem('▶️ Resume OR Engine (Desktop-9493)', 'resumeOrEngine')
+    .addItem('🚀 Resume All FWD Sheets', 'resumeAllSheets')
     .addSeparator()
-    .addItem('⏹️ Stop Sheet 1 (CF-1)', 'stopSheet1')
-    .addItem('⏹️ Stop Sheet 2 (CF-2)', 'stopSheet2')
-    .addItem('⏹️ Stop Sheet 3 (CF-3)', 'stopSheet3')
-    .addItem('⏹️ Stop Sheet 4 (Filter-V2)', 'stopSheet4')
-    .addItem('⏹️ Stop NIM Fleet (Desktop-9048)', 'stopNimFleet')
-    .addItem('🛑 Stop All Sheets (Main Fleet)', 'stopAllSheets')
+    .addItem('⏹️ Stop FWD Engine 1', 'stopSheet1')
+    .addItem('⏹️ Stop FWD Engine 2', 'stopSheet2')
+    .addItem('⏹️ Stop FWD Engine 3', 'stopSheet3')
+    .addItem('⏹️ Stop FWD Engine 4', 'stopSheet4')
+    .addItem('⏹️ Stop OR Engine (Desktop-9493)', 'stopOrEngine')
+    .addItem('🛑 Stop All FWD Sheets', 'stopAllSheets')
     .addSeparator()
-    .addItem("🌐 Launch Tomorrow's Pre-Crawl (All 4 Sheets In Parallel)", 'launchFleetAdvancePreCrawlUi')
+    .addItem("🌐 Launch Tomorrow's Pre-Crawl (FWD Fleet)", 'launchFleetAdvancePreCrawlUi')
     .addToUi();
 }
 
-/**
- * Resume signal dispatcher for Main Fleet sheets (Sheets 1–4).
- */
 function sendResumeSignal(sheetNum, isBatch) {
   var target = null;
   for (var i = 0; i < STATUS_CONFIG.TARGET_SHEETS.length; i++) {
@@ -1633,103 +1305,44 @@ function sendResumeSignal(sheetNum, isBatch) {
       break;
     }
   }
-
-  if (!target) {
-    Logger.log('Target sheet ' + sheetNum + ' not found in configuration.');
-    return false;
-  }
+  if (!target) return false;
 
   var token = STATUS_CONFIG.AUTH_TOKEN;
   var ss = null;
   try { ss = SpreadsheetApp.getActiveSpreadsheet(); } catch (e) {}
 
-  for (var j = 0; j < target.endpoints.length; j++) {
-    var epCheck = target.endpoints[j];
-    try {
-      var checkResp = UrlFetchApp.fetch(epCheck.url + '/discovery/status', {
-        headers: {
-          'Authorization': 'Bearer ' + token
-        },
-        muteHttpExceptions: true
-      });
-      if (checkResp.getResponseCode() === 200) {
-        var statusData = JSON.parse(checkResp.getContentText());
-        if (statusData.active || statusData.status === 'running') {
-          if (!isBatch && ss) {
-            ss.toast('ℹ️ ' + target.name + ' is already running on ' + epCheck.host, 'Discovery Fleet', 5);
-          }
-          return true;
-        }
-      }
-    } catch (e) {}
-  }
-
   var dispatched = false;
   var lastError = '';
-
   for (var k = 0; k < target.endpoints.length; k++) {
     var ep = target.endpoints[k];
     try {
-      var payload = JSON.stringify({
-        start_row: 3,
-        mode: 'full',
-        sheet_id: target.sheetId
-      });
-
       var res = UrlFetchApp.fetch(ep.url + '/discovery/start', {
         method: 'post',
         contentType: 'application/json',
-        headers: {
-          'Authorization': 'Bearer ' + token
-        },
-        payload: payload,
+        headers: buildAuthHeaders_(token),
+        payload: JSON.stringify({ start_row: 3, mode: 'full', sheet_id: target.sheetId }),
         muteHttpExceptions: true
       });
-
-      var code = res.getResponseCode();
-      var bodyText = res.getContentText();
-      
-      if (code === 200) {
-        var resJson = {};
-        try { resJson = JSON.parse(bodyText); } catch(ex) {}
-        
-        if (resJson.status === 'accepted' || resJson.status === 'ok') {
-          dispatched = true;
-          if (!isBatch && ss) {
-            ss.toast('✅ Resumed ' + target.name + ' on ' + ep.host, 'Discovery Fleet', 5);
-          }
-          break;
-        } else if (resJson.status === 'busy') {
-          lastError = ep.host + ' is at maximum device capacity (2/2 sheets).';
-          continue;
-        } else {
-          lastError = resJson.message || bodyText;
-        }
-      } else {
-        lastError = 'HTTP ' + code + ': ' + bodyText;
+      if (res.getResponseCode() === 200) {
+        dispatched = true;
+        if (!isBatch && ss) ss.toast('✅ Resumed ' + target.name + ' on ' + ep.host, 'Processing Team Fleet', 5);
+        break;
       }
+      lastError = 'HTTP ' + res.getResponseCode() + ': ' + res.getContentText();
     } catch (err) {
       lastError = err.message || err.toString();
     }
   }
-
-  if (!dispatched) {
-    if (!isBatch && ss) {
-      ss.toast('⚠️ Could not resume ' + target.name + ': ' + lastError, 'Discovery Fleet', 6);
-    }
-    return false;
+  if (!dispatched && !isBatch && ss) {
+    ss.toast('⚠️ Could not resume ' + target.name + ': ' + lastError, 'Processing Team Fleet', 6);
   }
-
   if (!isBatch) {
     Utilities.sleep(1000);
-    updateStatusSheet();
+    updateFleetDashboards();
   }
-  return true;
+  return dispatched;
 }
 
-/**
- * Stop signal dispatcher for Main Fleet sheets (Sheets 1–4).
- */
 function sendStopSignal(sheetNum, isBatch) {
   var target = null;
   for (var i = 0; i < STATUS_CONFIG.TARGET_SHEETS.length; i++) {
@@ -1738,11 +1351,7 @@ function sendStopSignal(sheetNum, isBatch) {
       break;
     }
   }
-
-  if (!target) {
-    Logger.log('Target sheet ' + sheetNum + ' not found in configuration.');
-    return false;
-  }
+  if (!target) return false;
 
   var token = STATUS_CONFIG.AUTH_TOKEN;
   var ss = null;
@@ -1754,79 +1363,65 @@ function sendStopSignal(sheetNum, isBatch) {
     try {
       var res = UrlFetchApp.fetch(ep.url + '/discovery/cancel', {
         method: 'post',
-        headers: {
-          'Authorization': 'Bearer ' + token
-        },
+        headers: buildAuthHeaders_(token),
         muteHttpExceptions: true
       });
-
       if (res.getResponseCode() === 200) {
-        var body = {};
-        try { body = JSON.parse(res.getContentText()); } catch(ex) {}
-        if (body.status === 'stopping' || body.status === 'ok') {
-          stopped = true;
-          if (!isBatch && ss) {
-            ss.toast('⏹️ Stop signal sent to ' + target.name + ' on ' + ep.host, 'Discovery Fleet', 5);
-          }
-        }
+        stopped = true;
+        if (!isBatch && ss) ss.toast('⏹️ Stop signal sent to ' + target.name + ' on ' + ep.host, 'Processing Team Fleet', 5);
       }
     } catch (e) {}
   }
-
-  if (!stopped && !isBatch && ss) {
-    ss.toast('ℹ️ ' + target.name + ' was not actively running.', 'Discovery Fleet', 4);
-  }
-
   if (!isBatch) {
     Utilities.sleep(1000);
-    updateStatusSheet();
+    updateFleetDashboards();
   }
   return stopped;
 }
 
-/**
- * Resume NIM Fleet (Desktop-9048).
- */
-function resumeNimFleet() {
-  var token = STATUS_CONFIG.AUTH_TOKEN;
+function resumeOrEngine() {
+  var target = STATUS_CONFIG.OR_TARGET_SHEETS[0];
+  var ep = target.endpoints[0];
   var ss = null;
   try { ss = SpreadsheetApp.getActiveSpreadsheet(); } catch (e) {}
   try {
-    var res = UrlFetchApp.fetch('https://9048-sheet1.rajath.world/discovery/start', {
+    UrlFetchApp.fetch(ep.url + '/discovery/start', {
       method: 'post',
       contentType: 'application/json',
-      headers: buildAuthHeaders_(token),
-      payload: JSON.stringify({ start_row: 3, mode: 'full', sheet_id: '1XT_GlvBf2BGO4cEiskpUsK2Fzc5PzB-tcRHFMubDXbk' }),
+      headers: buildAuthHeaders_(STATUS_CONFIG.AUTH_TOKEN),
+      payload: JSON.stringify({ start_row: 3, mode: 'full', sheet_id: target.sheetId }),
       muteHttpExceptions: true
     });
-    if (ss) ss.toast('✅ Resume signal sent to NIM Fleet (Desktop-9048)', 'NIM Fleet', 5);
-  } catch(e) {
-    if (ss) ss.toast('⚠️ Could not resume NIM Fleet: ' + e.message, 'NIM Fleet', 5);
+    if (ss) ss.toast('✅ Resume signal sent to OR Engine (' + ep.host + ')', 'OR Engine', 5);
+  } catch (e) {
+    if (ss) ss.toast('⚠️ Could not resume OR Engine: ' + e.message, 'OR Engine', 5);
   }
   Utilities.sleep(1000);
-  updateStatusSheet();
+  updateFleetDashboards();
 }
 
-/**
- * Stop NIM Fleet (Desktop-9048).
- */
-function stopNimFleet() {
-  var token = STATUS_CONFIG.AUTH_TOKEN;
+function stopOrEngine() {
+  var target = STATUS_CONFIG.OR_TARGET_SHEETS[0];
+  var ep = target.endpoints[0];
   var ss = null;
   try { ss = SpreadsheetApp.getActiveSpreadsheet(); } catch (e) {}
   try {
-    var res = UrlFetchApp.fetch('https://9048-sheet1.rajath.world/discovery/cancel', {
+    UrlFetchApp.fetch(ep.url + '/discovery/cancel', {
       method: 'post',
-      headers: buildAuthHeaders_(token),
+      headers: buildAuthHeaders_(STATUS_CONFIG.AUTH_TOKEN),
       muteHttpExceptions: true
     });
-    if (ss) ss.toast('⏹️ Stop signal sent to NIM Fleet (Desktop-9048)', 'NIM Fleet', 5);
-  } catch(e) {
-    if (ss) ss.toast('⚠️ Could not stop NIM Fleet: ' + e.message, 'NIM Fleet', 5);
+    if (ss) ss.toast('⏹️ Stop signal sent to OR Engine (' + ep.host + ')', 'OR Engine', 5);
+  } catch (e) {
+    if (ss) ss.toast('⚠️ Could not stop OR Engine: ' + e.message, 'OR Engine', 5);
   }
   Utilities.sleep(1000);
-  updateStatusSheet();
+  updateFleetDashboards();
 }
+
+// Legacy aliases
+function resumeNimFleet() { resumeOrEngine(); }
+function stopNimFleet() { stopOrEngine(); }
 
 function resumeSheet1() { sendResumeSignal(1, false); }
 function resumeSheet2() { sendResumeSignal(2, false); }
@@ -1834,16 +1429,9 @@ function resumeSheet3() { sendResumeSignal(3, false); }
 function resumeSheet4() { sendResumeSignal(4, false); }
 
 function resumeAllSheets() {
-  var ss = null;
-  try { ss = SpreadsheetApp.getActiveSpreadsheet(); } catch(e) {}
-  if (ss) ss.toast('🚀 Dispatching resume signals to Sheets 1, 2, 3, 4...', 'Discovery Fleet', 4);
-  
-  for (var s = 1; s <= 4; s++) {
-    sendResumeSignal(s, true);
-  }
+  for (var s = 1; s <= 4; s++) sendResumeSignal(s, true);
   Utilities.sleep(1500);
-  updateStatusSheet();
-  if (ss) ss.toast('✅ Fleet resume cycle completed.', 'Discovery Fleet', 5);
+  updateFleetDashboards();
 }
 
 function stopSheet1() { sendStopSignal(1, false); }
@@ -1852,86 +1440,38 @@ function stopSheet3() { sendStopSignal(3, false); }
 function stopSheet4() { sendStopSignal(4, false); }
 
 function stopAllSheets() {
-  var ss = null;
-  try { ss = SpreadsheetApp.getActiveSpreadsheet(); } catch(e) {}
-  if (ss) ss.toast('🛑 Dispatching stop signals to Sheets 1, 2, 3, 4...', 'Discovery Fleet', 4);
-  
-  for (var s = 1; s <= 4; s++) {
-    sendStopSignal(s, true);
-  }
+  for (var s = 1; s <= 4; s++) sendStopSignal(s, true);
   Utilities.sleep(1500);
-  updateStatusSheet();
-  if (ss) ss.toast('⏹️ Fleet stop cycle completed.', 'Discovery Fleet', 5);
+  updateFleetDashboards();
 }
 
-/**
- * Headless 11:05 PM Automated Trigger for Fleet Advance Pre-Crawl.
- * Kicks off the automated Sequential Relay across Main Fleet ONLY (Sheet 1 -> 2 -> 3 -> 4)
- * to guarantee 100% cross-sheet domain uniqueness in all edge cases.
- * Per user directive: Testing / NIM Fleet is excluded.
- */
 function triggerFleetAdvancePreCrawl() {
-  Logger.log('⏰ Starting automated 11:05 PM Sequential Fleet Advance Pre-Crawl Relay (Main Fleet ONLY)...');
-  var token = STATUS_CONFIG.AUTH_TOKEN;
+  var mainTarget = STATUS_CONFIG.TARGET_SHEETS[0];
+  var primaryUrl = mainTarget.endpoints[0].url;
   var results = [];
-
-  // Kick off Main Fleet Sequential Relay starting at Sheet 1 (CF-1)
-  // Sheet 1 automatically triggers Sheet 2 upon completion, which triggers Sheet 3, which triggers Sheet 4.
-  var mainTarget = (STATUS_CONFIG.TARGET_SHEETS && STATUS_CONFIG.TARGET_SHEETS.length > 0) ? STATUS_CONFIG.TARGET_SHEETS[0] : null;
-  if (mainTarget) {
-    var primaryUrl = mainTarget.endpoints[0].url;
-    var sheetName = mainTarget.shortName || mainTarget.name;
-    Logger.log('▶ Launching Main Fleet Sequential Relay via ' + sheetName + ' (' + primaryUrl + ')...');
-    try {
-      var resp = UrlFetchApp.fetch(primaryUrl + '/discovery/advance-precrawl', {
-        method: 'post',
-        contentType: 'application/json',
-        headers: buildAuthHeaders_(token),
-        payload: JSON.stringify({ sheet_id: mainTarget.sheetId }),
-        muteHttpExceptions: true
-      });
-      var code = resp.getResponseCode();
-      var txt = resp.getContentText();
-      Logger.log('Main Fleet Relay Initiation (' + code + '): ' + txt);
-      results.push({ sheet: 'Main Fleet Relay (Sheet 1 -> 2 -> 3 -> 4)', code: code, response: txt });
-    } catch(err) {
-      Logger.log('❌ Error initiating Main Fleet relay: ' + err.message);
-      results.push({ sheet: 'Main Fleet Relay', code: 500, error: err.message });
-    }
+  try {
+    var resp = UrlFetchApp.fetch(primaryUrl + '/discovery/advance-precrawl', {
+      method: 'post',
+      contentType: 'application/json',
+      headers: buildAuthHeaders_(STATUS_CONFIG.AUTH_TOKEN),
+      payload: JSON.stringify({ sheet_id: mainTarget.sheetId }),
+      muteHttpExceptions: true
+    });
+    results.push({ sheet: 'FWD Fleet Relay (Sheet 1 -> 2 -> 3 -> 4)', code: resp.getResponseCode(), response: resp.getContentText() });
+  } catch (err) {
+    results.push({ sheet: 'FWD Fleet Relay', code: 500, error: err.message });
   }
-
   return results;
 }
 
 function launchFleetAdvancePreCrawlUi() {
   var ui = SpreadsheetApp.getUi();
   var confirm = ui.alert(
-    '🌐 Launch Tomorrow\'s Sequential Pre-Crawl Relay',
-    'Are you sure you want to launch the advance pre-crawl for tomorrow across the Main Fleet?\n\n' +
-    '• Main Fleet executes a STRICT SEQUENTIAL RELAY (Sheet 1 -> 2 -> 3 -> 4) to ensure 100% domain uniqueness.\n' +
-    '• Each sheet reserves its budget from Production Budget Allocation and immediately excludes its domains from subsequent sheets.\n' +
-    '• Tech Crawler Job IDs are generated in the background on respective hosts.\n' +
-    '• Testing Fleet (NIM Fleet) is excluded.\n' +
-    '• Current active pipelines will NOT be disrupted.',
+    '🌐 Launch Tomorrow\'s Sequential Pre-Crawl Relay (FWD Engine)',
+    'Launch sequential pre-crawl across FWD Engine Sheets 1 -> 2 -> 3 -> 4?',
     ui.ButtonSet.YES_NO
   );
-
   if (confirm !== ui.Button.YES) return;
-
-  var ss = null;
-  try { ss = SpreadsheetApp.getActiveSpreadsheet(); } catch(e) {}
-  if (ss) ss.toast('🚀 Dispatching sequential pre-crawl relay to Desktop-5080 (Sheet 1)...', 'Pre-Crawl', 5);
-
-  try {
-    var results = triggerFleetAdvancePreCrawl();
-    var msg = 'Sequential Pre-Crawl Relay successfully dispatched:\n\n';
-    for (var i = 0; i < results.length; i++) {
-      var r = results[i];
-      msg += '• ' + r.sheet + ': HTTP ' + r.code + '\n';
-    }
-    msg += '\nSheet 1 will automatically trigger Sheet 2 upon completion, followed by Sheet 3 and Sheet 4.';
-    ui.alert('✅ Pre-Crawl Dispatched', msg, ui.ButtonSet.OK);
-  } catch (err) {
-    ui.alert('❌ Pre-Crawl Dispatch Failed', 'Error: ' + err.message, ui.ButtonSet.OK);
-  }
+  var results = triggerFleetAdvancePreCrawl();
+  ui.alert('✅ Pre-Crawl Dispatched', '• ' + results[0].sheet + ': HTTP ' + results[0].code, ui.ButtonSet.OK);
 }
