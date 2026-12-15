@@ -1,6 +1,14 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-15] Strip '-' Placeholders in CPT Write & Re-run HTTP_400/422 Rows
+Files changed:
+- common/cpt_extractor.py
+Reason:
+Added sanitization in `execute_cpt_write_api` (`common/cpt_extractor.py`) to strip `'-'` placeholders from `address`, `phone`, and `email` before sending to Tracxn's CPT write API. Cleaned and re-ran `nester.app` (`Ready to Pub`).
+Related tests:
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+
 ## [2026-12-15] Substitute XXX, YYY, ZZZ Placeholders in Feed Check Prompts
 Files changed:
 - common/pipeline_engine.py
