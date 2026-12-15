@@ -27,8 +27,8 @@ logger = logging.getLogger(__name__)
 SS_HANDOFF_SHEET_ID = os.getenv(
     "SS_HANDOFF_SHEET_ID", "1jNYPZ-A8LCEvHZGKDNOtKb_66JaYEQsbODmx0r-sgKY"
 ).strip()
-SS_HANDOFF_GID = int(os.getenv("SS_HANDOFF_GID", "1080813081"))
-SS_HANDOFF_TAB_NAME = os.getenv("SS_HANDOFF_TAB_NAME", "Other ODs").strip()
+SS_HANDOFF_GID = int(os.getenv("SS_HANDOFF_GID", "549848274"))
+SS_HANDOFF_TAB_NAME = os.getenv("SS_HANDOFF_TAB_NAME", "OR").strip()
 
 TS1_SHEET_ID = os.getenv(
     "TS1_SHEET_ID", "1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo"
@@ -609,6 +609,31 @@ async def push_published_domains_to_ss(
                                 )
                             except Exception as sd_ld_exc:
                                 logger.warning(f"SS Handoff: SD/LD sync warning for '{dom_norm}': {sd_ld_exc}")
+                        ok_assoc, tdp_assoc = await _tr_client.associate_feed_to_company(session, dp_id, feed_id)
+                        if ok_assoc and tdp_assoc:
+                            tdp_ids_by_domain[dom_norm] = tdp_assoc
+
+            # If tdpId is still missing after 3 retries, re-add Feed via theme-company-association to generate/fetch tdpId
+            still_missing = [
+                r for r in pending
+                if not _clean(r.get("tdp_id")) and not tdp_ids_by_domain.get(_norm_domain(r.get("domain", "")))
+            ]
+            if still_missing:
+                import sys as _sys
+                _pe_mod = _sys.modules.get("common.pipeline_engine")
+                _fmap = ((_pe_mod._RUN_CACHE.get("feed_mappings") or {}).get("FeedNameFunnelMap") or {}) if _pe_mod and isinstance(getattr(_pe_mod, "_RUN_CACHE", None), dict) else {}
+                from common.tracxn_client import TracxnClient
+                _tr_client = TracxnClient(token=token)
+                for r in still_missing:
+                    dom_norm = _norm_domain(r.get("domain", ""))
+                    dp_id = _clean(r.get("dp_id"))
+                    feed_id = _clean(r.get("feed_id"))
+                    if not feed_id and _fmap:
+                        fname = _clean(r.get("feed"))
+                        frow = _fmap.get(fname) or _fmap.get(fname.lower())
+                        if isinstance(frow, (list, tuple)) and len(frow) >= 4:
+                            feed_id = _clean(frow[3])
+                    if dp_id and feed_id:
                         ok_assoc, tdp_assoc = await _tr_client.associate_feed_to_company(session, dp_id, feed_id)
                         if ok_assoc and tdp_assoc:
                             tdp_ids_by_domain[dom_norm] = tdp_assoc

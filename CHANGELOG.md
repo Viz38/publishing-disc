@@ -1,6 +1,14 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-15] Default SS Handoff Tab to OR (gid=549848274)
+Files changed:
+- common/ss_handoff.py
+Reason:
+Updated `SS_HANDOFF_GID` default from `1080813081` (`Other ODs`) to `549848274` (`OR`) in `common/ss_handoff.py` so the 5-minute `sync_ss_completed_and_publish` monitor checks the `OR` tab by default.
+Related tests:
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+
 ## [2026-12-15] Re-add Feed to Generate tdpId After 3 Retries in SS Handoff
 Files changed:
 - common/ss_handoff.py
