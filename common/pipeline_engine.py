@@ -4430,11 +4430,23 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
                 if not fc_tpl:
                     break
                 ld_text = sr_ld or output_data_summery
-                fc_prompt = (
-                    fc_tpl.replace("XXXX", domain)
-                    .replace("YYYY", ld_text)
-                    .replace("ZZ", final_feed_name)
-                )
+                feed_def = ""
+                try:
+                    _fmap_def = config_feed_name_funnel_map or (_RUN_CACHE.get("feed_mappings") or {}).get("FeedNameFunnelMap") or {}
+                    _frow_def = _fmap_def.get(final_feed_name.strip()) or _fmap_def.get(final_feed_name.strip().lower())
+                    if isinstance(_frow_def, (list, tuple)) and len(_frow_def) > 7 and _frow_def[7] is not None:
+                        feed_def = str(_frow_def[7]).strip()
+                except Exception:
+                    feed_def = ""
+                _fc_subs = {
+                    "XXXX": domain or "",
+                    "XXX": domain or "",
+                    "YYYY": ld_text or "",
+                    "YYY": ld_text or "",
+                    "ZZZ": feed_def,
+                    "ZZ": final_feed_name or "",
+                }
+                fc_prompt = re.sub(r"XXXX|XXX|YYYY|YYY|ZZZ|ZZ", lambda m: _fc_subs[m.group(0)], fc_tpl)
                 fc_res = await Gemini_API_ASYNC(fc_prompt, GEMINI_TOKEN, session=session, model=fc_model, temperature=fc_temp)
                 fc_out = safe_str((fc_res or {}).get("output", "") if isinstance(fc_res, dict) else fc_res).strip()
                 fc_first = (fc_out.splitlines()[0] if fc_out else "").strip().lower()

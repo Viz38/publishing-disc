@@ -2682,11 +2682,15 @@ async def execute_cpt_write_api(
         if need_phone_fmt and fmt_phone:
             raw_phone = fmt_phone
 
+    if addr_val.strip() == "-":
+        addr_val = ""
+    if raw_phone.strip() == "-":
+        raw_phone = ""
     if raw_phone:
         raw_phone = normalize_phone_e164(raw_phone, domain=dom_norm, address=addr_val) or raw_phone
 
     tw, fb = _split_social_handles(str(cdp_data.get("social_media") or ""))
-    emails = [e.strip() for e in str(cdp_data.get("email") or "").split(",") if e.strip()]
+    emails = [e.strip() for e in str(cdp_data.get("email") or "").split(",") if e.strip() and e.strip() != "-"]
     phone_objs = _format_tracxn_phone_list(raw_phone)
     fy_val = _clean_fy(cdp_data.get("fy") or "")
     cname_val = str(cdp_data.get("company_name") or "").strip()

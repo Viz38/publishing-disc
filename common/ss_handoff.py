@@ -48,9 +48,9 @@ from common.sr_integration import (
 logger = logging.getLogger(__name__)
 
 SS_HANDOFF_SHEET_ID = os.getenv(
-    "SS_HANDOFF_SHEET_ID", "1jNYPZ-A8LCEvHZGKDNOtKb_66JaYEQsbODmx0r-sgKY"
+    "SS_HANDOFF_SHEET_ID", "1aUrcsS_xU4sImK8Alpw4lbToqApMyjEsQfHMCRsF_kY"
 ).strip()
-SS_HANDOFF_GID = int(os.getenv("SS_HANDOFF_GID", "2004192350"))
+SS_HANDOFF_GID = int(os.getenv("SS_HANDOFF_GID", "0"))
 SS_HANDOFF_TAB_NAME = os.getenv("SS_HANDOFF_TAB_NAME", "FWD").strip()
 
 TS1_SHEET_ID = os.getenv(
@@ -526,6 +526,75 @@ def extract_published_records_from_main_rows(main_rows: Iterable[List[Any]]) -> 
     return records
 
 
+async def _reassociate_missing_tdp(
+    session: aiohttp.ClientSession,
+    still_missing: List[Dict[str, str]],
+    tdp_ids_by_domain: Dict[str, str],
+    token: str = "",
+) -> None:
+    """
+    For live records still missing `tdpId` after retries, sync SD/LD, re-add the
+    Feed via `associate_feed_to_company`, and sync IF->PF movements + hashtags.
+    """
+    if not still_missing:
+        return
+    import sys as _sys
+
+    _pe_mod = _sys.modules.get("common.pipeline_engine")
+    _fmap = (
+        ((_pe_mod._RUN_CACHE.get("feed_mappings") or {}).get("FeedNameFunnelMap") or {})
+        if _pe_mod and isinstance(getattr(_pe_mod, "_RUN_CACHE", None), dict)
+        else {}
+    )
+    from common.tracxn_client import TracxnClient
+
+    _tr_client = TracxnClient(token=token)
+    for r in still_missing:
+        dom_norm = _norm_domain(r.get("domain", ""))
+        dp_id = _clean(r.get("domain_profile_id") or r.get("dp_id"))
+        feed_id = _clean(r.get("feed_id"))
+        fname = _clean(r.get("feed"))
+        if not feed_id and _fmap:
+            frow = _fmap.get(fname) or _fmap.get(fname.lower())
+            if isinstance(frow, (list, tuple)) and len(frow) >= 4:
+                feed_id = _clean(frow[3])
+        if not (dp_id and feed_id):
+            continue
+
+        sd_val = _clean(r.get("sd"))
+        ld_val = _clean(r.get("ld"))
+        if sd_val or ld_val:
+            try:
+                from common.cpt_extractor import execute_cpt_write_api
+
+                await execute_cpt_write_api(
+                    session,
+                    dom_norm,
+                    dp_id,
+                    {"sd": sd_val, "ld": ld_val},
+                    publish_eligible=False,
+                )
+            except Exception as sd_ld_exc:
+                logger.warning(f"SS Handoff: SD/LD sync warning for '{dom_norm}': {sd_ld_exc}")
+
+        ok_assoc, tdp_assoc = await _tr_client.associate_feed_to_company(session, dp_id, feed_id)
+        if ok_assoc and tdp_assoc:
+            tdp_ids_by_domain[dom_norm] = tdp_assoc
+
+        try:
+            frow_mv = _fmap.get(fname) or _fmap.get(fname.lower())
+            if isinstance(frow_mv, (list, tuple)) and len(frow_mv) > 6:
+                if_fid = _clean(frow_mv[1])
+                pf_fid = _clean(frow_mv[6])
+                if if_fid and pf_fid:
+                    await _tr_client.move_domain_funnel(
+                        session, dp_id, if_fid, None, None, pf_fid, "MOVED_OUT", "SS Handoff retry IF->PF"
+                    )
+            await _tr_client.sync_domain_hashtags(session, dp_id, [], is_published=False)
+        except Exception as mv_exc:
+            logger.warning(f"SS Handoff: Movement/hashtag sync warning for '{dom_norm}': {mv_exc}")
+
+
 async def push_published_domains_to_ss(
     published_records: List[Dict[str, str]],
     session: Optional[aiohttp.ClientSession] = None,
@@ -572,11 +641,39 @@ async def push_published_domains_to_ss(
             close_session = True
         tdp_ids_by_domain: Dict[str, str] = {}
         bm_sf_by_domain: Dict[str, Tuple[str, str]] = {}
+        curation_types: Dict[str, str] = {}
         try:
             dom_feeds = [(_clean(r.get("domain")), _clean(r.get("feed_id")), _clean(r.get("feed"))) for r in pending]
             curation_types = await fetch_tracxn_curation_types(
                 session, dom_feeds, token=token, tdp_out=tdp_ids_by_domain, bm_sf_out=bm_sf_by_domain
             )
+
+            # tdpId is required for live handoffs; retry up to 3 times then re-associate Feed
+            for attempt in range(1, 4):
+                missing_dom_feeds = [
+                    (_clean(r.get("domain")), _clean(r.get("feed_id")), _clean(r.get("feed")))
+                    for r in pending
+                    if _clean(r.get("ss_status")).lower() != "done"
+                    and not _clean(r.get("tdp_id"))
+                    and not tdp_ids_by_domain.get(_norm_domain(r.get("domain", "")))
+                ]
+                if not missing_dom_feeds:
+                    break
+                await asyncio.sleep(2 * attempt)
+                retry_ctypes = await fetch_tracxn_curation_types(
+                    session, missing_dom_feeds, token=token, tdp_out=tdp_ids_by_domain, bm_sf_out=bm_sf_by_domain
+                )
+                for k, v in retry_ctypes.items():
+                    if v and not curation_types.get(k):
+                        curation_types[k] = v
+
+            still_missing = [
+                r for r in pending
+                if _clean(r.get("ss_status")).lower() != "done"
+                and not _clean(r.get("tdp_id"))
+                and not tdp_ids_by_domain.get(_norm_domain(r.get("domain", "")))
+            ]
+            await _reassociate_missing_tdp(session, still_missing, tdp_ids_by_domain, token=token)
         finally:
             if close_session:
                 await session.close()
@@ -589,6 +686,9 @@ async def push_published_domains_to_ss(
             rec_with_meta = dict(rec)
             if not _clean(rec_with_meta.get("tdp_id")) and tdp_ids_by_domain.get(dom_norm):
                 rec_with_meta["tdp_id"] = tdp_ids_by_domain[dom_norm]
+            if _clean(rec_with_meta.get("ss_status")).lower() != "done" and not _clean(rec_with_meta.get("tdp_id")):
+                logger.warning(f"SS Handoff: Skipping '{_clean(rec.get('domain'))}' because tdpId is still empty after retries.")
+                continue
             if rec_with_meta.get("auto_bm_sf") and dom_norm in bm_sf_by_domain:
                 api_bm, api_sf = bm_sf_by_domain[dom_norm]
                 if not _clean(rec_with_meta.get("bm")) and api_bm:

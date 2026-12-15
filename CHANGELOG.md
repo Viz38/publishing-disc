@@ -1,6 +1,21 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-15] Port OR-Engine Updates & Switch SS Handoff Target to New Spreadsheet
+Files changed:
+- common/pipeline_engine.py
+- common/cpt_extractor.py
+- common/ss_handoff.py
+- Temp_Test/test_main_to_operations_migration.py
+Reason:
+1. Updated `SS_HANDOFF_SHEET_ID` (`1aUrcsS_xU4sImK8Alpw4lbToqApMyjEsQfHMCRsF_kY`) and `SS_HANDOFF_GID` (`0`) in `common/ss_handoff.py` instead of `FWD` (`gid=2004192350`).
+2. Ported `e86593b` (`XXX`/`YYY`/`ZZZ` feed-check prompt placeholder substitution alongside `XXXX`/`YYYY`/`ZZ`), `a48c9cc` (strip `'-'` placeholders from address/phone/email in `execute_cpt_write_api`), and `452f355` + `5f51689` + `c4e92c9` + `67b1ea0` (`tdpId` 3-retry lookup, `_reassociate_missing_tdp` with SD/LD sync, Feed re-association, IF->PF movement sync, and hashtag sync for live handoffs while bypassing migrated `ss_status="Done"` rows).
+Related tests:
+- Temp_Test/test_main_to_operations_migration.py
+- Temp_Test/test_operations_or_port.py
+- Temp_Test/test_operations_sr_integration.py
+- Temp_Test/test_permanent_snapshot_fix.py
+
 ## [2026-12-15] Main-to-Operations 67-Column Schema Fixes & Moderator Migration Script
 Files changed:
 - common/schema_constants.py
