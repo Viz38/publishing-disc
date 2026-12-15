@@ -409,22 +409,34 @@ def _get_status_response():
     prog = state.get("progress", {})
     curr_phase = prog.get("phase", "Running" if state["status"] in ("running", "stopping") else "Idle")
     
+    raw_tc_tokens = [t.strip() for t in os.getenv("TRACXN_API_TOKENS", "").split(",") if t.strip()]
+    if not raw_tc_tokens and getattr(settings, "Tracxn_API_Token", None):
+        raw_tc_tokens = [settings.Tracxn_API_Token]
+    total_tc_keys = len(raw_tc_tokens) if raw_tc_tokens else 3
     active_tc = prog.get("active_tc_keys", 0)
     if not active_tc and state["status"] in ("running", "stopping"):
-        raw_tokens = [t.strip() for t in os.getenv("TRACXN_API_TOKENS", "").split(",") if t.strip()]
-        if not raw_tokens and getattr(settings, "Tracxn_API_Token", None):
-            raw_tokens = [settings.Tracxn_API_Token]
-        active_tc = len(raw_tokens) if raw_tokens else 30
+        active_tc = total_tc_keys
+
+    all_gemini_keys = list(dict.fromkeys([
+        k.strip()
+        for env_name in ("GEMINI_API_KEYS", "GEMINI_API_KEY", "GEMINI_TOKEN")
+        for k in os.getenv(env_name, "").split(",")
+        if k.strip()
+    ]))
+    total_gemini_keys = len(all_gemini_keys) or 1
+    active_gemini = prog.get("active_gemini_keys", 0)
+    if not active_gemini and state["status"] in ("running", "stopping"):
+        active_gemini = total_gemini_keys
 
     all_env_nim = list(dict.fromkeys([
         k.strip()
         for env_name in ("NIM_SD_LD_API_KEYS", "NIM_IF_API_KEYS", "NIM_FEED_API_KEYS", "NIM_API_KEYS")
         for k in os.getenv(env_name, "").split(",")
         if k.strip()
-    ]))
+    ] + [os.getenv(f"NVIDIA_KEY_{i}", "").strip() for i in range(1, 31) if os.getenv(f"NVIDIA_KEY_{i}", "").strip()]))
     active_nim = prog.get("active_nim_keys", 0)
     if not active_nim and state["status"] in ("running", "stopping"):
-        active_nim = len(all_env_nim) or 8
+        active_nim = len(all_env_nim) or 20
     
     active_workers_count = prog.get("active_workers", 48 if state["status"] in ("running", "stopping") else 0)
     nim_w = prog.get("nim_workers", 16)
@@ -540,9 +552,11 @@ def _get_status_response():
         "pending_tc": prog.get("pending_tc", 0),
         "pipeline_mode": prog.get("mode", ""),
         "active_tc_keys": active_tc,
-        "total_tc_keys": prog.get("total_tc_keys", 13),
+        "total_tc_keys": total_tc_keys,
         "active_nim_keys": active_nim,
-        "total_nim_keys": len(all_env_nim) or 37,
+        "total_nim_keys": len(all_env_nim) or 20,
+        "active_gemini_keys": active_gemini,
+        "total_gemini_keys": total_gemini_keys,
         "workers_per_phase": workers_phase,
         "active_workers": active_workers_count,
         "cpu_percent": cpu_pct,

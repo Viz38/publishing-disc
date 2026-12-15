@@ -1,6 +1,15 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Expose Live Gemini, TC & Combined NIM Key Telemetry in `/discovery/status` for OR Engine Dashboard
+Files changed:
+- `Sheet1/api.py`
+Reason:
+Added `active_gemini_keys`, `total_gemini_keys`, dynamic `total_tc_keys` (from `TRACXN_API_TOKENS`), and combined `NVIDIA_KEY_1..30` + stage NIM key counts (20 keys in `.env.or`) to `/discovery/status` so the `Processing team - OR Engine` dashboard reflects accurate live key counts.
+Related tests:
+- `/Users/vishnu/Desktop/Discovery-Engine/Temp_Test/test_dashboard_20col.py` (passed)
+- `py_compile Sheet1/api.py` (passed)
+
 ## [2026-12-15] Ensure Movements & Hashtags Sync on SS Handoff Feed Re-association
 Files changed:
 - common/ss_handoff.py
