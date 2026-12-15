@@ -612,6 +612,19 @@ async def push_published_domains_to_ss(
                         ok_assoc, tdp_assoc = await _tr_client.associate_feed_to_company(session, dp_id, feed_id)
                         if ok_assoc and tdp_assoc:
                             tdp_ids_by_domain[dom_norm] = tdp_assoc
+                        # Ensure CF->IF, IF->PF movements and hashtags are also synced
+                        try:
+                            frow_mv = _fmap.get(_clean(r.get("feed"))) or _fmap.get(_clean(r.get("feed")).lower())
+                            if isinstance(frow_mv, (list, tuple)) and len(frow_mv) > 6:
+                                if_fid = _clean(frow_mv[1])
+                                pf_fid = _clean(frow_mv[6])
+                                if if_fid and pf_fid:
+                                    await _tr_client.move_domain_funnel(
+                                        session, dp_id, if_fid, None, None, pf_fid, "MOVED_OUT", "SS Handoff retry IF->PF"
+                                    )
+                            await _tr_client.sync_domain_hashtags(session, dp_id, [], is_published=False)
+                        except Exception as mv_exc:
+                            logger.warning(f"SS Handoff: Movement/hashtag sync warning for '{dom_norm}': {mv_exc}")
 
             # If tdpId is still missing after 3 retries, re-add Feed via theme-company-association to generate/fetch tdpId
             still_missing = [
@@ -637,6 +650,19 @@ async def push_published_domains_to_ss(
                         ok_assoc, tdp_assoc = await _tr_client.associate_feed_to_company(session, dp_id, feed_id)
                         if ok_assoc and tdp_assoc:
                             tdp_ids_by_domain[dom_norm] = tdp_assoc
+                        # Ensure CF->IF, IF->PF movements and hashtags are also synced
+                        try:
+                            frow_mv = _fmap.get(_clean(r.get("feed"))) or _fmap.get(_clean(r.get("feed")).lower())
+                            if isinstance(frow_mv, (list, tuple)) and len(frow_mv) > 6:
+                                if_fid = _clean(frow_mv[1])
+                                pf_fid = _clean(frow_mv[6])
+                                if if_fid and pf_fid:
+                                    await _tr_client.move_domain_funnel(
+                                        session, dp_id, if_fid, None, None, pf_fid, "MOVED_OUT", "SS Handoff retry IF->PF"
+                                    )
+                            await _tr_client.sync_domain_hashtags(session, dp_id, [], is_published=False)
+                        except Exception as mv_exc:
+                            logger.warning(f"SS Handoff: Movement/hashtag sync warning for '{dom_norm}': {mv_exc}")
         finally:
             if close_session:
                 await session.close()

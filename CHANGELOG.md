@@ -1,6 +1,14 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-15] Ensure Movements & Hashtags Sync on SS Handoff Feed Re-association
+Files changed:
+- common/ss_handoff.py
+Reason:
+Updated `push_published_domains_to_ss` in `common/ss_handoff.py` to also trigger `move_domain_funnel` (`IF->PF`) and `sync_domain_hashtags` when re-associating Feed + SD/LD after 3 failed `tdpId` retries.
+Related tests:
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+
 ## [2026-12-15] Default SS Handoff Tab to OR (gid=549848274)
 Files changed:
 - common/ss_handoff.py
