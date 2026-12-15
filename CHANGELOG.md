@@ -1,6 +1,15 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-15] Require Non-Empty tdpId with Retries in SS Handoff
+Files changed:
+- common/ss_handoff.py
+- Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+Reason:
+Updated `push_published_domains_to_ss` in `common/ss_handoff.py` to retry `fetch_tracxn_curation_types` (up to 5 attempts with backoff) for any pending domains missing `tdpId`, and to skip appending rows whose `tdpId` remains empty so `Col P` is never written blank. Also backfilled 57 empty `Col P` cells in the live SS Handoff sheet.
+Related tests:
+Temp_Test/test_escalated_reject_seq_and_ss_gate.py
+
 ## [2026-12-15] Enforce Empty/'Open' Status Filter on TS1 Cols J-L & TS2 Col I
 Files changed:
 - common/tracxn_domain_ingestor.py

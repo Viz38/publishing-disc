@@ -552,9 +552,28 @@ async def push_published_domains_to_ss(
             session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False))
             close_session = True
         tdp_ids_by_domain: Dict[str, str] = {}
+        curation_types: Dict[str, str] = {}
         try:
             dom_feeds = [(_clean(r.get("domain")), _clean(r.get("feed_id")), _clean(r.get("feed"))) for r in pending]
             curation_types = await fetch_tracxn_curation_types(session, dom_feeds, token=token, tdp_out=tdp_ids_by_domain)
+
+            # tdpId is required in Col P; retry for any pending domains still missing tdpId
+            max_tdp_attempts = 5
+            for attempt in range(1, max_tdp_attempts):
+                missing_dom_feeds = [
+                    (_clean(r.get("domain")), _clean(r.get("feed_id")), _clean(r.get("feed")))
+                    for r in pending
+                    if not _clean(r.get("tdp_id")) and not tdp_ids_by_domain.get(_norm_domain(r.get("domain", "")))
+                ]
+                if not missing_dom_feeds:
+                    break
+                await asyncio.sleep(2 * attempt)
+                retry_ctypes = await fetch_tracxn_curation_types(
+                    session, missing_dom_feeds, token=token, tdp_out=tdp_ids_by_domain
+                )
+                for k, v in retry_ctypes.items():
+                    if v and not curation_types.get(k):
+                        curation_types[k] = v
         finally:
             if close_session:
                 await session.close()
@@ -577,6 +596,9 @@ async def push_published_domains_to_ss(
             rec_with_tdp = dict(rec)
             if not _clean(rec_with_tdp.get("tdp_id")) and tdp_ids_by_domain.get(dom_norm):
                 rec_with_tdp["tdp_id"] = tdp_ids_by_domain[dom_norm]
+            if not _clean(rec_with_tdp.get("tdp_id")):
+                logger.warning(f"SS Handoff: Skipping '{dom}' because tdpId is still empty after retries.")
+                continue
             rows_to_append.append(build_ss_handoff_row(rec_with_tdp, t_meta, ctype, shared_ts))
 
         if rows_to_append:
