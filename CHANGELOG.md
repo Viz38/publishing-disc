@@ -1,6 +1,19 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Balanced FWD-1..4 Published Domains Table, Best-Record Cross-Sheet Dedup & Published Bucket Fix (`@33`)
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@33`)
+- `Temp_Test/mis_email_clasp/dashboard.html` (pushed & deployed `@33`)
+- `Temp_Test/backfill_central_mis_and_ie_history.py`
+- `Temp_Test/test_mis_and_roster_gs.cjs`
+Reason:
+1. Fixed `buildStreamOverviewSnapshot_()` starving `FWD-2`, `FWD-3`, and `FWD-4` in the HTML `Overview` Published Domains table (replaced single-bucket 55-row cap with round-robin per-sheet interleaving: up to 100/sheet = 400 rows in `CacheService` + 14/sheet in `PropertiesService`, plus live per-sheet counts in the `Overview` summary line).
+2. Fixed cross-sheet deduplication (`readAllProductionDomainRows_()` & backfill) to retain the most-progressed record (`recordProgressScore_`: `Published` > `Feed` > `SD/LD` > `Pending`) instead of the first sheet encountered, recovering `+405` published domains from `FWD-3` previously shadowed by blank `FWD-2` rows.
+3. Fixed `normalizeDomainRow_()` to always classify `Published` domains as `accepted` even when Col W retains a legacy Tech Crawler `FAILED` value prior to Waterfall recovery (`+127` published domains recovered; `16-12-2026` FWD unique published updated from `1,929` -> `2,461`).
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed, verifying cross-sheet published precedence, Waterfall-recovered published classification, and multi-sheet Published Domains interleaving)
+
 ## [2026-12-16] Fix OR Per-Date Filtering, Header-Safe Longlist Upsert & Restore Row 44/50 (`@32`)
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@32`)
