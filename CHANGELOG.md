@@ -1,6 +1,15 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Allow Parallel CDP Manual Curation Dispatch & Manager Escalation Routing via Col R
+Files changed:
+- `common/ie_router.py`
+Reason:
+1. Removed the `not _record_needs_curation(d)` gate in `dispatch_manual_curation_batches` so domains needing Company Data Points (including `Both` rows) can be dispatched to CDP IEs in parallel without waiting for Discovery curation/movements to finish first.
+2. Updated `sync_ie_clear_times` to route IE escalations (first priority) to any available capable manager (`Col C == "In"` or `Col R == "In"`), while keeping regular dispatch restricted to `Col C == "In"`.
+Related tests:
+- `Temp_Test/test_ie_router_escalations.py` (2/2 passed)
+
 ## [2026-12-16] Expose Live Gemini, TC & Combined NIM Key Telemetry in `/discovery/status` for OR Engine Dashboard
 Files changed:
 - `Sheet1/api.py`
