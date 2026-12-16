@@ -553,8 +553,7 @@ async def dispatch_manual_curation_batches(
     ]
     company_domains = [
         d for d in pending_domains
-        if not _record_needs_curation(d)
-        and _record_needs_company(d)
+        if _record_needs_company(d)
         and not _clean(d.get("existing_company_sheet"))
     ]
 

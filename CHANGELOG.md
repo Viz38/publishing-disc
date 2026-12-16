@@ -1,6 +1,16 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Allow Parallel CDP Manual Curation Without Waiting for Discovery/Company Curation
+Files changed:
+- `common/ie_router.py`
+- `common/manual_router.py`
+Reason:
+Removed the `not _record_needs_curation(d)` gate in `dispatch_manual_curation_batches()` (`common/ie_router.py`) and replaced the mutually exclusive `elif` branch in `route_manual_failures_to_ies()` (`common/manual_router.py`) so domains missing required CDP points can be assigned for CDP manual curation in parallel with Discovery/SR manual curation instead of waiting for Discovery movements/curation to finish first.
+Related tests:
+- `Temp_Test/test_parallel_cdp_manual_dispatch.py` (passed)
+- Full Operations suite (26/26 passed)
+
 ## [2026-12-16] Eliminate Railway/SS 429 Storms, Fix MOVE_INTO CF + Assign + Snooze Flow & Guard Against Camoufox Runtime Download Loops
 Files changed:
 - `common/cpt_extractor.py`

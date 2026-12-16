@@ -250,7 +250,7 @@ def route_manual_failures_to_ies(
         if team in ("Discovery - Manual", "SR - Manual") and d_low not in seen_disc_cand:
             seen_disc_cand.add(d_low)
             disc_candidates.append(padded)
-        elif team == "CPT - Manual" and d_low not in seen_cpt_cand:
+        if (team == "CPT - Manual" or (team in ("Discovery - Manual", "SR - Manual") and not _is_cdp_rule7_complete(padded))) and d_low not in seen_cpt_cand:
             seen_cpt_cand.add(d_low)
             cpt_candidates.append(padded)
 
