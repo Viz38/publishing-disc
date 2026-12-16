@@ -226,6 +226,80 @@ class TracxnClient:
         }
         return await self._send_put(session, self.SNOOZE_URL, payload, token)
 
+    async def snooze_domain_safe(
+        self,
+        session: aiohttp.ClientSession,
+        domain_profile_id: str,
+        current_funnel_id: Optional[str],
+        filter_group_id: Any,
+        filter_id: Any,
+        comments: str,
+        snooze_days: str = "30",
+        token: Optional[str] = None,
+    ) -> str:
+        """
+        Safely snoozes a domain under a single user token:
+          1. Attempts force-assign in `current_funnel_id` (or Central Funnel if empty).
+          2. If assignment fails (e.g., domain not yet in CF / needs assignment), moves the
+             domain into Central Funnel (`ensure_domain_in_central_funnel_async`, falling back
+             to `change-status` `MOVED_INTO` on CF) and force-assigns in CF.
+          3. Calls `snooze_domain` ONLY when assigned (`assign_res == "YES"`), preventing
+             HTTP 400 `Required current funnel state: '[ASSIGNED]'` storms.
+        """
+        tok = await self._acquire_token(token)
+        if not tok:
+            return "NO"
+
+        cf_fid = self.CENTRAL_FUNNEL_ID
+        src_fid = str(current_funnel_id or "").strip()
+        if not src_fid or src_fid == "-":
+            src_fid = cf_fid
+        target_fid = src_fid
+
+        assign_res = await self.force_assign_domain(
+            session, domain_profile_id, target_fid, filter_group_id, filter_id, comments, token=tok
+        )
+        if assign_res != "YES":
+            # Move into Central Funnel (via Backlog->CF or direct MOVED_INTO CF), then force-assign in CF
+            pre_cf_res = await self.ensure_domain_in_central_funnel_async(
+                session,
+                domain_profile_id,
+                current_funnel_id=(src_fid if src_fid != cf_fid else None),
+                filter_group_id=filter_group_id,
+                filter_id=filter_id,
+                comments=comments or "MOVE_INTO CF before snooze",
+                token=tok,
+            )
+            if pre_cf_res not in ("YES", "ALREADY_MOVED"):
+                await self.change_domain_status(
+                    session,
+                    domain_profile_id,
+                    cf_fid,
+                    filter_group_id,
+                    filter_id,
+                    "MOVED_INTO",
+                    comments or "MOVE_INTO CF before snooze",
+                    token=tok,
+                )
+            target_fid = cf_fid
+            assign_res = await self.force_assign_domain(
+                session, domain_profile_id, target_fid, filter_group_id, filter_id, comments, token=tok
+            )
+
+        if assign_res != "YES":
+            return "UNASSIGNABLE" if assign_res == "UNASSIGNABLE" else "NO"
+
+        return await self.snooze_domain(
+            session,
+            domain_profile_id,
+            target_fid,
+            filter_group_id,
+            filter_id,
+            comments,
+            snooze_days=str(snooze_days or "30"),
+            token=tok,
+        )
+
     async def escalate_domain(
         self,
         session: aiohttp.ClientSession,

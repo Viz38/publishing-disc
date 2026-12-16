@@ -265,6 +265,52 @@ def is_parked_domain(html: str, text: str) -> bool:
     return False
 
 
+_CAMOUFOX_DISABLED_RUNTIME = False
+_CAMOUFOX_DISABLE_LOGGED = False
+
+
+def _is_camoufox_binary_installed() -> bool:
+    """
+    Returns True only if the Camoufox/Camoucat browser binary is already extracted locally.
+    Never triggers a runtime 1.3 GB download inside production scraping workers.
+    """
+    if os.getenv("DISABLE_CAMOUFOX", "false").strip().lower() in ("true", "1", "yes"):
+        return False
+    try:
+        from camoufox import pkgman
+        if hasattr(pkgman, "camoufox_path"):
+            p = pkgman.camoufox_path(download_if_missing=False)
+            return bool(p and os.path.exists(str(p)))
+        if hasattr(pkgman, "installed_verstr"):
+            return bool(pkgman.installed_verstr())
+    except Exception:
+        return False
+    return False
+
+
+def _disable_camoufox_for_runtime(reason: str) -> None:
+    global _CAMOUFOX_DISABLED_RUNTIME, _CAMOUFOX_DISABLE_LOGGED
+    _CAMOUFOX_DISABLED_RUNTIME = True
+    if not _CAMOUFOX_DISABLE_LOGGED:
+        _CAMOUFOX_DISABLE_LOGGED = True
+        logger.warning(f"Disabling Camoufox for this process ({reason}); falling back to Playwright Chromium.")
+
+
+def _should_trip_camoufox_circuit(exc: Exception) -> bool:
+    s = str(exc or "").lower()
+    return any(
+        sig in s
+        for sig in (
+            "errno 122",
+            "disk quota exceeded",
+            "release-assets.githubusercontent.com",
+            "camoucat",
+            "not installed",
+            "download",
+        )
+    )
+
+
 class WaterfallScraper:
     """
     Progressive Multi-Tier Scraper modeled after Tracxn Scraper - Waterfall:
@@ -374,8 +420,11 @@ class WaterfallScraper:
         return None, ""
 
     async def _try_camoufox(self, url: str, timeout_sec: float = 18.0) -> Tuple[Optional[str], str]:
-        """Tier 2: Camoufox basic headless browser."""
-        if not CAMOUFOX_AVAILABLE:
+        """Tier 2: Camoufox basic headless browser (never downloads binary at runtime)."""
+        if not CAMOUFOX_AVAILABLE or _CAMOUFOX_DISABLED_RUNTIME:
+            return None, ""
+        if not _is_camoufox_binary_installed():
+            _disable_camoufox_for_runtime("browser binary not pre-installed")
             return None, ""
         try:
             async with _camoufox_semaphore:
@@ -389,7 +438,10 @@ class WaterfallScraper:
                         content = await page.content()
                         if content and content.strip():
                             return content, "Camoufox Basic"
-                except Exception:
+                except Exception as exc:
+                    if _should_trip_camoufox_circuit(exc):
+                        _disable_camoufox_for_runtime(str(exc)[:120])
+                        return None, ""
                     # Fallback to sync Camoufox in executor if async API encounters an event loop conflict
                     from camoufox.sync_api import Camoufox
                     loop = asyncio.get_running_loop()
@@ -405,13 +457,17 @@ class WaterfallScraper:
                     )
                     if content and content.strip():
                         return content, "Camoufox Basic"
-        except Exception:
-            pass
+        except Exception as exc:
+            if _should_trip_camoufox_circuit(exc):
+                _disable_camoufox_for_runtime(str(exc)[:120])
         return None, ""
 
     async def _try_camoufox_stealth(self, url: str, timeout_sec: float = 25.0) -> Tuple[Optional[str], str]:
-        """Tier 3: Camoufox stealth browser with humanize=True."""
-        if not CAMOUFOX_AVAILABLE:
+        """Tier 3: Camoufox stealth browser with humanize=True (never downloads binary at runtime)."""
+        if not CAMOUFOX_AVAILABLE or _CAMOUFOX_DISABLED_RUNTIME:
+            return None, ""
+        if not _is_camoufox_binary_installed():
+            _disable_camoufox_for_runtime("browser binary not pre-installed")
             return None, ""
         try:
             async with _camoufox_semaphore:
@@ -425,10 +481,12 @@ class WaterfallScraper:
                         content = await page.content()
                         if content and len(content.strip()) > 50:
                             return content, "Camoufox Full Stealth"
-                except Exception:
-                    pass
-        except Exception:
-            pass
+                except Exception as exc:
+                    if _should_trip_camoufox_circuit(exc):
+                        _disable_camoufox_for_runtime(str(exc)[:120])
+        except Exception as exc:
+            if _should_trip_camoufox_circuit(exc):
+                _disable_camoufox_for_runtime(str(exc)[:120])
         return None, ""
 
     async def _try_playwright(self, url: str, timeout_sec: float = 18.0) -> Tuple[Optional[str], str]:

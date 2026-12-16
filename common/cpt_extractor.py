@@ -1465,8 +1465,12 @@ def _parse_railway_sheet_row(row: List[Any]) -> Dict[str, Any]:
     }
 
 
+_RAILWAY_WS_CACHE: Dict[int, Tuple[float, Any]] = {}
+_RAILWAY_WS_TTL_SEC = 900.0
+
+
 async def _default_open_railway_worksheet():
-    """Open the active Railway LinkedIn `DataBase` worksheet via Google Service Account."""
+    """Open and cache the active Railway LinkedIn `DataBase` worksheet per event loop."""
     import gspread_asyncio
     from google.oauth2.service_account import Credentials
 
@@ -1474,19 +1478,35 @@ async def _default_open_railway_worksheet():
     tab_name = (os.getenv("RAILWAY_SHEET_NAME", "").strip() or RAILWAY_SHEET_NAME or "DataBase")
     if not sheet_id:
         return None
-    scopes = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
-    for env_var in ("GOOGLE_SERVICE_ACCOUNT_JSON", "GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON"):
-        raw = os.getenv(env_var, "").strip()
-        if not raw:
-            continue
-        try:
-            creds = Credentials.from_service_account_info(json.loads(raw), scopes=scopes)
-            agcm = gspread_asyncio.AsyncioGspreadClientManager(lambda c=creds: c)
-            agc = await agcm.authorize()
-            sh = await agc.open_by_key(sheet_id)
-            return await sh.worksheet(tab_name)
-        except Exception as exc:
-            logger.debug(f"Railway worksheet open via {env_var} failed: {exc}")
+
+    loop_id = id(asyncio.get_running_loop())
+    cached = _RAILWAY_WS_CACHE.get(loop_id)
+    now = time.monotonic()
+    if cached is not None and (now - cached[0]) < _RAILWAY_WS_TTL_SEC:
+        return cached[1]
+
+    _, _, _ = _get_railway_locks()
+    write_lock, read_lock, _ = _get_railway_locks()
+    async with read_lock:
+        cached = _RAILWAY_WS_CACHE.get(loop_id)
+        if cached is not None and (time.monotonic() - cached[0]) < _RAILWAY_WS_TTL_SEC:
+            return cached[1]
+        scopes = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
+        # Prefer backup SA for Railway polling so primary SA quota stays dedicated to main FWD sheets
+        for env_var in ("GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON", "GOOGLE_SERVICE_ACCOUNT_JSON"):
+            raw = os.getenv(env_var, "").strip()
+            if not raw:
+                continue
+            try:
+                creds = Credentials.from_service_account_info(json.loads(raw), scopes=scopes)
+                agcm = gspread_asyncio.AsyncioGspreadClientManager(lambda c=creds: c)
+                agc = await agcm.authorize()
+                sh = await agc.open_by_key(sheet_id)
+                ws = await sh.worksheet(tab_name)
+                _RAILWAY_WS_CACHE[loop_id] = (time.monotonic(), ws)
+                return ws
+            except Exception as exc:
+                logger.debug(f"Railway worksheet open via {env_var} failed: {exc}")
     return None
 
 
@@ -1568,13 +1588,21 @@ async def _validate_and_enrich_linkedin_via_railway(
     write_lock, read_lock, _ = _get_railway_locks()
     poll_interval = float(globals().get("_RAILWAY_POLL_INTERVAL_SEC", 10.0))
 
-    async def _get_snapshot_rows(force: bool = False) -> List[List[Any]]:
+    async def _get_snapshot_rows(force: bool = False, poll_ttl: Optional[float] = None) -> List[List[Any]]:
         async with read_lock:
             now = time.monotonic()
-            ttl = max(poll_interval * 6.0, 60.0) if poll_interval > 0 else 0.0
+            if poll_ttl is not None:
+                ttl = poll_ttl
+            else:
+                ttl = max(poll_interval * 2.0, 20.0) if poll_interval >= 1.0 else poll_interval
             if not force and _RAILWAY_SNAPSHOT.get("rows") and ttl > 0 and (now - _RAILWAY_SNAPSHOT.get("ts", 0.0)) < ttl:
                 return _RAILWAY_SNAPSHOT["rows"]
-            rows_all = await _rw_get_values(ws, "A:T")
+            try:
+                rows_all = await _rw_get_values(ws, "A:T")
+            except Exception:
+                # Invalidate cached worksheet handle on auth/transport error so next attempt re-opens cleanly
+                _RAILWAY_WS_CACHE.pop(id(asyncio.get_running_loop()), None)
+                raise
             _RAILWAY_SNAPSHOT["ts"] = time.monotonic()
             _RAILWAY_SNAPSHOT["rows"] = rows_all or []
             return _RAILWAY_SNAPSHOT["rows"]
@@ -1631,15 +1659,27 @@ async def _validate_and_enrich_linkedin_via_railway(
 
         reopen_attempts = 0
         max_429_retries = 3
+        max_wait_sec = float(os.getenv("RAILWAY_MAX_WAIT_SEC", "300") or 300.0)
+        wait_started = time.monotonic()
+        effective_poll_ttl = max(poll_interval, 20.0) if poll_interval >= 1.0 else poll_interval
         while not _is_stop_requested():
+            if max_wait_sec > 0 and (time.monotonic() - wait_started) >= max_wait_sec:
+                logger.info(f"Railway wait timeout ({max_wait_sec:.0f}s) for {dom} row {row_num}; skipping enrichment.")
+                return "SKIPPED", {}
             if poll_interval > 0:
-                await asyncio.sleep(poll_interval)
+                await asyncio.sleep(effective_poll_ttl if poll_interval >= 1.0 else poll_interval)
             try:
-                slice_rows = await _rw_get_values(ws, f"A{row_num}:T{row_num}")
-                row_data = slice_rows[0] if (slice_rows and len(slice_rows) > 0 and isinstance(slice_rows[0], list)) else []
-                if len(slice_rows) >= row_num and row_data and _norm_linkedin_key(row_data[1] if len(row_data) > 1 else "") != li_k:
-                    # Fallback if mocked ws.get_values() returned full sheet regardless of range argument
-                    row_data = slice_rows[row_num - 1]
+                # Use ONE shared cached A:T snapshot across all waiting workers instead of N per-row reads
+                snap_rows = await _get_snapshot_rows(poll_ttl=effective_poll_ttl)
+                row_data = snap_rows[row_num - 1] if (snap_rows and len(snap_rows) >= row_num) else []
+                if row_data and _norm_linkedin_key(row_data[1] if len(row_data) > 1 else "") != li_k:
+                    # Fallback scan by LinkedIn key if sheet rows shifted
+                    row_data = []
+                    for r_idx, rv in enumerate(snap_rows[1:], start=2):
+                        if len(rv) > 1 and _norm_linkedin_key(rv[1]) == li_k:
+                            row_num = r_idx
+                            row_data = rv
+                            break
             except asyncio.CancelledError:
                 raise
             except Exception as poll_err:

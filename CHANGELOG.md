@@ -1,6 +1,22 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Eliminate Railway/SS 429 Storms, Fix MOVE_INTO CF + Assign + Snooze Flow & Guard Against Camoufox Runtime Download Loops
+Files changed:
+- `common/cpt_extractor.py`
+- `common/ss_handoff.py`
+- `common/tracxn_client.py`
+- `common/pipeline_engine.py`
+- `common/waterfall_scraper.py`
+Reason:
+1. Cached the Railway LinkedIn `DataBase` (`1MotX9egt...`) worksheet handle per event loop (15m TTL, backup SA preferred) and replaced per-row `get_values(A{r}:T{r})` polling with a single shared `A:T` snapshot read across all waiting workers (plus 300s max wait timeout), eliminating 62,972x Google Sheets 429 retries/day.
+2. Cached the SS `Console` (`1aUrcs...`) worksheet handle and `existing_domains` set in `push_published_domains_to_ss()` (5m TTL, updated in-memory on append), eliminating 13,471x redundant sheet opens/reads.
+3. Added `TracxnClient.snooze_domain_safe()` (force-assigns first; if assignment fails, moves into Central Funnel via `ensure_domain_in_central_funnel_async` / `change-status` `MOVED_INTO` CF + force-assigns in CF; only calls `/snooze` when assigned under the same token) and wired `WriteAPI_Domain_Funnel_async` (with `snooze_days`), `_apply_non_p0_snooze_if_needed()`, and `Process_Review_domain()` through it (also fixing `"YES"` vs `"TRUE"` check), eliminating 29,988x HTTP 400 snooze errors.
+4. Added `_is_camoufox_binary_installed()` pre-check and `_CAMOUFOX_DISABLED_RUNTIME` circuit breaker in `common/waterfall_scraper.py` so workers never trigger concurrent 1.3 GB runtime browser downloads or `[Errno 122] Disk quota exceeded` / CPU spike loops when Camoufox is not pre-installed, cleanly falling back to Playwright Chromium.
+Related tests:
+- `Temp_Test/test_bottleneck_fixes.py` (4/4 passed)
+- Full Operations suite (`test_bottleneck_fixes.py`, `test_sd_ld_cdp_borders.py`, `test_legacy_today_waterfall_carryover.py`, `test_upgrade_backward_compat.py` — 25/25 passed)
+
 ## [2026-12-16] Fix `track_multi_jobs_and_aggregate` TypeError, Strict SD/LD Formatting, Reopen Newly Publishable >=1 CDP Rows & Cascading 21-Col Dashboard
 Files changed:
 - `common/tech_crawler.py`

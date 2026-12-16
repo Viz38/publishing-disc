@@ -3306,7 +3306,7 @@ def WriteAPI_Domain_Funnel(domainProfileId, source_funnelID, filterGroupId, filt
         ret = Change_Domain_Funnel_Moved_Out(domainProfileId, effective_source_funnel, filterGroupId, filterId, dest_Funnel, comments, tok)
     return 'TRUE' if ret == 'YES' else 'FALSE'
 
-async def WriteAPI_Domain_Funnel_async(domainProfileId, source_funnelID, filterGroupId, filterId, dest_Funnel, status, comments, token=None, session: aiohttp.ClientSession = None, is_pf_move: bool = False):
+async def WriteAPI_Domain_Funnel_async(domainProfileId, source_funnelID, filterGroupId, filterId, dest_Funnel, status, comments, token=None, session: aiohttp.ClientSession = None, is_pf_move: bool = False, snooze_days: str = "30"):
     if not _is_tracxn_write_apis_enabled():
         logging.info(f"[DRY-RUN] ENABLE_TRACXN_WRITE_APIS=false — skipping WriteAPI_Domain_Funnel_async({domainProfileId}, {status} -> {dest_Funnel})")
         return 'DRY_RUN_SKIPPED'
@@ -3369,17 +3369,23 @@ async def WriteAPI_Domain_Funnel_async(domainProfileId, source_funnelID, filterG
                     return 'SKIPPED_UNASSIGNABLE'
                 return 'FALSE'
             else:
+                if status == 'SNOOZED':
+                    ret = await TRACXN_CLIENT.snooze_domain_safe(
+                        active_sess, domainProfileId, effective_source_funnel, filterGroupId, filterId, comments,
+                        snooze_days=str(snooze_days or "30"), token=tok
+                    )
+                    if ret == 'YES':
+                        return 'TRUE'
+                    if ret == 'UNASSIGNABLE':
+                        return 'SKIPPED_UNASSIGNABLE'
+                    return 'FALSE'
                 assign_res = await TRACXN_CLIENT.force_assign_domain(
                     active_sess, domainProfileId, effective_source_funnel, filterGroupId, filterId, comments, token=tok
                 )
                 if assign_res == "UNASSIGNABLE":
                     return 'SKIPPED_UNASSIGNABLE'
                 ret = "NO"
-                if status == 'SNOOZED':
-                    ret = await TRACXN_CLIENT.snooze_domain(
-                        active_sess, domainProfileId, effective_source_funnel, filterGroupId, filterId, comments, token=tok
-                    )
-                elif status == 'ESCALATED':
+                if status == 'ESCALATED':
                     ret = await TRACXN_CLIENT.escalate_domain(
                         active_sess, domainProfileId, effective_source_funnel, filterGroupId, filterId, comments, token=tok
                     )
@@ -5183,11 +5189,14 @@ async def Integrated_Process_domain(
                 f_id = safe_str(rowData[6]).strip() if len(rowData) > 6 else ""
                 try:
                     tok_s = await TRACXN_CLIENT._acquire_token()
-                    res_s = await TRACXN_CLIENT.snooze_domain(
+                    res_s = await TRACXN_CLIENT.snooze_domain_safe(
                         session, dpid_s, src_fid, fg_id, f_id, reason_msg, token=tok_s, snooze_days=str(days)
                     )
-                    if str(res_s).strip().upper() == "TRUE":
+                    res_up = str(res_s).strip().upper()
+                    if res_up in ("YES", "TRUE"):
                         return "SNOOZED"
+                    if res_up == "UNASSIGNABLE":
+                        return "SKIPPED_UNASSIGNABLE"
                 except Exception as sn_err:
                     logging.warning(f"Snooze ({days}d) warning for {domain}: {sn_err}")
                 return ""
@@ -7671,13 +7680,19 @@ async def Process_Review_domain(session, row, row_number, client, semaphore, SHE
             elif cf_up_init in cf_terminal_set or str(tagStatusForIF).strip().upper() == "YES" or str(tagStatusForPF).strip().upper() == "YES" or str(tagStatusForReview).strip().upper() == "YES":
                 pass
             elif is_truly_unscrapable and not is_p0_payload(row):
-                # Non-P0 unable to scrape -> snooze 30 days with exact reason
+                # Non-P0 unable to scrape -> MOVE_INTO CF + assign + snooze 30 days with exact reason
                 if 'TRACXN_CLIENT' in globals() and TRACXN_CLIENT is not None:
-                    res_sn = await TRACXN_CLIENT.snooze_domain(
+                    res_sn = await TRACXN_CLIENT.snooze_domain_safe(
                         session, domain_profile_id, source_funnel_id, filter_group_id, filter_id,
                         "Unable to scrape website - snoozed for 30 days", token=TOKEN, snooze_days="30"
                     )
-                    cf_if_status = "SNOOZED" if str(res_sn).strip().upper() == "TRUE" else str(res_sn or "")
+                    res_sn_up = str(res_sn or "").strip().upper()
+                    if res_sn_up in ("YES", "TRUE"):
+                        cf_if_status = "SNOOZED"
+                    elif res_sn_up == "UNASSIGNABLE":
+                        cf_if_status = "SKIPPED_UNASSIGNABLE"
+                    else:
+                        cf_if_status = ""
                 else:
                     cf_if_status = await WriteAPI_Domain_Funnel_async(domain_profile_id, source_funnel_id, filter_group_id, filter_id, source_funnel_id, "SNOOZED", "Unable to scrape website - snoozed for 30 days", TOKEN, session=session)
                     if cf_if_status == "TRUE":

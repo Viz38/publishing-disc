@@ -601,6 +601,10 @@ async def _reassociate_missing_tdp(
             logger.warning(f"SS Handoff: Movement/hashtag sync warning for '{dom_norm}': {mv_exc}")
 
 
+_SS_WS_CACHE: Dict[int, Dict[str, Any]] = {}
+_SS_CACHE_TTL_SEC = 300.0
+
+
 async def push_published_domains_to_ss(
     published_records: List[Dict[str, str]],
     session: Optional[aiohttp.ClientSession] = None,
@@ -608,8 +612,9 @@ async def push_published_domains_to_ss(
     token: str = "",
 ) -> int:
     """
-    Append newly published domains to the SS Handoff sheet (`FWD`, gid=2004192350),
-    deduplicated against existing Domain (Col C, idx 2) entries.
+    Append newly published domains to the SS Handoff sheet (`Console`),
+    deduplicated against a cached existing Domain (Col C, idx 2) set so concurrent
+    per-domain calls do not trigger Google Sheets 429 quota storms.
     """
     if not published_records or not SS_HANDOFF_SHEET_ID:
         return 0
@@ -627,13 +632,33 @@ async def push_published_domains_to_ss(
     if not clean_recs:
         return 0
 
-    async with _HANDOFF_LOCK:
-        agc = await _ensure_agc(agc)
-        sh = await _open_sheet_with_failover(agc, SS_HANDOFF_SHEET_ID)
-        ws = await _get_ws_by_gid_or_name(sh, SS_HANDOFF_GID, SS_HANDOFF_TAB_NAME)
-        existing_rows = await _ws_get_all_values(ws)
+    import time as _time
 
-        existing_domains = {_norm_domain(r[2]) for r in existing_rows[1:] if len(r) > 2 and _clean(r[2])}
+    async with _HANDOFF_LOCK:
+        loop_id = id(asyncio.get_running_loop())
+        cache_entry = _SS_WS_CACHE.get(loop_id)
+        now_m = _time.monotonic()
+        if (
+            agc is None
+            and cache_entry is not None
+            and (now_m - cache_entry.get("ts", 0.0)) < _SS_CACHE_TTL_SEC
+            and cache_entry.get("ws") is not None
+        ):
+            ws = cache_entry["ws"]
+            existing_domains = cache_entry["existing_domains"]
+        else:
+            agc_resolved = await _ensure_agc(agc)
+            sh = await _open_sheet_with_failover(agc_resolved, SS_HANDOFF_SHEET_ID)
+            ws = await _get_ws_by_gid_or_name(sh, SS_HANDOFF_GID, SS_HANDOFF_TAB_NAME)
+            existing_rows = await _ws_get_all_values(ws)
+            existing_domains = {_norm_domain(r[2]) for r in existing_rows[1:] if len(r) > 2 and _clean(r[2])}
+            if agc is None:
+                _SS_WS_CACHE[loop_id] = {
+                    "ts": _time.monotonic(),
+                    "ws": ws,
+                    "existing_domains": existing_domains,
+                }
+
         pending = [
             rec for rec in clean_recs
             if _norm_domain(rec.get("domain", "")) not in existing_domains
@@ -704,6 +729,13 @@ async def push_published_domains_to_ss(
             rows_to_append.append(build_ss_handoff_row(rec_with_meta, {}, ctype, shared_ts))
 
         if rows_to_append:
-            await ws.append_rows(rows_to_append, value_input_option="USER_ENTERED")
+            try:
+                await ws.append_rows(rows_to_append, value_input_option="USER_ENTERED")
+            except Exception:
+                _SS_WS_CACHE.pop(loop_id, None)
+                raise
+            for r_app in rows_to_append:
+                if len(r_app) > 2 and _clean(r_app[2]):
+                    existing_domains.add(_norm_domain(r_app[2]))
             logger.info(f"📤 SS Handoff: Appended {len(rows_to_append)} published domain(s) to '{getattr(ws, 'title', SS_HANDOFF_TAB_NAME)}'.")
         return len(rows_to_append)
