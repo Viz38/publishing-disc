@@ -122,7 +122,7 @@ parse_company_to_57col = parse_company_to_62col
 parse_company_to_67col = parse_company_to_62col
 
 def initialize_fleet_exclusion_pool(gc=None) -> Set[str]:
-    from common.fleet_deduplicator import DailyProcessedRegistry, TARGET_SHEETS as FLEET_TARGET_SHEETS
+    from common.fleet_deduplicator import DailyProcessedRegistry, TARGET_SHEETS as FLEET_TARGET_SHEETS, load_or_sheet_domains
     pool = set()
     try:
         registry = DailyProcessedRegistry()
@@ -137,6 +137,15 @@ def initialize_fleet_exclusion_pool(gc=None) -> Set[str]:
         except Exception as ge:
             logger.warning(f"Could not get gspread client for fleet exclusion: {ge}")
             return pool
+
+    # Exclude domains already picked up by the OR Engine sheet
+    try:
+        or_domains = load_or_sheet_domains(gc=gc)
+        if or_domains:
+            pool.update(or_domains)
+            logger.info(f"Loaded {len(or_domains)} domains from OR Engine sheet to exclude from advance pre-crawl")
+    except Exception as oe:
+        logger.warning(f"Could not load OR Engine sheet domains for exclusion: {oe}")
 
     for s_target in FLEET_TARGET_SHEETS:
         try:

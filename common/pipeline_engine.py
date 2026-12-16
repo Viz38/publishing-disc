@@ -142,6 +142,32 @@ from common.sr_integration import (
     load_consolidated_prompts,
 )
 
+def build_non_p0_unable_to_publish_reason(
+    cdp_res: Optional[Dict[str, Any]] = None,
+    feed_check: str = "",
+    both_movements_done: bool = False,
+) -> str:
+    """
+    Builds a clear 30-day snooze reason for Non-P0 domains where automation was attempted
+    but publishing could not complete due to missing data points or classification failure.
+    """
+    cdp = cdp_res if isinstance(cdp_res, dict) else {}
+    missing_parts: List[str] = []
+    if str(feed_check or "").strip().lower().startswith("no"):
+        missing_parts.append("Feed Check rejected")
+    elif not both_movements_done:
+        missing_parts.append("Discovery classification/movement incomplete")
+
+    if not str(cdp.get("company_name") or "").strip():
+        missing_parts.append("Company Name")
+    has_aux = any(str(cdp.get(k) or "").strip() for k in ("fy", "address", "linkedin"))
+    if not has_aux:
+        missing_parts.append("FY/Address/LinkedIn")
+
+    detail = ", ".join(missing_parts) if missing_parts else "required publish data points missing"
+    return f"Automation attempted (Non-P0) - unable to publish (missing: {detail}) - snoozed for 30 days"
+
+
 def classify_scrape_snooze(
     tc_status: str = "",
     tc_error_code: str = "",
@@ -502,7 +528,7 @@ def is_row_fully_completed(row: list) -> bool:
         return False
 
     pub_st = str(row[COL_PUBLISHED_STATUS]).strip().upper() if len(row) > COL_PUBLISHED_STATUS else ""
-    if pub_st in ("PUBLISHED", "ALREADY_PUBLISHED", "REJECTED"):
+    if pub_st in ("PUBLISHED", "ALREADY_PUBLISHED", "REJECTED", "SNOOZED"):
         return True
 
     # If movements are DONE but domain is not yet published AND now qualifies under CDP rules
@@ -5886,6 +5912,50 @@ async def Integrated_Process_domain(
             else:
                 cdp_pub_status = ""
 
+            # Automation attempted (Non-P0) - unable to publish (missing data points / Feed Check No) -> snooze 30 days
+            if (
+                not row_is_p0
+                and mode == "full"
+                and cdp_pub_status != "Published"
+                and str(cf_if_status).strip().upper() not in ("SNOOZED", "MARKED_IRRELEVANT", "ESCALATED", "SKIPPED_UNASSIGNABLE")
+                and str(if_pf_status).strip().upper() not in ("SNOOZED", "SKIPPED_UNASSIGNABLE")
+                and os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() == "true"
+                and dpid
+                and 'TRACXN_CLIENT' in globals()
+                and TRACXN_CLIENT is not None
+            ):
+                try:
+                    snooze_reason_30 = build_non_p0_unable_to_publish_reason(
+                        cdp_res=cdp_res,
+                        feed_check=feed_check_result,
+                        both_movements_done=both_movements_done,
+                    )
+                    if both_movements_done and publish_funnel_id:
+                        active_fid_30 = publish_funnel_id
+                    elif str(cf_if_status).strip().upper() == "DONE" and industry_funnel_id:
+                        active_fid_30 = industry_funnel_id
+                    else:
+                        active_fid_30 = (safe_str(rowData[2]).strip() if len(rowData) > 2 else "") or getattr(
+                            TRACXN_CLIENT, "CENTRAL_FUNNEL_ID", "5dc559138787070a80be21ba"
+                        )
+                    fg_id_30 = safe_str(rowData[4]).strip() if len(rowData) > 4 else ""
+                    f_id_30 = safe_str(rowData[6]).strip() if len(rowData) > 6 else ""
+                    tok_30 = await TRACXN_CLIENT._acquire_token()
+                    res_30 = await TRACXN_CLIENT.snooze_domain_safe(
+                        session, dpid, active_fid_30, fg_id_30, f_id_30, snooze_reason_30, token=tok_30, snooze_days="30"
+                    )
+                    res_30_up = str(res_30).strip().upper()
+                    if res_30_up in ("YES", "TRUE"):
+                        cdp_pub_status = "Snoozed"
+                        if not both_movements_done and str(cf_if_status).strip().upper() != "DONE":
+                            cf_if_status = "SNOOZED"
+                            cf_if_time = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
+                        logging.info(f"Non-P0 unable-to-publish snoozed 30d for {domain}: {snooze_reason_30}")
+                    elif res_30_up == "UNASSIGNABLE" and not both_movements_done:
+                        cf_if_status = "SKIPPED_UNASSIGNABLE"
+                except Exception as sn30_err:
+                    logging.warning(f"Non-P0 30d unable-to-publish snooze warning for {domain}: {sn30_err}")
+
             # P0-only Manual Curation routing: non-P0 domains are dropped cleanly without manual assignment
             if row_is_p0 and cdp_pub_status != "Published":
                 manual_team_str, manual_reason_str = classify_manual_team_with_reason(
@@ -7310,6 +7380,43 @@ async def Integrated_Extract_domains(
 
         tc_30min_recheck_task = asyncio.create_task(_run_periodic_tc_30min_recheck())
 
+        # Concurrent Background 30-Minute OR Sheet Overlap Recheck & Drop
+        async def _run_periodic_or_30min_recheck():
+            from common.fleet_deduplicator import drop_or_overlap_domains_from_sheet
+            OR_CHECK_INTERVAL_SEC = 1800  # 30 minutes
+            first_delay = 60
+            try:
+                while True:
+                    if is_5am_ist_cutoff() or os.path.exists(STOP_FILE) or is_pre_cutoff_window():
+                        break
+                    wait_sec = first_delay if first_delay > 0 else OR_CHECK_INTERVAL_SEC
+                    first_delay = 0
+                    slept = 0
+                    while slept < wait_sec:
+                        if is_5am_ist_cutoff() or os.path.exists(STOP_FILE) or is_pre_cutoff_window():
+                            return
+                        await asyncio.sleep(5)
+                        slept += 5
+                    logging.info("⏰ [30-Min OR Overlap Recheck] Checking live sheet against OR Engine sheet...")
+                    try:
+                        dropped_or = await asyncio.to_thread(
+                            drop_or_overlap_domains_from_sheet,
+                            client,
+                            SHEET_ID,
+                            EXTRACTING_SHEET_NAME,
+                            None,
+                            pf_data,
+                            start_row_num,
+                        )
+                        if dropped_or:
+                            logging.info(f"🧹 [30-Min OR Overlap Recheck] Dropped {len(dropped_or)} OR-picked domain(s) from {SHEET_ID}: {[d for _, d in dropped_or[:10]]}")
+                    except Exception as or_err:
+                        logging.warning(f"Error during 30-min OR overlap recheck: {or_err}")
+            except asyncio.CancelledError:
+                logging.debug("30-min periodic OR overlap recheck task cancelled.")
+
+        or_30min_recheck_task = asyncio.create_task(_run_periodic_or_30min_recheck())
+
         # Concurrent Background 12:00 AM - 1:00 AM IST 5-Minute Cache ID Refresh Watcher
         async def _run_periodic_cache_id_refresh_watcher():
             nonlocal cache_id_IF_Prediction, token_IF_Prediction, date_IF_Prediction, status_IF_Prediction, exp_date_IF_Prediction
@@ -7508,6 +7615,8 @@ async def Integrated_Extract_domains(
 
         if not tc_30min_recheck_task.done():
             tc_30min_recheck_task.cancel()
+        if not or_30min_recheck_task.done():
+            or_30min_recheck_task.cancel()
         if not cache_id_watcher_task.done():
             cache_id_watcher_task.cancel()
 

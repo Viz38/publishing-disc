@@ -8,6 +8,7 @@ any of the 3 fundamental funnel ingestion rules:
 1. sameAs == yes (aliased or redirect domain)
 2. status == "PUBLISHED" (already in Tracxn platform)
 3. feedNames / businessModelList / sectorList has an assigned publishing feed
+4. keywords.hashTags / hashTags / tags contains "openrequest" (Open Request domain)
 """
 
 import logging
@@ -20,6 +21,49 @@ import asyncio
 logger = logging.getLogger("DomainFilterValidator")
 
 TRACXN_DOMAINS_API_URL = "https://platform.tracxn.com/api/2.2/domains"
+
+def has_openrequest_hashtag(item_or_tags: Any) -> bool:
+    """
+    Returns True if a Tracxn domain dict or raw hashtag string/list contains
+    the `openrequest` hashtag (case-insensitive, with or without leading `#`).
+    """
+    raw_candidates: List[str] = []
+
+    def _collect(val: Any) -> None:
+        if val is None:
+            return
+        if isinstance(val, str):
+            for part in val.replace(";", ",").split(","):
+                p = part.strip()
+                if p:
+                    raw_candidates.append(p)
+        elif isinstance(val, (list, tuple, set)):
+            for el in val:
+                _collect(el)
+        elif isinstance(val, dict):
+            for k in ("name", "tag", "value", "hashTag", "label"):
+                if val.get(k):
+                    _collect(val.get(k))
+
+    if isinstance(item_or_tags, dict):
+        kws = item_or_tags.get("keywords")
+        if isinstance(kws, dict):
+            _collect(kws.get("hashTags"))
+            _collect(kws.get("hashtags"))
+            _collect(kws.get("tags"))
+        _collect(item_or_tags.get("hashTags"))
+        _collect(item_or_tags.get("hashtags"))
+        _collect(item_or_tags.get("tags"))
+        _collect(item_or_tags.get("domainTags"))
+    else:
+        _collect(item_or_tags)
+
+    for tag in raw_candidates:
+        norm = tag.strip().lower().lstrip("#").strip()
+        if norm == "openrequest":
+            return True
+    return False
+
 
 def is_domain_leaked(item: Dict[str, Any]) -> Tuple[bool, str]:
     """
@@ -97,6 +141,10 @@ def is_domain_leaked(item: Dict[str, Any]) -> Tuple[bool, str]:
             elif isinstance(s_item, dict):
                 if s_item.get("type") == "FEED" or s_item.get("feedName") or s_item.get("feedCurationType"):
                     return True, "feed_tagged"
+
+    # 4. Criteria 4: hashtag "openrequest" (managed by OR Engine, excluded from FWD prefetch)
+    if has_openrequest_hashtag(item):
+        return True, "hashtag_openrequest"
 
     return False, ""
 

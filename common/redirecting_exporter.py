@@ -10,6 +10,7 @@ Tracxn `POST https://platform.tracxn.com/api/2.2/domains/`.
 
 import logging
 import os
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
@@ -110,6 +111,40 @@ def lookup_primary_domain_profile_ids(
     return out
 
 
+def is_p0_redirect_record(rec: Dict[str, Any]) -> bool:
+    """
+    Returns True if the redirecting domain record originates from a P0 filter/payload
+    (matching word-boundary `P0` in Filter Group Name or Sub Filter Name, matching `is_p0_payload`).
+    """
+    if not isinstance(rec, dict):
+        return False
+    combined = f"{rec.get('filter_group_name') or ''} {rec.get('sub_filter_name') or ''}"
+    return bool(re.search(r"\bp0\b", combined, re.IGNORECASE))
+
+
+def _is_p0_sheet_row(row: Sequence[Any]) -> bool:
+    fg = str(row[0] if len(row) > 0 else "")
+    sf = str(row[1] if len(row) > 1 else "")
+    return bool(re.search(r"\bp0\b", f"{fg} {sf}", re.IGNORECASE))
+
+
+def _find_p0_insert_row(existing_rows: Sequence[Sequence[Any]]) -> int:
+    """
+    Finds the 1-based sheet row index where new P0 redirecting rows should be inserted so they
+    sit strictly ABOVE all unprocessed non-P0 rows while keeping already-processed (`Done`)
+    rows and existing top P0 rows intact (never detaching Cols G..J).
+    Data rows begin at Row 3 (index 2).
+    """
+    insert_at = 3
+    for idx, row in enumerate(existing_rows[2:], start=3):
+        col_g = str(row[6] if len(row) > 6 else "").strip().lower()
+        if col_g == "done" or _is_p0_sheet_row(row):
+            insert_at = idx + 1
+        else:
+            break
+    return insert_at
+
+
 def push_redirecting_domains_to_sheet(
     records: Sequence[Dict[str, str]],
     gc: Any = None,
@@ -170,8 +205,10 @@ def push_redirecting_domains_to_sheet(
             if not r["primary_profile_id"]:
                 r["primary_profile_id"] = str(resolved_pids.get(r["primary_domain"], "") or "").strip()
 
-    rows_out: List[List[str]] = [
-        [
+    p0_rows: List[List[str]] = []
+    non_p0_rows: List[List[str]] = []
+    for r in pending:
+        row_vals = [
             r["filter_group_name"],
             r["sub_filter_name"],
             r["primary_domain"],
@@ -179,21 +216,41 @@ def push_redirecting_domains_to_sheet(
             r["redirecting_domain"],
             r["redirecting_profile_id"],
         ]
-        for r in pending
-    ]
+        if is_p0_redirect_record(r):
+            p0_rows.append(row_vals)
+        else:
+            non_p0_rows.append(row_vals)
 
-    start_row = max(3, len(existing) + 1)
     written = 0
     step = max(1, int(batch_size))
-    for i in range(0, len(rows_out), step):
-        chunk = rows_out[i : i + step]
-        r_start = start_row + i
-        r_end = r_start + len(chunk) - 1
-        rng = f"A{r_start}:F{r_end}"
-        retry_call(lambda r=rng, c=chunk: ws.update(range_name=r, values=c, value_input_option="USER_ENTERED"))
-        written += len(chunk)
-        if sleep_sec > 0 and (i + step) < len(rows_out):
-            time.sleep(sleep_sec)
 
-    logger.info(f"Exported {written} redirecting domain(s) to {target_sid} (gid={target_gid}).")
+    # 1. Insert P0 rows at the top (right below Done / existing P0 rows, above all non-P0 pending rows)
+    # using ws.insert_rows so existing Cols G..J shift down intact with their rows.
+    if p0_rows:
+        insert_row = _find_p0_insert_row(existing)
+        for i in range(0, len(p0_rows), step):
+            chunk = p0_rows[i : i + step]
+            target_r = insert_row + i
+            retry_call(lambda c=chunk, tr=target_r: ws.insert_rows(c, row=tr, value_input_option="USER_ENTERED"))
+            written += len(chunk)
+            if sleep_sec > 0 and ((i + step) < len(p0_rows) or non_p0_rows):
+                time.sleep(sleep_sec)
+
+    # 2. Append Non-P0 rows at the bottom (offset by len(p0_rows) inserted above)
+    if non_p0_rows:
+        start_row = max(3, len(existing) + len(p0_rows) + 1)
+        for i in range(0, len(non_p0_rows), step):
+            chunk = non_p0_rows[i : i + step]
+            r_start = start_row + i
+            r_end = r_start + len(chunk) - 1
+            rng = f"A{r_start}:F{r_end}"
+            retry_call(lambda r=rng, c=chunk: ws.update(range_name=r, values=c, value_input_option="USER_ENTERED"))
+            written += len(chunk)
+            if sleep_sec > 0 and (i + step) < len(non_p0_rows):
+                time.sleep(sleep_sec)
+
+    logger.info(
+        f"Exported {written} redirecting domain(s) ({len(p0_rows)} P0 at top, {len(non_p0_rows)} non-P0) "
+        f"to {target_sid} (gid={target_gid})."
+    )
     return written

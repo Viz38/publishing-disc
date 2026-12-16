@@ -478,7 +478,8 @@ class TracxnDomainIngestor:
         from common.fleet_deduplicator import (
             DailyProcessedRegistry,
             TARGET_SHEETS as FLEET_TARGET_SHEETS,
-            clean_and_deduplicate_all_sheets
+            clean_and_deduplicate_all_sheets,
+            load_or_sheet_domains,
         )
         registry = DailyProcessedRegistry()
         daily_seen = registry.get_daily_processed()
@@ -514,6 +515,14 @@ class TracxnDomainIngestor:
             except Exception as ex:
                 logger.warning(f"[{s_name}] Could not load domains from {other_s['name']} for cross-sheet exclusion: {ex}")
         logger.info(f"[{s_name}] Loaded {len(cross_sheet_seen)} active domains from other fleet sheets to exclude.")
+
+        try:
+            or_sheet_seen = load_or_sheet_domains(gc=self.gc)
+            if or_sheet_seen:
+                cross_sheet_seen.update(or_sheet_seen)
+                logger.info(f"[{s_name}] Loaded {len(or_sheet_seen)} domains from OR Engine sheet to exclude.")
+        except Exception as oe:
+            logger.warning(f"[{s_name}] Could not load OR Engine sheet domains for exclusion: {oe}")
 
         new_rows_57 = []
         domain_seen = set(daily_seen) | set(historical_seen) | cross_sheet_seen | fleet_seen

@@ -771,7 +771,7 @@ async def _sync_rejected_ie_rows_to_main_sheet(
                     continue
                 meta = rejected_meta[dk]
                 prof_id = _clean(mr[OP_IDX_PROFILE_ID] if len(mr) > OP_IDX_PROFILE_ID else "") or meta["dp_id"]
-                comment_text = meta["comment"] or "Rejected by Manager (180-day snooze)"
+                comment_text = meta["comment"] or "Rejected by Manager (90-day snooze)"
                 if prof_id:
                     snooze_targets.append((dk, prof_id, comment_text))
                 updates.append({"range": f"{st_col}{r_i}", "values": [["Rejected"]]})
@@ -798,7 +798,7 @@ async def _sync_rejected_ie_rows_to_main_sheet(
             for dk, prof_id, comment_text in snooze_targets:
                 try:
                     await WriteAPI_Domain_Funnel_async(
-                        prof_id, cf_fid, None, None, cf_fid, "SNOOZED", comment_text, tok, session=http_sess, snooze_days="180"
+                        prof_id, cf_fid, None, None, cf_fid, "SNOOZED", comment_text, tok, session=http_sess, snooze_days="90"
                     )
                 except Exception as snz_err:
                     logging.warning(f"IE Reject Snooze error for {dk} ({prof_id}): {snz_err}")

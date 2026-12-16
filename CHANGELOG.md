@@ -1,6 +1,27 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Prefetch `#openrequest` Filter, 30-Min OR Overlap Drop, Exact 90d/30d Snoozes, FWD Reject Email Exclusion & P0-First Redirection Ordering
+Files changed:
+- `common/domain_filter_validator.py`
+- `common/fleet_deduplicator.py`
+- `common/advance_precrawl.py`
+- `common/tracxn_domain_ingestor.py`
+- `common/pipeline_engine.py`
+- `common/ie_router.py`
+- `common/redirecting_exporter.py`
+- `/Users/vishnu/Desktop/OR Engine/Temp_Test/ie_reject_email.gs` (pushed to `clasp_live_1..7` & synced to `clasp_mgr_1..5`)
+Reason:
+1. Added `has_openrequest_hashtag()` and Criteria 4 (`hashtag_openrequest`) to `is_domain_leaked()` so domains tagged `openrequest` are excluded across live ingestion, advance pre-crawl, and post-ingestion audits.
+2. Added `load_or_sheet_domains()` and `drop_or_overlap_domains_from_sheet()` (targeting `OR_SHEET_ID` `1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA`, `Console` Col B Row 3+); excluded OR domains during prefetch/ingestion/dedup and added a concurrent 30-minute `_run_periodic_or_30min_recheck()` background loop in `pipeline_engine.py` that blanks overlapping unprocessed FWD rows (`A{r}:BJ{r}`) in-place without shifting row indices.
+3. Standardized FWD snooze durations: kept Parked & Not Working at `90` days, updated manager rejections (`common/ie_router.py`) from `180` -> `90` days, and added a `30`-day snooze in `common/pipeline_engine.py` (`build_non_p0_unable_to_publish_reason()`) for Non-P0 automation-attempted domains unable to publish due to missing data points (and treated `COL_PUBLISHED_STATUS == 'Snoozed'` as terminal in `is_row_fully_completed()`).
+4. Updated `ie_reject_email.gs` and pushed to all 7 live manager Apps Script projects (`clasp_live_1..7`) so FWD manual curation (`Col N`) manager rejections are no longer emailed for Open Request tag removal (handled purely via 90-day snooze).
+5. Updated `push_redirecting_domains_to_sheet()` (`common/redirecting_exporter.py`) to insert P0 redirecting domains at the top of unprocessed rows in `1oEkrld6mwUbJFl6ZBkFry-2WBh3t2ZBnFIdAsqUhDPY` (`gid=0`) via `ws.insert_rows()` (preserving Cols `G..J` intact on shifted rows) while appending non-P0 domains at the bottom.
+Related tests:
+- `Temp_Test/test_openrequest_or_snooze_p0.py` (12/12 passed)
+- `/Users/vishnu/Desktop/OR Engine/Temp_Test/test_ie_reject_email_gs.cjs` (all VM tests passed)
+- Core Operations regression suite (50/50 passed)
+
 ## [2026-12-16] Switch Feed Check Input to Cleaned Scraped Raw Data, Raise `maxOutputTokens` to 2048 & Normalize Verdicts
 Files changed:
 - `common/pipeline_engine.py`

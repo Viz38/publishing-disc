@@ -47,6 +47,101 @@ def build_target_sheets() -> List[Dict[str, Any]]:
 TARGET_SHEETS = build_target_sheets()
 
 CUMULATIVE_DEDUP_SHEET_ID = "1p4wg5rlfpn8xPwVCWuDnyWdSCwha9pjXSIMISjF84Sg"
+OR_SHEET_ID = os.getenv("OR_SHEET_ID", "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA").strip()
+OR_SHEET_TAB_NAME = os.getenv("OR_SHEET_TAB_NAME", "Console").strip()
+
+
+def load_or_sheet_domains(
+    gc=None,
+    or_sheet_id: Optional[str] = None,
+    tab_name: Optional[str] = None,
+) -> Set[str]:
+    """
+    Reads active domains picked up by the OR Engine from the OR sheet
+    (`1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA`, tab `Console`, Col B Row 3+).
+    Returns a lowercased set of domains.
+    """
+    sid = (or_sheet_id or os.getenv("OR_SHEET_ID", OR_SHEET_ID) or "").strip()
+    tname = (tab_name or os.getenv("OR_SHEET_TAB_NAME", OR_SHEET_TAB_NAME) or "Console").strip()
+    if not sid:
+        return set()
+
+    if gc is None:
+        from common.advance_precrawl import get_gspread_client
+        gc = get_gspread_client()
+
+    domains: Set[str] = set()
+    try:
+        sh = retry_gspread_call(lambda: gc.open_by_key(sid))
+        try:
+            ws = sh.worksheet(tname)
+        except Exception:
+            ws = sh.get_worksheet(0)
+        # OR Engine Console stores Domain in Col B (1-based col 2), data starting Row 3
+        col_b = retry_gspread_call(lambda: ws.col_values(2))
+        for val in col_b[2:]:
+            d = str(val or "").strip().lower()
+            if d and "." in d:
+                domains.add(d)
+        logger.info(f"Loaded {len(domains)} active domains from OR sheet ({sid}, tab='{tname}').")
+    except Exception as e:
+        logger.warning(f"Could not load OR sheet domains ({sid}): {e}")
+    return domains
+
+
+def drop_or_overlap_domains_from_sheet(
+    gc,
+    sheet_id: str,
+    tab_name: str = "CF_IF_Engine_Database",
+    or_domains: Optional[Set[str]] = None,
+    in_memory_rows: Optional[List[List[Any]]] = None,
+    start_row_num: int = 3,
+) -> List[Tuple[int, str]]:
+    """
+    Rechecks a live FWD sheet against OR Engine domains and drops any overlapping
+    unprocessed/non-Published rows by blanking `A{r}:BJ{r}` in-place (zero row-shifting)
+    and clearing `in_memory_rows[idx][0]` so the running engine skips them immediately.
+    Returns list of `(row_num, domain)` dropped.
+    """
+    from common.schema_constants import COL_PUBLISHED_STATUS
+
+    or_set = or_domains if or_domains is not None else load_or_sheet_domains(gc=gc)
+    if not or_set or not sheet_id:
+        return []
+
+    sh = retry_gspread_call(lambda: gc.open_by_key(sheet_id))
+    try:
+        ws = sh.worksheet(tab_name)
+    except Exception:
+        ws = sh.get_worksheet(0)
+
+    all_rows = retry_gspread_call(lambda: ws.get_all_values())
+    to_drop: List[Tuple[int, str]] = []
+    for r_num, row in enumerate(all_rows[2:], start=3):
+        dom = str(row[0] if row else "").strip().lower()
+        if not dom or dom not in or_set:
+            continue
+        pub_st = str(row[COL_PUBLISHED_STATUS] if len(row) > COL_PUBLISHED_STATUS else "").strip().upper()
+        if pub_st in ("PUBLISHED", "ALREADY_PUBLISHED"):
+            continue
+        to_drop.append((r_num, dom))
+
+    if not to_drop:
+        return []
+
+    clear_ranges = [f"A{r_num}:BJ{r_num}" for r_num, _ in to_drop]
+    for c_idx in range(0, len(clear_ranges), 100):
+        sub_ranges = clear_ranges[c_idx : c_idx + 100]
+        retry_gspread_call(lambda sr=sub_ranges: ws.batch_clear(sr))
+
+    if in_memory_rows is not None:
+        for r_num, _ in to_drop:
+            mem_idx = r_num - start_row_num
+            if 0 <= mem_idx < len(in_memory_rows) and in_memory_rows[mem_idx]:
+                in_memory_rows[mem_idx][0] = ""
+
+    logger.info(f"[OR Overlap Recheck] Dropped {len(to_drop)} OR-overlapping domain(s) from sheet {sheet_id}.")
+    return to_drop
 
 def get_today_ist() -> str:
     """Returns today's date formatted as YYYY-MM-DD in Asia/Kolkata timezone."""
@@ -574,7 +669,10 @@ def clean_and_deduplicate_all_sheets(
     registry = DailyProcessedRegistry()
     daily_seen = registry.get_daily_processed()
     historical_seen = registry.get_historical_processed(days=history_days)
-    logger.info(f"Loaded {len(daily_seen)} domains from today's registry, {len(historical_seen)} from {history_days}-day history.")
+    or_seen = load_or_sheet_domains(gc=gc)
+    if or_seen:
+        daily_seen = set(daily_seen) | or_seen
+    logger.info(f"Loaded {len(daily_seen)} domains from today's registry (+ {len(or_seen)} OR sheet), {len(historical_seen)} from {history_days}-day history.")
 
     sheets_data = load_all_active_fleet_domains(gc)
     duplicates = identify_fleet_duplicates(sheets_data, daily_seen=daily_seen, historical_seen=historical_seen)
