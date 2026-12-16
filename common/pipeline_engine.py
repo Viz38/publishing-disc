@@ -4073,6 +4073,40 @@ def _lookup_feed_mapping_row(
     return None
 
 
+def parse_feed_check_verdict(raw_text: Any) -> str:
+    """
+    Normalizes Feed Check LLM output into strictly 'Yes', 'No', or '' (retryable).
+    Handles direct 'Yes'/'No', pipe-delimited 'Company | Yes | Reason',
+    and '<domain> Yes'/'<domain> No' formats while rejecting truncated reasoning.
+    """
+    s = str(raw_text or "").strip()
+    if not s:
+        return ""
+    s_clean = re.sub(r"^\*{1,2}|\*{1,2}$", "", s).strip()
+    # 1. Direct leading Yes / No
+    m_start = re.match(r"^(yes|no)\b", s_clean, flags=re.IGNORECASE)
+    if m_start:
+        return "Yes" if m_start.group(1).lower() == "yes" else "No"
+    # 2. Pipe-delimited format: "<Company> | Yes | <Reason>" or "<Company> | No | <Reason>"
+    if "|" in s_clean:
+        parts = [p.strip().strip("*").strip() for p in s_clean.split("|")]
+        for p in parts[1:3]:
+            if p.lower() in ("yes", "no"):
+                return "Yes" if p.lower() == "yes" else "No"
+    # 3. Single-line "<domain> Yes" / "<domain> No"
+    lines = [ln.strip().strip("*").strip() for ln in s_clean.splitlines() if ln.strip()]
+    if len(lines) == 1:
+        m_end = re.match(r"^[a-z0-9.-]+\.[a-z]{2,}\s+(yes|no)\.?$", lines[0], flags=re.IGNORECASE)
+        if m_end:
+            return "Yes" if m_end.group(1).lower() == "yes" else "No"
+    # 4. Explicit final verdict line at end of multi-line output (e.g. "Final Output: Yes")
+    if lines:
+        m_last = re.match(r"^(?:final\s*(?:output|answer|verdict|decision)\s*[:\-]\s*)?(yes|no)\.?$", lines[-1], flags=re.IGNORECASE)
+        if m_last:
+            return "Yes" if m_last.group(1).lower() == "yes" else "No"
+    return ""
+
+
 async def run_feed_check_verification_async(
     session: Optional[aiohttp.ClientSession],
     domain: str,
@@ -4081,7 +4115,7 @@ async def run_feed_check_verification_async(
     centralised_prompts: Optional[dict] = None,
     gemini_token: str = GEMINI_TOKEN,
 ) -> str:
-    """Single-pass Feed Check via FEED_CHECK_SPECIFIC_MODEL / FEED_CHECK_GENERAL_MODEL using LD."""
+    """Single-pass Feed Check via FEED_CHECK_SPECIFIC_MODEL / FEED_CHECK_GENERAL_MODEL using cleaned scraped raw data."""
     if not feed_name or not summary or not gemini_token or session is None:
         return ""
     cp_fc = centralised_prompts if isinstance(centralised_prompts, dict) else {}
@@ -4123,19 +4157,20 @@ async def run_feed_check_verification_async(
         fc_url = f"https://generativelanguage.googleapis.com/v1beta/models/{fc_model}:generateContent?key={gemini_token}"
         fc_payload = {
             "system_instruction": {"parts": [{"text": fc_prompt}]},
-            "contents": [{"parts": [{"text": f"Feed Name: {feed_name}\n\nCompany Long Description:\n{summary}"}]}],
-            "generationConfig": {"temperature": fc_temp, "maxOutputTokens": 512},
+            "contents": [{"parts": [{"text": f"Domain: {domain}\nFeed Name: {feed_name}\n\nWebsite Extract:\n{summary}"}]}],
+            "generationConfig": {"temperature": fc_temp, "maxOutputTokens": 2048},
         }
         async with session.post(fc_url, json=fc_payload, timeout=aiohttp.ClientTimeout(total=30), ssl=False) as fc_resp:
             if fc_resp.status == 200:
                 fc_json = await fc_resp.json()
-                return (
+                raw_fc = (
                     (fc_json or {}).get("candidates", [{}])[0]
                     .get("content", {})
                     .get("parts", [{}])[0]
                     .get("text", "")
                     .strip()
                 )
+                return parse_feed_check_verdict(raw_fc)
     except Exception as fc_err:
         logging.warning(f"Feed Verification (Col AP) failed for {domain}: {fc_err}")
     return ""
@@ -4877,9 +4912,12 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
     tag_name_pf = "bu_llm_feed_prediction"
 
 
-    # Single-pass Feed Check strictly using Long Description (LD) — NO recheck on "No"
+    # Single-pass Feed Check using cleaned scraped raw data (falling back to LD only if raw data is absent)
     feed_check_result = safe_str(row[COL_FEED_VERIFICATION]).strip() if len(row) > COL_FEED_VERIFICATION else ""
-    if final_feed_name and ld_for_predictions and not feed_check_result and mode not in ("phase1", "phase2", "phase3"):
+    if feed_check_result:
+        feed_check_result = parse_feed_check_verdict(feed_check_result)
+    feed_check_input = (input_data_summery or final_raw_data or ld_for_predictions or "").strip()
+    if final_feed_name and feed_check_input and not feed_check_result and mode not in ("phase1", "phase2", "phase3"):
         try:
             cp_fc = _RUN_CACHE.get("centralised_prompts") if isinstance(_RUN_CACHE, dict) else None
             if not cp_fc and client is not None and Config_Sheet_ID:
@@ -4889,7 +4927,7 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
                     session=session,
                     domain=domain,
                     feed_name=final_feed_name,
-                    summary=ld_for_predictions,
+                    summary=feed_check_input,
                     centralised_prompts=cp_fc,
                     gemini_token=GEMINI_TOKEN,
                 )

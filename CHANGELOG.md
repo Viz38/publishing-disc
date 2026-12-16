@@ -1,6 +1,17 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Switch Feed Check Input to Cleaned Scraped Raw Data, Raise `maxOutputTokens` to 2048 & Normalize Verdicts
+Files changed:
+- `common/pipeline_engine.py`
+Reason:
+1. Updated `Extract_AI_Engine_Output()` to pass cleaned scraped website raw data (`input_data_summery`, falling back to `final_raw_data` or `LD`) into `run_feed_check_verification_async()` so strict Feed Check prompts receive full website extract details (while Industry & Initial Feed predictions remain on `LD`).
+2. Increased `run_feed_check_verification_async()` `maxOutputTokens` from `512` to `2048` to prevent `gemini-3-flash-preview` mid-reasoning truncation.
+3. Added `parse_feed_check_verdict()` to normalize `Yes`/`No`, `Company | Yes | Reason`, and `<domain> Yes`/`No` outputs into strictly `'Yes'`, `'No'`, or `''` (retryable on truncated outputs).
+Related tests:
+- `Temp_Test/test_feed_check_raw_and_parser.py` (2/2 passed)
+- Full Operations suite (28/28 passed)
+
 ## [2026-12-16] Enforce Strict Cross-Sheet Uniqueness on SS Console (`1aUrcs...`) Appends
 Files changed:
 - `common/ss_handoff.py`
