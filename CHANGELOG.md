@@ -1,6 +1,19 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Period-Aware Overview Top Cards (Daily / Weekly / Monthly) & Fresh V2 Snapshots (`@34`)
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@34`)
+- `Temp_Test/mis_email_clasp/mis_email.js` (pushed & deployed `@34`)
+- `Temp_Test/mis_email_clasp/dashboard.html` (pushed & deployed `@34`)
+- `Temp_Test/test_mis_and_roster_gs.cjs`
+Reason:
+1. Updated `readLlmUsageSummary_()` to parse all 3 periods (`Daily Summary`, `Current Week`, `Current Month`) from `LLM Usage MIS` `Summary` (`INR 7,671` / `INR 20,719` / `INR 93,611`) and write all 3 into `FWD - MIS` `C21:E21`.
+2. Updated `getDashboardData(period, stream)` to compute period-scoped `ieWorkload` (`assigned`, `completed`, `pct`) from `Longlist (Manual Assignments)` and return period-scoped `llmUsageText`.
+3. Wired `renderOpsStrip()` in `dashboard.html` to `state.overviewMis` + `state.period` so all 3 top cards (**Published Domains**, **IE Team Workload**, **LLM Usage Cost**) dynamically update on **Daily / Weekly / Monthly** selection, and bumped snapshot keys to `_V2` so stale pre-`@33` snapshots auto-refresh cleanly.
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed, asserting Daily/Weekly/Monthly LLM costs and period-scoped IE workload)
+
 ## [2026-12-16] Balanced FWD-1..4 Published Domains Table, Best-Record Cross-Sheet Dedup & Published Bucket Fix (`@33`)
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@33`)
