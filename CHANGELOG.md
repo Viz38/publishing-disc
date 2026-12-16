@@ -1,6 +1,20 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Separate FWD vs OR Central MIS (`@29`, Zero OD) & Multi-Day Historical Backfill
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@29` on `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+- `Temp_Test/mis_email_clasp/mis_email.js` (pushed & deployed `@29`)
+- `Temp_Test/mis_email_clasp/dashboard.html` (pushed & deployed `@29`)
+- `Temp_Test/backfill_central_mis_and_ie_history.py` (historical & live backfill script)
+Reason:
+1. Completely removed all OD references (`OR_SS_OD_GID`, counters, headers, and UI labels) so only FWD Engine and OR Engine are tracked.
+2. Strictly separated FWD and OR metrics across both Central MIS (`1-uaHr9ng...`) and the deployed HTML dashboard (`@29`): existing tabs track FWD Engine only, dedicated cloned OR tabs (`OR - MIS`, `OR - Processing MIS`, `OR - Data Points MIS`, `OR - Manual Assignments MIS`) track OR Engine only, all `Longlist` tabs tag rows by `Stream` (`FWD` | `OR`), and the HTML dashboard adds a top-bar `FWD Engine` | `OR Engine` switcher with instant `PropertiesService` snapshots.
+3. Replaced full `getDataRange()` reads with selective lightweight column reads (skipping Payload JSON, Descriptions, Raw Data, and LD) to eliminate Apps Script timeouts/OOM on 40k+ row sheets.
+4. Backfilled real historical production data across FWD (`09-12-2026..16-12-2026` from desktop logs + 23:20 IST snapshot), OR (`12-12-2026..16-12-2026` from live OR Console), and all 15 IE Console sheets (`#fefefe`-verified) into Central MIS and Roster `IE - Assignment History` (`1zdO4I...`).
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed, including strict zero-OD and FWD/OR separation checks)
+
 ## [2026-12-16] Unified Central MIS HTML Dashboard (`@27`), Human-Readable Daily Longlist & Live IE Tracking
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@27` on `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
