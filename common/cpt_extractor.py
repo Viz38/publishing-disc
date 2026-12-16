@@ -1747,18 +1747,20 @@ async def validate_and_enrich_cdp_row(
     return st, out
 
 
-def compute_cdp_needs_manual(cdp_data: Dict[str, Any]) -> bool:
+def compute_cdp_needs_manual(cdp_data: Dict[str, Any], min_secondary: int = 2) -> bool:
     """
-    Company Data Points manual curation gate:
-      Requires manual work if Company Name is missing OR >=2 of (FY, Address, LinkedIn) are missing.
+    Company Data Points curation gate:
+      Requires manual work if Company Name is missing OR fewer than `min_secondary`
+      of (FY, Address, LinkedIn) are present.
+      Default `min_secondary=2` for automated cases; `min_secondary=1` for manual IE cases.
     """
     name_ok = bool(str((cdp_data or {}).get("company_name") or "").strip())
     if not name_ok:
         return True
-    missing_core = sum(
-        1 for k in ("fy", "address", "linkedin") if not str((cdp_data or {}).get(k) or "").strip()
+    present_core = sum(
+        1 for k in ("fy", "address", "linkedin") if bool(str((cdp_data or {}).get(k) or "").strip())
     )
-    return missing_core >= 2
+    return present_core < min_secondary
 
 
 async def extract_company_data_points(

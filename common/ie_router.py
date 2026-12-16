@@ -1469,7 +1469,10 @@ async def sync_completed_ie_rows_to_main_sheet(
                         merged_cdp[k_n] = rw_updated.get(k_n, "")
                         m_row[27 + k_i] = merged_cdp[k_n]
                     updates.append({"range": f"AB{m_rnum}:AI{m_rnum}", "values": [m_row[27:35]]})
-            cdp_complete = not compute_cdp_needs_manual(merged_cdp)
+            is_manual_cdp_case = bool(comp_done or _clean(m_row[39]))
+            cdp_complete = not compute_cdp_needs_manual(
+                merged_cdp, min_secondary=1 if is_manual_cdp_case else 2
+            )
             # Curation-assigned IE only adds SD/LD/Industry/Feed data; Tracxn movements execute on Main Console
             curation_data_complete = bool(
                 _clean(m_row[12])

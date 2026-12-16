@@ -1,6 +1,15 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Allow Company Name + Min 1 CDP Data Point for Manual Cases Only
+Files changed:
+- `common/cpt_extractor.py`
+- `common/ie_router.py`
+Reason:
+Added `min_secondary: int = 2` parameter to `compute_cdp_needs_manual` (preserving Company Name + min 2 of FY/Address/LinkedIn for automated cases) and passed `min_secondary=1` for manual CDP cases (`comp_done` or `Col AN` populated) in `sync_completed_ie_rows_to_main_sheet`.
+Related tests:
+- `Temp_Test/test_ie_router_escalations.py` (3/3 passed)
+
 ## [2026-12-16] Allow Parallel CDP Manual Curation Dispatch & Manager Escalation Routing via Col R
 Files changed:
 - `common/ie_router.py`
