@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Tag Manager-Rejected Domains with `bu_OR_tagremoval` & Exclude in OR Payloads
+Files changed:
+- `common/ie_router.py`
+- `common/tracxn_domain_ingestor.py`
+- `common/domain_filter_validator.py`
+Reason:
+1. Updated `_sync_rejected_ie_rows_to_main_sheet` in `common/ie_router.py` to add Tracxn hashtag `bu_OR_tagremoval` (via `ensure_domain_hashtags_with_retry`) and merge it into Main Console `Col Z` for all manager-rejected domains.
+2. Added `ensure_payload_excludes_hashtag` in `common/tracxn_domain_ingestor.py` (excluding `bu_OR_tagremoval` in `filter.and` for both string and list `hashTags` forms), added `bu_OR_tagremoval` rejection in `common/domain_filter_validator.py` (`is_domain_leaked`), and updated all 4 live payload rows in `Source Mapping` (`1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA`).
+3. Backfilled `bu_OR_tagremoval` on Tracxn and Main Console `Col Z` for 254/256 already-rejected domains (`Temp_Test/backfill_rejected_tagremoval_hashtag.py`).
+Related tests:
+- `Temp_Test/test_ie_router_escalations.py` (4/4 passed)
+
 ## [2026-12-16] Allow Company Name + Min 1 CDP Data Point for Manual Cases Only
 Files changed:
 - `common/cpt_extractor.py`

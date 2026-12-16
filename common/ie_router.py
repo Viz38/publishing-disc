@@ -893,6 +893,21 @@ async def _apply_escalations_to_managers(
     return updates_by_sid, assigned_delta_by_row, completed_delta_by_row, cleared_count
 
 
+REJECT_TAG_REMOVAL_HASHTAG = "bu_OR_tagremoval"
+
+
+def _merge_hashtag_cell(existing_val: Any, new_tag: str) -> str:
+    """Append `new_tag` to a comma-separated Col Z hashtag string without duplicates."""
+    raw = _clean(existing_val)
+    if not raw or raw.lower() in ("no", "none", "-"):
+        return new_tag
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if any(p.lower() == new_tag.lower() for p in parts):
+        return ", ".join(parts)
+    parts.append(new_tag)
+    return ", ".join(parts)
+
+
 async def _sync_rejected_ie_rows_to_main_sheet(
     agc: Any,
     rejected_items: Iterable[Any],
@@ -901,7 +916,8 @@ async def _sync_rejected_ie_rows_to_main_sheet(
 ) -> int:
     """
     Mark manager-rejected domains as Col AJ='Rejected' (preserving Col AK:AN audit
-    history), stamp Col F, and snooze them in Tracxn for 180 days with any manager Col X comment.
+    history), stamp Col F, add hashtag 'bu_OR_tagremoval' on Tracxn (and Col Z),
+    and snooze them in Tracxn for 180 days with any manager Col X comment.
     Accepts domain strings or full IE Console row sequences.
     """
     rejected_meta: Dict[str, Dict[str, str]] = {}
@@ -924,7 +940,7 @@ async def _sync_rejected_ie_rows_to_main_sheet(
     ws_main = await sh_main.worksheet(MAIN_CONSOLE_TAB_NAME)
     main_rows = await _ws_get_all_values(ws_main)
     updates: List[Dict[str, Any]] = []
-    snooze_targets: List[Tuple[str, str, str]] = []
+    reject_targets: List[Tuple[int, str, str, str, str]] = []
     cnt = 0
     for r_i, mr in enumerate(main_rows[2:], start=3):
         dk = _clean(mr[1] if len(mr) > 1 else "").lower()
@@ -933,17 +949,22 @@ async def _sync_rejected_ie_rows_to_main_sheet(
         meta = rejected_meta[dk]
         prof_id = _clean(mr[2] if len(mr) > 2 else "") or meta["dp_id"]
         comment_text = meta["comment"] or "Rejected by Manager (180-day snooze)"
-        if prof_id:
-            snooze_targets.append((dk, prof_id, comment_text))
+        existing_z = _clean(mr[25] if len(mr) > 25 else "")
+        reject_targets.append((r_i, dk, prof_id, comment_text, existing_z))
         updates.append({"range": f"AJ{r_i}", "values": [["Rejected"]]})
         if not _clean(mr[5] if len(mr) > 5 else ""):
             updates.append({"range": f"F{r_i}", "values": [[now_ist]]})
         cnt += 1
 
     write_apis_enabled = os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() == "true"
-    if write_apis_enabled and snooze_targets:
+    if write_apis_enabled and reject_targets:
         import aiohttp
-        from common.pipeline_engine import TRACXN_CLIENT, TRACXN_KEY_MANAGER, WriteAPI_Domain_Funnel_async
+        from common.pipeline_engine import (
+            TRACXN_CLIENT,
+            TRACXN_KEY_MANAGER,
+            WriteAPI_Domain_Funnel_async,
+            ensure_domain_hashtags_with_retry,
+        )
 
         cf_fid = getattr(TRACXN_CLIENT, "CENTRAL_FUNNEL_ID", "5dc559138787070a80be21ba") if TRACXN_CLIENT else "5dc559138787070a80be21ba"
         tok = ""
@@ -953,14 +974,29 @@ async def _sync_rejected_ie_rows_to_main_sheet(
             tok = await TRACXN_KEY_MANAGER.acquire()
 
         async with aiohttp.ClientSession() as http_sess:
-            for dk, prof_id, comment_text in snooze_targets:
+            for r_i, dk, prof_id, comment_text, existing_z in reject_targets:
+                if prof_id:
+                    try:
+                        s_res = await WriteAPI_Domain_Funnel_async(
+                            prof_id, cf_fid, None, None, cf_fid, "SNOOZED", comment_text, tok, session=http_sess, snooze_days="180"
+                        )
+                        logging.info(f"IE Reject Snooze (180d) for {dk} ({prof_id}): {s_res} | comment={comment_text!r}")
+                    except Exception as snz_err:
+                        logging.warning(f"IE Reject Snooze error for {dk} ({prof_id}): {snz_err}")
                 try:
-                    s_res = await WriteAPI_Domain_Funnel_async(
-                        prof_id, cf_fid, None, None, cf_fid, "SNOOZED", comment_text, tok, session=http_sess, snooze_days="180"
+                    tag_res = await ensure_domain_hashtags_with_retry(
+                        dk,
+                        REJECT_TAG_REMOVAL_HASHTAG,
+                        token=tok,
+                        session=http_sess,
+                        domain_profile_id=prof_id,
                     )
-                    logging.info(f"IE Reject Snooze (180d) for {dk} ({prof_id}): {s_res} | comment={comment_text!r}")
-                except Exception as snz_err:
-                    logging.warning(f"IE Reject Snooze error for {dk} ({prof_id}): {snz_err}")
+                    logging.info(f"IE Reject Hashtag '{REJECT_TAG_REMOVAL_HASHTAG}' for {dk} ({prof_id}): {tag_res}")
+                    if str(tag_res).strip().upper() in ("YES", "TRUE"):
+                        merged_z = _merge_hashtag_cell(existing_z, REJECT_TAG_REMOVAL_HASHTAG)
+                        updates.append({"range": f"Z{r_i}", "values": [[merged_z]]})
+                except Exception as tag_err:
+                    logging.warning(f"IE Reject Hashtag error for {dk} ({prof_id}): {tag_err}")
 
     if updates:
         await ws_main.batch_update(updates, value_input_option="USER_ENTERED")

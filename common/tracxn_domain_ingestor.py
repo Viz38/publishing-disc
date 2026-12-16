@@ -145,6 +145,41 @@ def retry_call(fn, max_retries=10, delay=5, on_rate_limit=None):
             time.sleep(sleep_time)
             delay = min(delay * 2, 60)
 
+EXCLUDED_OR_REJECT_HASHTAG = "bu_OR_tagremoval"
+
+
+def ensure_payload_excludes_hashtag(payload: Dict[str, Any], tag: str = EXCLUDED_OR_REJECT_HASHTAG) -> Dict[str, Any]:
+    """Ensure Tracxn query payload's `filter.and` excludes `tag` (both string and list forms)."""
+    if not isinstance(payload, dict) or not tag:
+        return payload
+    flt = payload.setdefault("filter", {})
+    if not isinstance(flt, dict):
+        return payload
+    and_list = flt.get("and")
+    if not isinstance(and_list, list):
+        and_list = []
+        flt["and"] = and_list
+    has_str = False
+    has_list = False
+    tag_low = tag.lower()
+    for clause in and_list:
+        if not isinstance(clause, dict):
+            continue
+        not_obj = clause.get("not")
+        if not isinstance(not_obj, dict):
+            continue
+        ht = not_obj.get("hashTags")
+        if isinstance(ht, str) and ht.strip().lower() == tag_low:
+            has_str = True
+        elif isinstance(ht, list) and any(str(x).strip().lower() == tag_low for x in ht):
+            has_list = True
+    if not has_str:
+        and_list.append({"not": {"hashTags": tag}})
+    if not has_list:
+        and_list.append({"not": {"hashTags": [tag]}})
+    return payload
+
+
 class TracxnDomainIngestor:
     def __init__(self, key_manager: Optional[TracxnKeyManager] = None):
         self.key_manager = key_manager or TracxnKeyManager()
@@ -901,7 +936,8 @@ class TracxnDomainIngestor:
 
                 if custom_payload_template:
                     query_payload = json.loads(json.dumps(custom_payload_template))
-                    payload_str = raw_payload.strip()
+                    ensure_payload_excludes_hashtag(query_payload, EXCLUDED_OR_REJECT_HASHTAG)
+                    payload_str = json.dumps(query_payload)
                 else:
                     query_payload = {
                         "sort": [{"sortField": "funnelStatusUpdatedDate", "order": "ASC"}],
@@ -914,6 +950,7 @@ class TracxnDomainIngestor:
                         "datatype": "companies",
                         "dataset": "funnelassignment"
                     }
+                    ensure_payload_excludes_hashtag(query_payload, EXCLUDED_OR_REJECT_HASHTAG)
                     payload_str = json.dumps(query_payload)
 
                 # If assigned budget is already satisfied from previous funnels,

@@ -98,6 +98,23 @@ def is_domain_leaked(item: Dict[str, Any]) -> Tuple[bool, str]:
                 if s_item.get("type") == "FEED" or s_item.get("feedName") or s_item.get("feedCurationType"):
                     return True, "feed_tagged"
 
+    # 4. Criteria 4: Manager-rejected domains tagged for OR tag removal
+    raw_tags: List[str] = []
+    kw_obj = item.get("keywords")
+    if isinstance(kw_obj, dict):
+        ht = kw_obj.get("hashTags") or kw_obj.get("HASHTAGS")
+        if isinstance(ht, list):
+            raw_tags.extend(str(t).strip() for t in ht if t)
+        elif isinstance(ht, str) and ht.strip():
+            raw_tags.append(ht.strip())
+    top_ht = item.get("hashTags")
+    if isinstance(top_ht, list):
+        raw_tags.extend(str(t).strip() for t in top_ht if t)
+    elif isinstance(top_ht, str) and top_ht.strip():
+        raw_tags.append(top_ht.strip())
+    if any(t.lower() == "bu_or_tagremoval" for t in raw_tags):
+        return True, "bu_OR_tagremoval"
+
     return False, ""
 
 
