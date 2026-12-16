@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Fix OR Per-Date Filtering, Header-Safe Longlist Upsert & Restore Row 44/50 (`@32`)
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@32`)
+- `Temp_Test/test_mis_and_roster_gs.cjs`
+- `Temp_Test/backfill_central_mis_and_ie_history.py`
+Reason:
+1. Filtered `OR Console` rows in `readAllProductionDomainRows_(targetDateDmy)` strictly by row timestamp (`Engine Pick/Clear Time`, `Pick/Clear Time`) == `targetDateDmy` so multi-day rows accumulating on `OR Console` are never double-counted into a single day's MIS row.
+2. Made `upsertLonglistRowsByDate_()` map existing Longlist columns strictly by header name instead of positional index so schema column additions (like `Optional Contact (Unique)`) can never shift historical columns.
+3. Re-applied clean backfill across all FWD & OR tabs so Row 44 (`Optional Contact Fields Captured`, unique domains) and Row 50 (`Publishing`, unique published domains) are populated and unshifted on both `FWD - Processing MIS` and `OR - Processing MIS`.
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed, including prior-day OR row exclusion test)
+
 ## [2026-12-16] Populate Row 44/50 Unique Domain Counts & Rename All FWD/OR MIS Tabs (`@31`)
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@31`)
