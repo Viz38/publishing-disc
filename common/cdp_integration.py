@@ -667,9 +667,8 @@ async def publish_cdp_to_tracxn_async(
             if phones_out:
                 hm["domainPhoneList"] = {"value": phones_out}
 
-    from common.sr_integration import is_valid_sd_ld
-    sd_val = str(cdp_res.get("sd") or "").strip()
-    ld_val = str(cdp_res.get("ld") or "").strip()
+    from common.sr_integration import is_valid_sd_ld, sanitize_sd_ld_pair
+    sd_val, ld_val = sanitize_sd_ld_pair(cdp_res.get("sd"), cdp_res.get("ld"))
     if is_valid_sd_ld(sd_val, ld_val):
         hm["shortDescription"] = {"value": sd_val}
         hm["description"] = {"value": ld_val}
