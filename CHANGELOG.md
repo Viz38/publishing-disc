@@ -1,6 +1,19 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Unified Central MIS HTML Dashboard (`@27`), Human-Readable Daily Longlist & Live IE Tracking
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@27` on `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+- `Temp_Test/mis_email_clasp/mis_email.js` (pushed & deployed `@27`)
+- `Temp_Test/mis_email_clasp/mis_5_emails.js` (pushed & deployed `@27`)
+- `Temp_Test/mis_email_clasp/dashboard.html` (pushed & deployed `@27`)
+Reason:
+1. Updated `Longlist (Processing)` (`gid=1790464874`) to write human-readable daily tracking headers including daily `IE Domains Assigned`, `IE Domains Completed`, `OR SS Done`, `OD SS Done`, and `LLM Daily Cost (INR)`, and mirrored prior historical dates from Roster `IE - Assignment History` (`1zdO4I...`) into `Longlist (Manual Assignments)` (`gid=1770360053`) idempotently.
+2. Fixed truncated HTML/email table ranges (`Processing - MIS v3` `A1:D58`, `Manual Assignments - MIS` `A1:N56`, full `Processing Payload - MIS` `A1:W` and `Payload - MIS` `A1:F` with sub-filter expand toggle).
+3. Replaced the legacy Sheet1-only tunnel fetch in `dashboard.html` with native Apps Script endpoints (`getOverviewLiveAnalytics`, `getIeTrackerDashboardData`, `getLonglistDashboardData`) and upgraded the Web App into a 7-tab one-place dashboard including Live IE Roster Workload (`In`/`Out`, Assigned/Completed `%`, Pending, console links), Daily IE History, all 5 Longlist views with SVG 14-day trend charts, and CSV exports.
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites + inline HTML JS syntax check passed)
+
 ## [2026-12-16] Central MIS Live Apps Script Sync (`count (pct%)`), Legacy Python MIS Guard & Roster Assignment History Fix
 Files changed:
 - `Sheet1/api.py`
