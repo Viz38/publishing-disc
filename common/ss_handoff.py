@@ -602,7 +602,28 @@ async def _reassociate_missing_tdp(
 
 
 _SS_WS_CACHE: Dict[int, Dict[str, Any]] = {}
-_SS_CACHE_TTL_SEC = 300.0
+_SS_WS_TTL_SEC = 900.0
+_SS_DOMAINS_TTL_SEC = 15.0
+
+
+async def _ws_get_col_c_domains(ws: Any) -> set:
+    """Fetches only Column C (Domain) from SS Console for fast, low-quota cross-sheet deduplication."""
+    if hasattr(ws, "col_values"):
+        col_c = await ws.col_values(3)
+        raw_doms = col_c[1:] if col_c else []
+    else:
+        rows = await _ws_get_all_values(ws)
+        raw_doms = [r[2] for r in rows[1:] if len(r) > 2]
+    out = set()
+    for val in raw_doms:
+        c = _clean(val)
+        if not c:
+            continue
+        out.add(c.lower())
+        norm = _norm_domain(c)
+        if norm:
+            out.add(norm)
+    return out
 
 
 async def push_published_domains_to_ss(
@@ -613,8 +634,9 @@ async def push_published_domains_to_ss(
 ) -> int:
     """
     Append newly published domains to the SS Handoff sheet (`Console`),
-    deduplicated against a cached existing Domain (Col C, idx 2) set so concurrent
-    per-domain calls do not trigger Google Sheets 429 quota storms.
+    strictly deduplicated by normalized Domain (Col C, idx 2) using a cached
+    worksheet handle (15m TTL) + lightweight Col C refresh (15s TTL) so
+    concurrent multi-desktop engines never paste duplicate domains or hit 429s.
     """
     if not published_records or not SS_HANDOFF_SHEET_ID:
         return 0
@@ -641,20 +663,29 @@ async def push_published_domains_to_ss(
         if (
             agc is None
             and cache_entry is not None
-            and (now_m - cache_entry.get("ts", 0.0)) < _SS_CACHE_TTL_SEC
+            and (now_m - cache_entry.get("ws_ts", 0.0)) < _SS_WS_TTL_SEC
             and cache_entry.get("ws") is not None
         ):
             ws = cache_entry["ws"]
             existing_domains = cache_entry["existing_domains"]
+            if (now_m - cache_entry.get("dom_ts", 0.0)) >= _SS_DOMAINS_TTL_SEC:
+                try:
+                    fresh_doms = await _ws_get_col_c_domains(ws)
+                    existing_domains.update(fresh_doms)
+                    cache_entry["dom_ts"] = _time.monotonic()
+                except Exception:
+                    _SS_WS_CACHE.pop(loop_id, None)
+                    raise
         else:
             agc_resolved = await _ensure_agc(agc)
             sh = await _open_sheet_with_failover(agc_resolved, SS_HANDOFF_SHEET_ID)
             ws = await _get_ws_by_gid_or_name(sh, SS_HANDOFF_GID, SS_HANDOFF_TAB_NAME)
-            existing_rows = await _ws_get_all_values(ws)
-            existing_domains = {_norm_domain(r[2]) for r in existing_rows[1:] if len(r) > 2 and _clean(r[2])}
+            existing_domains = await _ws_get_col_c_domains(ws)
             if agc is None:
+                now_saved = _time.monotonic()
                 _SS_WS_CACHE[loop_id] = {
-                    "ts": _time.monotonic(),
+                    "ws_ts": now_saved,
+                    "dom_ts": now_saved,
                     "ws": ws,
                     "existing_domains": existing_domains,
                 }
@@ -662,6 +693,7 @@ async def push_published_domains_to_ss(
         pending = [
             rec for rec in clean_recs
             if _norm_domain(rec.get("domain", "")) not in existing_domains
+            and _clean(rec.get("domain", "")).lower() not in existing_domains
         ]
         if not pending:
             return 0
@@ -729,13 +761,28 @@ async def push_published_domains_to_ss(
             rows_to_append.append(build_ss_handoff_row(rec_with_meta, {}, ctype, shared_ts))
 
         if rows_to_append:
+            # Final uniqueness guard before append (also catches any domain added by another host mid-call)
+            final_rows: List[List[str]] = []
+            seen_final: set = set()
+            for r_app in rows_to_append:
+                d_raw = _clean(r_app[2]) if len(r_app) > 2 else ""
+                d_norm = _norm_domain(d_raw)
+                if not d_norm or d_norm in existing_domains or d_raw.lower() in existing_domains or d_norm in seen_final:
+                    continue
+                seen_final.add(d_norm)
+                final_rows.append(r_app)
+            if not final_rows:
+                return 0
             try:
-                await ws.append_rows(rows_to_append, value_input_option="USER_ENTERED")
+                await ws.append_rows(final_rows, value_input_option="USER_ENTERED")
             except Exception:
                 _SS_WS_CACHE.pop(loop_id, None)
                 raise
-            for r_app in rows_to_append:
-                if len(r_app) > 2 and _clean(r_app[2]):
-                    existing_domains.add(_norm_domain(r_app[2]))
-            logger.info(f"📤 SS Handoff: Appended {len(rows_to_append)} published domain(s) to '{getattr(ws, 'title', SS_HANDOFF_TAB_NAME)}'.")
-        return len(rows_to_append)
+            for r_app in final_rows:
+                d_raw = _clean(r_app[2]) if len(r_app) > 2 else ""
+                if d_raw:
+                    existing_domains.add(d_raw.lower())
+                    existing_domains.add(_norm_domain(d_raw))
+            logger.info(f"📤 SS Handoff: Appended {len(final_rows)} unique published domain(s) to '{getattr(ws, 'title', SS_HANDOFF_TAB_NAME)}'.")
+            return len(final_rows)
+        return 0

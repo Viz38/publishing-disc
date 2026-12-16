@@ -1,6 +1,14 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Enforce Strict Cross-Sheet Uniqueness on SS Console (`1aUrcs...`) Appends
+Files changed:
+- `common/ss_handoff.py`
+Reason:
+Added `_ws_get_col_c_domains()` with a 15s Col C refresh on top of the 15m cached worksheet handle (plus a final pre-append uniqueness guard across both raw lowercase and normalized registrable domains) so concurrent FWD-1..4 processes across Desktop-5080 and Desktop-5321 never paste duplicate domains into `1aUrcs...` (`SS Console`) while keeping Google Sheets quota usage minimal.
+Related tests:
+- Full Operations suite (26/26 passed)
+
 ## [2026-12-16] Allow Parallel CDP Manual Curation Without Waiting for Discovery/Company Curation
 Files changed:
 - `common/ie_router.py`
