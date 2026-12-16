@@ -1,6 +1,21 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Fix `track_multi_jobs_and_aggregate` TypeError, Strict SD/LD Formatting, Reopen Newly Publishable >=1 CDP Rows & Cascading 21-Col Dashboard
+Files changed:
+- `common/tech_crawler.py`
+- `common/sr_integration.py`
+- `common/pipeline_engine.py`
+- `status_dashboard.gs` (pushed live via `clasp` from `Temp_Test/live_appscript_audit/status_dashboard.js`)
+Reason:
+1. Added `fetch_markdown: bool = True, fetch_html: bool = True` parameters to `TechCrawlerClient.track_multi_jobs_and_aggregate()` in `common/tech_crawler.py` to fix the `TypeError: got an unexpected keyword argument 'fetch_markdown'` that caused 1,729 bogus scraping failures across carried-over legacy TC Job IDs.
+2. Enforced strict SD/LD formatting in `common/sr_integration.py` (`_clean_strict_desc_text()`, `is_valid_sd_ld()`, `sanitize_sd_ld_pair()`): strips accidental markdown/labels/quotes/`Domain URL :` prefixes, forbids trailing periods on SD, and rejects duplicate `SD == LD` or `len(LD) <= len(SD)`.
+3. Updated `is_row_fully_completed()` in `common/pipeline_engine.py` so already-moved unpublished rows that now satisfy `Company Name + >=1 of (FY, Address, LinkedIn)` are reopened for immediate publishing & SS handoff on restart.
+4. Updated Apps Script dashboard (`status_dashboard.gs` / `clasp push`) to 21 columns (`A..U`): renamed Col G to `Scraping` (`tcSuccess / total`), added Col I `Industry Predicted` (`industry / sdLd`), set `SD/LD` (`sdLd / tcSuccess`), `Feed Predicted` (`feed / sdLd`), `CDP Passed` (`cdpPassed / feedCheckYes` using `>=1` core CDP), and simplified Table 2 cell `D19` to `"<N> Fleet Running"` / `"All Idle"`.
+Related tests:
+- `Temp_Test/test_sd_ld_cdp_borders.py`, `Temp_Test/test_legacy_today_waterfall_carryover.py`, `Temp_Test/test_upgrade_backward_compat.py` (21/21 passed)
+- `node --check status_dashboard.js` & `clasp push --force` (passed)
+
 ## [2026-12-16] Fix Phase 2 SD/LD Off-By-1 Bug, Relax CDP Publishing Rule (>=1 Core), Enforce Section Left Borders & Startup Carryover Ordering
 Files changed:
 - `common/sr_integration.py`

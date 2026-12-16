@@ -276,7 +276,9 @@ function emptyAuditMetrics_() {
     tcResolved: 0,
     tcSuccess: 0,
     sdLd: 0,
+    industryPredicted: 0,
     feedPredicted: 0,
+    feedCheckYes: 0,
     manualDomains: 0,
     cdpPassed: 0,
     companyName: 0,
@@ -336,13 +338,39 @@ function auditFwdSheetDynamically(sheetId, tabName) {
       // Col AH (33): SD, Col AI (34): LD
       var sd = (lastCol > 33 && r[33]) ? String(r[33]).trim() : '';
       var ld = (lastCol > 34 && r[34]) ? String(r[34]).trim() : '';
-      var hasSdLd = (sd.length >= 10 && sd.toUpperCase() !== 'SUCCESS' && ld.length >= 20);
+      var sdUp = sd.toUpperCase();
+      var ldUp = ld.toUpperCase();
+      var hasSdLd = (
+        sd.length >= 10 &&
+        ld.length >= 20 &&
+        sdUp !== 'SUCCESS' && sdUp !== 'NO_DATA' && sdUp !== 'PARKED_LLM' &&
+        ldUp !== 'NO_DATA' && ldUp !== 'PARKED_LLM' &&
+        ld.indexOf('Domain URL :') !== 0
+      );
       if (hasSdLd) m.sdLd++;
+
+      // Col AJ (35): Industry Number, Col AK (36): Industry Name
+      var ifNum = (lastCol > 35 && r[35]) ? String(r[35]).trim() : '';
+      var ifName = (lastCol > 36 && r[36]) ? String(r[36]).trim() : '';
+      var ifNumUp = ifNum.toUpperCase();
+      var hasIndustry = Boolean(
+        (ifNum || ifName) &&
+        ifNumUp !== 'FAILED' && ifNumUp !== 'ESCALATED' &&
+        ifNumUp !== 'MARKED_IRRELEVANT' && ifNumUp !== 'SNOOZED'
+      );
+      if (hasIndustry) m.industryPredicted++;
 
       // Col AM (38): Feed Number, Col AN (39): Feed Name
       var feedNum = (lastCol > 38 && r[38]) ? String(r[38]).trim() : '';
       var feedName = (lastCol > 39 && r[39]) ? String(r[39]).trim() : '';
-      if (feedNum || feedName) m.feedPredicted++;
+      var feedNumUp = feedNum.toUpperCase();
+      var hasFeed = Boolean((feedNum || feedName) && feedNumUp !== 'FAILED' && feedNumUp !== 'ESCALATED');
+      if (hasFeed) m.feedPredicted++;
+
+      // Col AP (41): Feed Verification (Yes -> eligible input for CDP Passed)
+      var feedVer = (lastCol > 41 && r[41]) ? String(r[41]).trim().toLowerCase() : '';
+      var isFeedCheckYes = Boolean(hasIndustry && hasFeed && feedVer.indexOf('yes') === 0);
+      if (isFeedCheckYes) m.feedCheckYes++;
 
       // Cols AX..BE (49..56): 8 Company Data Points
       var hasName = (lastCol > 49) && isValidCdpVal_(r[49]);
@@ -363,20 +391,22 @@ function auditFwdSheetDynamically(sheetId, tabName) {
       if (hasEmail) m.email++;
       if (hasPhone) m.phone++;
 
+      // Minimum CDP requirement: Company Name + at least 1 of (FY, Address, LinkedIn), among Feed Check == Yes domains
       var cdpCoreCount = (hasFy ? 1 : 0) + (hasAddr ? 1 : 0) + (hasLi ? 1 : 0);
-      if (hasName && cdpCoreCount >= 2) m.cdpPassed++;
+      if (isFeedCheckYes && hasName && cdpCoreCount >= 1) m.cdpPassed++;
 
       // Col BF (57): Published Status
       var pubStatus = (lastCol > 57 && r[57]) ? String(r[57]).trim().toUpperCase() : '';
       var isPublished = (pubStatus === 'PUBLISHED' || pubStatus === 'ALREADY_PUBLISHED' || pubStatus === 'ALREADY PUBLISHED');
       if (isPublished) m.published++;
 
-      // Cols BG..BJ (58..61): Manual Curation routing
+      // Cols BG..BJ (58..61): Manual Curation routing (ignore 'Skipped (Non-P0)')
       var curType = (lastCol > 58 && r[58]) ? String(r[58]).trim() : '';
       var manWork = (lastCol > 59 && r[59]) ? String(r[59]).trim() : '';
       var curSheet = (lastCol > 60 && r[60]) ? String(r[60]).trim() : '';
       var cdpSheet = (lastCol > 61 && r[61]) ? String(r[61]).trim() : '';
-      var isManual = Boolean(curType || manWork || curSheet || cdpSheet);
+      var manWorkClean = (manWork.toLowerCase().indexOf('skipped') === 0) ? '' : manWork;
+      var isManual = Boolean(manWorkClean || curSheet || cdpSheet);
       if (isManual) m.manualDomains++;
 
       // Completed definition: Published, Rejected, Manual Routed, Terminal Scrape Exit, or Movements Done
@@ -442,12 +472,39 @@ function auditOrSheetDynamically(sheetId, tabName) {
       // Col M (12): SD, Col N (13): LD
       var sd = (lastCol > 12 && r[12]) ? String(r[12]).trim() : '';
       var ld = (lastCol > 13 && r[13]) ? String(r[13]).trim() : '';
-      if (sd.length >= 10 && sd.toUpperCase() !== 'SUCCESS' && ld.length >= 20) m.sdLd++;
+      var sdUp = sd.toUpperCase();
+      var ldUp = ld.toUpperCase();
+      if (
+        sd.length >= 10 &&
+        ld.length >= 20 &&
+        sdUp !== 'SUCCESS' && sdUp !== 'NO_DATA' && sdUp !== 'PARKED_LLM' &&
+        ldUp !== 'NO_DATA' && ldUp !== 'PARKED_LLM'
+      ) {
+        m.sdLd++;
+      }
+
+      // Col O (14): Industry Number, Col P (15): Industry Name
+      var ifNum = (lastCol > 14 && r[14]) ? String(r[14]).trim() : '';
+      var ifName = (lastCol > 15 && r[15]) ? String(r[15]).trim() : '';
+      var ifNumUp = ifNum.toUpperCase();
+      var hasIndustry = Boolean(
+        (ifNum || ifName) &&
+        ifNumUp !== 'FAILED' && ifNumUp !== 'ESCALATED' &&
+        ifNumUp !== 'MARKED_IRRELEVANT' && ifNumUp !== 'SNOOZED'
+      );
+      if (hasIndustry) m.industryPredicted++;
 
       // Col R (17): Feed Number, Col S (18): Feed Name
       var feedNum = (lastCol > 17 && r[17]) ? String(r[17]).trim() : '';
       var feedName = (lastCol > 18 && r[18]) ? String(r[18]).trim() : '';
-      if (feedNum || feedName) m.feedPredicted++;
+      var feedNumUp = feedNum.toUpperCase();
+      var hasFeed = Boolean((feedNum || feedName) && feedNumUp !== 'FAILED' && feedNumUp !== 'ESCALATED');
+      if (hasFeed) m.feedPredicted++;
+
+      // Col U (20): Feed Verification
+      var feedVer = (lastCol > 20 && r[20]) ? String(r[20]).trim().toLowerCase() : '';
+      var isFeedCheckYes = Boolean(hasIndustry && hasFeed && feedVer.indexOf('yes') === 0);
+      if (isFeedCheckYes) m.feedCheckYes++;
 
       // Cols AB..AI (27..34): 8 Company Data Points
       var hasName = (lastCol > 27) && isValidCdpVal_(r[27]);
@@ -469,7 +526,7 @@ function auditOrSheetDynamically(sheetId, tabName) {
       if (hasPhone) m.phone++;
 
       var cdpCoreCount = (hasFy ? 1 : 0) + (hasAddr ? 1 : 0) + (hasLi ? 1 : 0);
-      if (hasName && cdpCoreCount >= 2) m.cdpPassed++;
+      if (isFeedCheckYes && hasName && cdpCoreCount >= 1) m.cdpPassed++;
 
       // Col AJ (35): Published Status
       var pubStatus = (lastCol > 35 && r[35]) ? String(r[35]).trim().toUpperCase() : '';
@@ -481,7 +538,8 @@ function auditOrSheetDynamically(sheetId, tabName) {
       var manWork = (lastCol > 37 && r[37]) ? String(r[37]).trim() : '';
       var curSheet = (lastCol > 38 && r[38]) ? String(r[38]).trim() : '';
       var cdpSheet = (lastCol > 39 && r[39]) ? String(r[39]).trim() : '';
-      var isManual = Boolean(curType || manWork || curSheet || cdpSheet);
+      var manWorkClean = (manWork.toLowerCase().indexOf('skipped') === 0) ? '' : manWork;
+      var isManual = Boolean(manWorkClean || curSheet || cdpSheet);
       if (isManual) m.manualDomains++;
 
       // Completed definition
@@ -623,8 +681,8 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     sheet = ss.insertSheet(cfg.tabName);
   }
 
-  var TOTAL_COLS = 20;
-  // Ensure grid has at least 20 columns and enough rows before clearing/writing
+  var TOTAL_COLS = 21;
+  // Ensure grid has at least 21 columns and enough rows before clearing/writing
   if (sheet.getMaxColumns() < TOTAL_COLS) {
     sheet.insertColumnsAfter(sheet.getMaxColumns(), TOTAL_COLS - sheet.getMaxColumns());
   }
@@ -774,7 +832,9 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     totals.tcResolved += audit.tcResolved;
     totals.tcSuccess += audit.tcSuccess;
     totals.sdLd += audit.sdLd;
+    totals.industryPredicted += audit.industryPredicted;
     totals.feedPredicted += audit.feedPredicted;
+    totals.feedCheckYes += audit.feedCheckYes;
     totals.manualDomains += audit.manualDomains;
     totals.cdpPassed += audit.cdpPassed;
     totals.companyName += audit.companyName;
@@ -795,11 +855,12 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       completed: completed,
       total: tot,
       pct: pct,
-      tc: Utilities.formatString('%s / %s', audit.tcResolved.toLocaleString(), tot.toLocaleString()),
-      sdLd: Utilities.formatString('%s / %s', audit.sdLd.toLocaleString(), Math.max(audit.tcSuccess, audit.sdLd).toLocaleString()),
+      scraping: Utilities.formatString('%s / %s', audit.tcSuccess.toLocaleString(), tot.toLocaleString()),
+      sdLd: Utilities.formatString('%s / %s', audit.sdLd.toLocaleString(), audit.tcSuccess.toLocaleString()),
+      industryPredicted: Utilities.formatString('%s / %s', audit.industryPredicted.toLocaleString(), audit.sdLd.toLocaleString()),
       feedPredicted: Utilities.formatString('%s / %s', audit.feedPredicted.toLocaleString(), audit.sdLd.toLocaleString()),
       manualDomains: audit.manualDomains,
-      cdpPassed: Utilities.formatString('%s / %s', audit.cdpPassed.toLocaleString(), tot.toLocaleString()),
+      cdpPassed: Utilities.formatString('%s / %s', audit.cdpPassed.toLocaleString(), audit.feedCheckYes.toLocaleString()),
       companyName: audit.companyName,
       fy: audit.fy,
       logo: audit.logo,
@@ -875,7 +936,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       bg: '#EFF6FF'
     },
     {
-      rangeTitle: 'K4:T4', rangeVal: 'K5:T5',
+      rangeTitle: 'K4:U4', rangeVal: 'K5:U5',
       title: 'ACTIVE GEMINI KEYS',
       val: maxActiveGeminiKeys + ' / ' + cfg.keys.totalGeminiKeys + ' Active',
       bg: '#EFF6FF'
@@ -928,8 +989,9 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     'Completed',
     'Total Rows',
     'Progress %',
-    'Tech Crawler',
+    'Scraping',
     'SD/LD',
+    'Industry Predicted',
     'Feed Predicted',
     'Manual Domains',
     'CDP Passed',
@@ -962,8 +1024,9 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       r.completed,
       r.total,
       r.pct,
-      r.tc,
+      r.scraping,
       r.sdLd,
+      r.industryPredicted,
       r.feedPredicted,
       r.manualDomains,
       r.cdpPassed,
@@ -988,8 +1051,8 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
 
   sheet.getRange(dataStartRow, 4, engineRowValues.length, 2).setNumberFormat('#,##0');
   sheet.getRange(dataStartRow, 6, engineRowValues.length, 1).setNumberFormat('0.0%');
-  sheet.getRange(dataStartRow, 10, engineRowValues.length, 1).setNumberFormat('#,##0');
-  sheet.getRange(dataStartRow, 12, engineRowValues.length, 9).setNumberFormat('#,##0');
+  sheet.getRange(dataStartRow, 11, engineRowValues.length, 1).setNumberFormat('#,##0');
+  sheet.getRange(dataStartRow, 13, engineRowValues.length, 9).setNumberFormat('#,##0');
 
   for (var r = 0; r < engineRowValues.length; r++) {
     var rIdx = dataStartRow + r;
@@ -1021,11 +1084,12 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     totals.completed,
     totals.total,
     overallPct,
-    Utilities.formatString('%s / %s', totals.tcResolved.toLocaleString(), totals.total.toLocaleString()),
-    Utilities.formatString('%s / %s', totals.sdLd.toLocaleString(), Math.max(totals.tcSuccess, totals.sdLd).toLocaleString()),
+    Utilities.formatString('%s / %s', totals.tcSuccess.toLocaleString(), totals.total.toLocaleString()),
+    Utilities.formatString('%s / %s', totals.sdLd.toLocaleString(), totals.tcSuccess.toLocaleString()),
+    Utilities.formatString('%s / %s', totals.industryPredicted.toLocaleString(), totals.sdLd.toLocaleString()),
     Utilities.formatString('%s / %s', totals.feedPredicted.toLocaleString(), totals.sdLd.toLocaleString()),
     totals.manualDomains,
-    Utilities.formatString('%s / %s', totals.cdpPassed.toLocaleString(), totals.total.toLocaleString()),
+    Utilities.formatString('%s / %s', totals.cdpPassed.toLocaleString(), totals.feedCheckYes.toLocaleString()),
     totals.companyName,
     totals.fy,
     totals.logo,
@@ -1048,8 +1112,8 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
 
   sheet.getRange(engineTotalIdx, 4, 1, 2).setNumberFormat('#,##0');
   sheet.getRange(engineTotalIdx, 6).setNumberFormat('0.0%');
-  sheet.getRange(engineTotalIdx, 10).setNumberFormat('#,##0');
-  sheet.getRange(engineTotalIdx, 12, 1, 9).setNumberFormat('#,##0');
+  sheet.getRange(engineTotalIdx, 11).setNumberFormat('#,##0');
+  sheet.getRange(engineTotalIdx, 13, 1, 9).setNumberFormat('#,##0');
   sheet.setRowHeight(engineTotalIdx, 30);
 
   sheet.getRange(8, 1, engineRowValues.length + 2, TOTAL_COLS)
@@ -1094,7 +1158,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     .setFontSize(10)
     .setHorizontalAlignment('center')
     .setVerticalAlignment('middle');
-  sheet.getRange(t2HeaderRow, 12, 1, 8).merge().setValue('Network Route')
+  sheet.getRange(t2HeaderRow, 12, 1, 9).merge().setValue('Network Route')
     .setBackground('#334155')
     .setFontColor('#FFFFFF')
     .setFontFamily('Arial')
@@ -1102,7 +1166,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     .setFontSize(10)
     .setHorizontalAlignment('center')
     .setVerticalAlignment('middle');
-  sheet.getRange(t2HeaderRow, 20).setValue('Active IE')
+  sheet.getRange(t2HeaderRow, 21).setValue('Active IE')
     .setBackground('#334155')
     .setFontColor('#FFFFFF')
     .setFontFamily('Arial')
@@ -1160,7 +1224,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       .setFontSize(10)
       .setHorizontalAlignment('center')
       .setVerticalAlignment('middle');
-    sheet.getRange(rowNum, 12, 1, 8).merge().setValue(d.networkRoute)
+    sheet.getRange(rowNum, 12, 1, 9).merge().setValue(d.networkRoute)
       .setBackground('#FFFFFF')
       .setFontColor('#475569')
       .setFontFamily('Arial')
@@ -1169,7 +1233,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       .setVerticalAlignment('middle');
 
     var activeIeCellVal = (dIdx === 0) ? mgrLabel : (dIdx === 1 ? ieLabel : '');
-    sheet.getRange(rowNum, 20).setValue(activeIeCellVal)
+    sheet.getRange(rowNum, 21).setValue(activeIeCellVal)
       .setBackground('#F8FAFC')
       .setFontColor('#0F172A')
       .setFontFamily('Arial')
@@ -1193,13 +1257,13 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
   var avgCpu = (onlineDevCount > 0) ? (sumCpu / onlineDevCount / 100) : 0;
   var avgRam = (onlineDevCount > 0) ? (sumRam / onlineDevCount / 100) : 0;
   var fleetOverallHealth = (onlineDevCount === cfg.devices.length) ? '🟢 Optimal Load' : (onlineDevCount > 0 ? '⚠️ Degraded' : '🔴 Offline');
-  var runningNames = sheetRows.filter(function(r) { return r.status.indexOf('RUNNING') !== -1; }).map(function(r) { return r.name; }).join(', ');
+  var fleetRunningSummary = activePipelines > 0 ? (activePipelines + ' Fleet Running') : 'All Idle';
 
   var t2SummaryLeft = [
     cfg.fleetSummaryLabel,
     (onlineDevCount > 0 ? '🟢 ' : '🔴 ') + onlineDevCount + '/' + cfg.devices.length + ' Online',
     activePipelines + ' / ' + cfg.targets.length + ' Running',
-    runningNames || 'All Idle',
+    fleetRunningSummary,
     totalWorkersActive + ' Total Workers',
     avgCpu,
     avgRam,
@@ -1217,7 +1281,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     .setFontSize(10)
     .setHorizontalAlignment('center')
     .setVerticalAlignment('middle');
-  sheet.getRange(t2TotalRow, 12, 1, 8).merge().setValue('Cloudflare Zero Trust Tunnel')
+  sheet.getRange(t2TotalRow, 12, 1, 9).merge().setValue('Cloudflare Zero Trust Tunnel')
     .setBackground('#0F172A')
     .setFontColor('#94A3B8')
     .setFontFamily('Arial')
@@ -1230,7 +1294,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     (rosterCounts.activeManagers + rosterCounts.activeIes) + '/' +
     (rosterCounts.totalManagers + rosterCounts.totalIes) + ' Active'
   );
-  sheet.getRange(t2TotalRow, 20).setValue(t2SummaryIe)
+  sheet.getRange(t2TotalRow, 21).setValue(t2SummaryIe)
     .setBackground('#0F172A')
     .setFontColor('#FFFFFF')
     .setFontFamily('Arial')
@@ -1245,10 +1309,10 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
   sheet.getRange(t2HeaderRow, 1, cfg.devices.length + 2, TOTAL_COLS)
     .setBorder(true, true, true, true, true, true, '#CBD5E1', SpreadsheetApp.BorderStyle.SOLID);
 
-  // Clean 20 Column Widths
+  // Clean 21 Column Widths
   var colWidths = [
-    220, 145, 130, 105, 105, 95, 125, 120, 125, 125,
-    125, 120, 85, 85, 95, 95, 105, 85, 85, 125
+    220, 145, 130, 105, 105, 95, 125, 120, 135, 125,
+    125, 125, 120, 85, 85, 95, 95, 105, 85, 85, 125
   ];
   for (var c = 0; c < colWidths.length; c++) {
     sheet.setColumnWidth(c + 1, colWidths[c]);

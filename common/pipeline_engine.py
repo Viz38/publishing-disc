@@ -505,6 +505,29 @@ def is_row_fully_completed(row: list) -> bool:
     if pub_st in ("PUBLISHED", "ALREADY_PUBLISHED", "REJECTED"):
         return True
 
+    # If movements are DONE but domain is not yet published AND now qualifies under CDP rules
+    # (Company Name + >=1 of FY/Address/LinkedIn), reopen it so the engine publishes & hands off to SS.
+    if not pub_st and len(row) > COL_LINKEDIN:
+        cdp_snapshot = {
+            "company_name": str(row[COL_COMPANY_NAME] or "").strip(),
+            "fy": str(row[COL_FY] or "").strip(),
+            "address": str(row[COL_ADDRESS] or "").strip(),
+            "linkedin": str(row[COL_LINKEDIN] or "").strip(),
+        }
+        if is_cdp_ready_for_publish(
+            str(row[COL_IF_NUM] or "").strip() if len(row) > COL_IF_NUM else "",
+            str(row[COL_FEED_NUM] or "").strip() if len(row) > COL_FEED_NUM else "",
+            str(row[COL_SD] or "").strip() if len(row) > COL_SD else "",
+            str(row[COL_LD] or "").strip() if len(row) > COL_LD else "",
+            str(row[COL_PUBLISH_FUNNEL_NAME] or "").strip() if len(row) > COL_PUBLISH_FUNNEL_NAME else "",
+            str(row[COL_WRITE_API_STATUS] or "").strip() if len(row) > COL_WRITE_API_STATUS else "",
+            str(row[COL_WRITE_API_PF_STATUS] or "").strip() if len(row) > COL_WRITE_API_PF_STATUS else "",
+            str(row[COL_HASHTAGS_ADDED] or "").strip() if len(row) > COL_HASHTAGS_ADDED else "",
+            "Yes",
+            cdp_snapshot,
+        ):
+            return False
+
     return is_row_tracxn_movement_completed(row)
 
 

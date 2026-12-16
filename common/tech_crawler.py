@@ -457,6 +457,8 @@ class TechCrawlerClient:
         session: aiohttp.ClientSession,
         raw_job_ids: str,
         created_timestamp: Optional[float] = None,
+        fetch_markdown: bool = True,
+        fetch_html: bool = True,
     ) -> Dict[str, Any]:
         """
         Tracks all newline-separated TC Job IDs for a domain (homepage + up to 10 internal pages).
@@ -496,11 +498,11 @@ class TechCrawlerClient:
                 if st == "SUCCESS":
                     s3_md = tr.get("s3_markdown") or ""
                     s3_html = tr.get("s3_html") or ""
-                    if s3_md and is_valid_s3_url(s3_md):
+                    if fetch_markdown and s3_md and is_valid_s3_url(s3_md):
                         signed_md = await self.get_signed_s3_url(session, s3_md)
                         if signed_md:
                             md_text = (await self.fetch_raw_markdown(session, signed_md) or "").strip()
-                    if s3_html and is_valid_s3_url(s3_html):
+                    if fetch_html and s3_html and is_valid_s3_url(s3_html):
                         signed_h = await self.get_signed_s3_url(session, s3_html)
                         if signed_h:
                             html_text = (await self.fetch_raw_markdown(session, signed_h) or "").strip()

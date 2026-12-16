@@ -219,16 +219,45 @@ def extract_descriptions(text: str) -> Tuple[str, str]:
     return sd, ld
 
 
+_SD_LD_LABEL_PREFIX_RE = re.compile(
+    r"^(?:\*{1,2}|_{1,2})?\s*(?:Short\s+Description|Long\s+Description|SD|LD)\s*(?:\*{1,2}|_{1,2})?\s*:\s*(?:\*{1,2}|_{1,2})?\s*",
+    flags=re.IGNORECASE,
+)
+
+
+def _clean_strict_desc_text(text: Any) -> str:
+    """Strips Domain URL prefixes, accidental SD:/LD: labels, markdown wrappers, and outer quotes."""
+    s = strip_domain_url_prefix(text)
+    if not s:
+        return ""
+    # Iteratively strip leading markdown/label prefixes & surrounding quotes
+    for _ in range(3):
+        prev = s
+        s = _SD_LD_LABEL_PREFIX_RE.sub("", s).strip()
+        if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'", "`"):
+            s = s[1:-1].strip()
+        s = re.sub(r"^\*{1,2}(.*?)\*{1,2}$", r"\1", s).strip()
+        if s == prev:
+            break
+    return " ".join(s.split())
+
+
 def is_valid_sd_ld(sd: Any, ld: Any) -> bool:
-    """Returns True if both SD and LD are non-empty and not terminal refusal tokens."""
-    sd_s = str(sd or "").strip()
-    ld_s = str(ld or "").strip()
-    return (
-        bool(sd_s)
-        and bool(ld_s)
-        and sd_s.upper() not in INVALID_SR_VALUES
-        and ld_s.upper() not in INVALID_SR_VALUES
-    )
+    """
+    Returns True strictly if both SD and LD are non-empty, not refusal tokens,
+    and distinct (SD is NOT a duplicate copy of the full LD).
+    """
+    sd_s = _clean_strict_desc_text(sd).rstrip(".").strip()
+    ld_s = _clean_strict_desc_text(ld).strip()
+    if not sd_s or not ld_s:
+        return False
+    if sd_s.upper() in INVALID_SR_VALUES or ld_s.upper() in INVALID_SR_VALUES:
+        return False
+    if sd_s.lower() == ld_s.rstrip(".").strip().lower():
+        return False
+    if len(ld_s) <= len(sd_s):
+        return False
+    return True
 
 
 _DOMAIN_PREFIX_RE = re.compile(
@@ -261,7 +290,7 @@ def extract_sd_from_ld(ld: Any) -> str:
       LD = '<Exact 10-word SD>. <Sentence 2>. <Sentence 3>...'
     Preserves abbreviations (U.S., Inc., A.I., e.g.) and decimals (3.5) inside Sentence 1.
     """
-    clean = strip_domain_url_prefix(ld)
+    clean = _clean_strict_desc_text(ld)
     if not clean or clean.upper() in INVALID_SR_VALUES:
         return ""
     clean = " ".join(clean.split())
@@ -283,12 +312,13 @@ def extract_sd_from_ld(ld: Any) -> str:
 
 def sanitize_sd_ld_pair(sd: Any, ld: Any) -> Tuple[str, str]:
     """
-    Normalizes an (SD, LD) pair and heals corrupted duplicate states where:
+    Strictly normalizes an (SD, LD) pair for sheet & Tracxn publishing, stripping
+    accidental markdown/labels/quotes and healing duplicate states where:
       - Phase 2 off-by-1 wrote full LD into SD and left LD empty, OR
       - Both SD and LD hold identical multi-sentence LD paragraphs.
     """
-    sd_s = strip_domain_url_prefix(sd)
-    ld_s = strip_domain_url_prefix(ld)
+    sd_s = _clean_strict_desc_text(sd)
+    ld_s = _clean_strict_desc_text(ld)
 
     if sd_s.upper() in INVALID_SR_VALUES:
         sd_s = sd_s if sd_s.upper() in ("NO_DATA", "PARKED_LLM") else ""
