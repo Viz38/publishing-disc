@@ -938,12 +938,15 @@ async def run_clear_and_fetch_task(sheet_id: str):
     try:
         if "unittest" not in sys.modules:
             reload_all_common_modules()
-        try:
-            from common.mis_reporter import run_all_daily_mis_updates
-            mis_res = await asyncio.to_thread(run_all_daily_mis_updates)
-            logger.info(f"📊 Daily MIS updates completed: {mis_res}")
-        except Exception as mis_err:
-            logger.warning(f"⚠️ Daily MIS update error (continuing clear-and-fetch): {mis_err}")
+        if os.getenv("ENABLE_PYTHON_LEGACY_MIS_WRITER", "false").strip().lower() == "true":
+            try:
+                from common.mis_reporter import run_all_daily_mis_updates
+                mis_res = await asyncio.to_thread(run_all_daily_mis_updates)
+                logger.info(f"📊 Daily MIS updates completed: {mis_res}")
+            except Exception as mis_err:
+                logger.warning(f"⚠️ Daily MIS update error (continuing clear-and-fetch): {mis_err}")
+        else:
+            logger.info("ℹ️ Skipping legacy Python MIS writer (Central MIS managed by Apps Script mis_data_sync.js).")
 
         precrawl_csv = os.path.join(BASE_DIR, "next_day_pre_crawl.csv")
         folder_name = os.path.basename(BASE_DIR)

@@ -1,6 +1,22 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Central MIS Live Apps Script Sync (`count (pct%)`), Legacy Python MIS Guard & Roster Assignment History Fix
+Files changed:
+- `Sheet1/api.py`
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`, Web App `@26`)
+- `Temp_Test/mis_email_clasp/mis_email.js` (pushed & deployed `@26`)
+- `Temp_Test/mis_email_clasp/mis_5_emails.js` (pushed & deployed `@26`)
+- `Temp_Test/mis_email_clasp/dashboard.html` (pushed & deployed `@26`)
+- `Temp_Test/roster_clasp_inspect/Master_Manager.js` (pushed to Apps Script `1MeNTtVLGSdtMCHVfFJha9CUD0mlWTJIRaKZFC2y57Q7cjcq7peOTA1NF`)
+Reason:
+1. Guarded legacy Python `run_all_daily_mis_updates()` in `Sheet1/api.py` behind `ENABLE_PYTHON_LEGACY_MIS_WRITER=false` (default `false`) so nightly clear-and-fetch never overwrites Central MIS (`1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0`) with legacy Sheet-1-only numbers or zeroes out `Manual Assignments - MIS` Col C (`IE Email`).
+2. Deployed `mis_data_sync.js` + updated `dashboard.html` (`⚡ Sync Live MIS` button), `mis_email.js`, and `mis_5_emails.js` (`@26` on deployment `AKfycbyl-P3b0x-Fb0R_-Qz05qi-VnmUjJnq_RSVt-X7psEhPC6NLRjFEVHs_Tkopme5WtRYLw`) to clean all dummy data, pull live metrics from all 11 reference sheets directly in Apps Script, keep pure numeric rows in all 5 `Longlist` tabs (idempotent date upsert), and display `count (pct%)` across all presentation tabs.
+3. Fixed Roster `Master_Manager.js` (`IE - Assignment History`, `gid=94668863`) by adding `setupMasterManagerTriggers()` (daily `00:05 IST` reset + hourly reclamation), non-destructive `logDailyHistorySnapshot()`, idempotent `(Date, IE Mail)` upsert in `dd-MM-yyyy` format, and non-`#fefefe` `Done`-row fallback counting for FWD IE sheets.
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (both suites passed)
+- `.venv/bin/python -m py_compile Sheet1/api.py` (passed)
+
 ## [2026-12-16] Prefetch `#openrequest` Filter, 30-Min OR Overlap Drop, Exact 90d/30d Snoozes, FWD Reject Email Exclusion & P0-First Redirection Ordering
 Files changed:
 - `common/domain_filter_validator.py`
