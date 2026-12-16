@@ -863,16 +863,78 @@ def is_62col_schema_headers(row2: Iterable[Any], col_count: Optional[int] = None
 is_49col_schema_headers = is_62col_schema_headers
 
 
+# Section-divider columns requiring a SOLID_MEDIUM black left border across all rows:
+# R (17), T (19), AH (33), AS (44), AX (49), BF (57)
+SECTION_LEFT_BORDER_COLS: Final[Tuple[int, ...]] = (
+    COL_ENGINE_PICKED_TIME,   # Col R  (idx 17)
+    COL_CRAWLING_STATUS,      # Col T  (idx 19)
+    COL_SD,                   # Col AH (idx 33)
+    COL_WRITE_API_STATUS,     # Col AS (idx 44)
+    COL_COMPANY_NAME,         # Col AX (idx 49)
+    COL_PUBLISHED_STATUS,     # Col BF (idx 57)
+)
+
+
+async def apply_section_left_borders(ws: Any, end_row: Optional[int] = None) -> bool:
+    """
+    Draws a SOLID_MEDIUM black left border on section-divider columns
+    (R, T, AH, AS, AX, BF) across all rows of `ws`.
+    Supports both sync `gspread.Worksheet` and async `gspread_asyncio` worksheets.
+    """
+    ss = getattr(ws, "spreadsheet", None)
+    sheet_id = getattr(ws, "id", None)
+    if ss is None or sheet_id is None or not hasattr(ss, "batch_update"):
+        return False
+
+    row_end = end_row or getattr(ws, "row_count", None) or 1000
+    border_spec = {
+        "style": "SOLID_MEDIUM",
+        "width": 2,
+        "color": {"red": 0.0, "green": 0.0, "blue": 0.0},
+    }
+    requests_body = [
+        {
+            "updateBorders": {
+                "range": {
+                    "sheetId": int(sheet_id),
+                    "startRowIndex": 0,
+                    "endRowIndex": int(row_end),
+                    "startColumnIndex": int(col_idx),
+                    "endColumnIndex": int(col_idx) + 1,
+                },
+                "left": border_spec,
+            }
+        }
+        for col_idx in SECTION_LEFT_BORDER_COLS
+    ]
+    try:
+        res = ss.batch_update({"requests": requests_body})
+        if inspect.isawaitable(res):
+            await res
+        return True
+    except Exception as border_err:
+        logger.warning(f"Could not apply section left borders on '{getattr(ws, 'title', '')}': {border_err}")
+        return False
+
+
+def apply_section_left_borders_sync(ws: Any, end_row: Optional[int] = None) -> bool:
+    """Synchronous helper to draw SOLID_MEDIUM black left borders on R, T, AH, AS, AX, BF."""
+    import asyncio
+    return asyncio.run(apply_section_left_borders(ws, end_row=end_row))
+
+
 async def ensure_operations_62col_schema(ws: Any) -> bool:
     """
     Automatically migrate an Operations `CF_IF_Engine_Database` worksheet to the
     canonical 62-column `A..BJ` schema (`FWD Engine 1..4`) if headers differ.
+    Always ensures SOLID_MEDIUM left borders are drawn on R, T, AH, AS, AX, BF.
     Returns True if migration ran, False if already on 62-col schema.
     """
     row2_res = ws.row_values(2) if hasattr(ws, "row_values") else None
     if row2_res is not None:
         row2_fast = await row2_res if inspect.isawaitable(row2_res) else row2_res
         if is_62col_schema_headers(row2_fast, col_count=getattr(ws, "col_count", None)):
+            await apply_section_left_borders(ws)
             return False
 
     all_rows_res = ws.get_all_values()
@@ -883,6 +945,7 @@ async def ensure_operations_62col_schema(ws: Any) -> bool:
     row2 = all_rows[1]
     col_count = getattr(ws, "col_count", None)
     if is_62col_schema_headers(row2, col_count=col_count):
+        await apply_section_left_borders(ws)
         return False
 
     col_map = build_old_to_new_column_map(row2)
@@ -914,6 +977,8 @@ async def ensure_operations_62col_schema(ws: Any) -> bool:
         res_trim = ws.resize(cols=TOTAL_SCHEMA_COLUMNS)
         if inspect.isawaitable(res_trim):
             await res_trim
+
+    await apply_section_left_borders(ws, end_row=max(len(migrated_rows), getattr(ws, "row_count", 0) or 0))
 
     logger.info(
         f"✅ Migrated '{getattr(ws, 'title', 'CF_IF_Engine_Database')}' "

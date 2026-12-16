@@ -634,6 +634,15 @@ def carryover_legacy_today_rows_if_empty(
         if i + chunk_size < len(converted_rows):
             _time.sleep(1.2)
 
+    try:
+        from common.schema_constants import apply_section_left_borders_sync
+        _call_with_429_backoff(
+            lambda: apply_section_left_borders_sync(target_ws, end_row=max(needed_rows, getattr(target_ws, "row_count", 0) or 0)),
+            "target.apply_section_left_borders",
+        )
+    except Exception as b_err:
+        logger.warning(f"Could not apply section left borders after carryover on {target_sheet_id}: {b_err}")
+
     cycle_date = set_waterfall_only_today(base_dir)
     with open(marker_path, "w", encoding="utf-8") as mf:
         mf.write(f"migrated:{len(converted_rows)}:{cycle_date}\n")

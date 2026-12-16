@@ -4238,7 +4238,12 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
 
     
     # ******************************* Step 1: SD & LD Generation (from TC Markdown via NIM_SD_LD) ***********************
-    from common.sr_integration import extract_descriptions, load_sr_sd_ld_prompt
+    from common.sr_integration import (
+        extract_descriptions,
+        extract_sd_from_ld,
+        load_sr_sd_ld_prompt,
+        sanitize_sd_ld_pair,
+    )
 
     summary_status = ""
     sr_sd = safe_str(row[OP_IDX_SD]).strip() if len(row) > OP_IDX_SD else ""
@@ -4250,6 +4255,8 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
         if not sr_ld:
             sr_ld = safe_str(c_rec_ai.get("sr_ld")).strip()
 
+    sr_sd, sr_ld = sanitize_sd_ld_pair(sr_sd, sr_ld)
+
     if precomputed_summary and not is_valid_sd_ld(sr_sd, sr_ld):
         if isinstance(precomputed_summary, dict):
             sr_sd = safe_str(precomputed_summary.get("sd") or sr_sd).strip()
@@ -4258,7 +4265,8 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
             if not sr_ld:
                 sr_ld = precomputed_summary.strip()
             if not sr_sd:
-                sr_sd = sr_ld.split(".")[0][:120].strip()
+                sr_sd = extract_sd_from_ld(sr_ld)
+        sr_sd, sr_ld = sanitize_sd_ld_pair(sr_sd, sr_ld)
 
     if is_valid_sd_ld(sr_sd, sr_ld):
         output_data_summery = sr_ld
@@ -4316,7 +4324,7 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
             raw_sd_ld_txt = raw_sd_ld.get("output", "") if isinstance(raw_sd_ld, dict) else str(raw_sd_ld or "").strip()
             if raw_sd_ld_txt:
                 parsed_sd, parsed_ld = extract_descriptions(raw_sd_ld_txt)
-                sr_sd, sr_ld = parsed_sd, parsed_ld
+                sr_sd, sr_ld = sanitize_sd_ld_pair(parsed_sd, parsed_ld)
                 summary_llm_model = sd_ld_model
         except Exception as error:
             logging.error(f"Issue during SD/LD generation for domain {domain}: {error}")
@@ -4337,7 +4345,7 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
             final_raw_data, base_prompt_for_summery, summary_status, output_data_summery,
             "", "", "", "", "",
             "", "", "", "", "", "", "",
-            "", "", "", "", "", "", "", "", "", "", "",
+            "", "", "", "", "", "", "", "", "", "", "", "",
             summary_input_Token, summary_thought_Token, summary_cache_Token, summary_output_Token, summary_total_Token, summary_llm_model,
             *[""] * 18,
             prep_summary_input(domain, sr_ld), sr_sd, sr_ld, "", ""
@@ -6861,10 +6869,13 @@ async def Integrated_Extract_domains(
                     dom_key_ff = str(domain or "").strip().lower()
                     c_rec_ff = LOCAL_CACHE.get_record(dom_key_ff) if 'LOCAL_CACHE' in globals() else None
                     c_rec_ff = c_rec_ff if isinstance(c_rec_ff, dict) else {}
-                    existing_nim_summary = safe_str(c_rec_ff.get("output_data_summery")).strip()
+                    existing_nim_summary = safe_str(c_rec_ff.get("sr_ld") or c_rec_ff.get("output_data_summery")).strip()
+                    existing_nim_sd = safe_str(c_rec_ff.get("sr_sd")).strip()
                     existing_nim_status = safe_str(c_rec_ff.get("summary_status")).strip()
 
                     if len(existing_nim_summary) > 10 and not existing_nim_summary.startswith("http"):
+                        from common.sr_integration import sanitize_sd_ld_pair
+                        existing_nim_sd, existing_nim_summary = sanitize_sd_ld_pair(existing_nim_sd, existing_nim_summary)
                         if not existing_nim_status:
                             existing_nim_status = "SUCCESS"
                         stage1_res = {
@@ -6874,6 +6885,8 @@ async def Integrated_Extract_domains(
                             "tc_job_id": safe_str(c_rec_ff.get("tc_job_id")),
                             "summary_status": existing_nim_status,
                             "summary": existing_nim_summary,
+                            "sd": existing_nim_sd,
+                            "ld": existing_nim_summary,
                             "rowData": row,
                             "write_data": None,
                             "start_col": None,
@@ -7016,7 +7029,13 @@ async def Integrated_Extract_domains(
                             await sheet_write_queue.put((row_number, target_start_col, write_data))
                     else:
                         downstream_row = stage1_res.get("rowData") or row
-                        precomputed_sum = stage1_res.get("summary")
+                        precomputed_ld = safe_str(stage1_res.get("ld") or stage1_res.get("summary")).strip()
+                        precomputed_sd = safe_str(stage1_res.get("sd")).strip()
+                        precomputed_sum = (
+                            {"sd": precomputed_sd, "ld": precomputed_ld, "summary": precomputed_ld}
+                            if precomputed_ld
+                            else None
+                        )
                         summary_status = str(stage1_res.get("summary_status", "") if isinstance(stage1_res, dict) else "").strip().upper()
 
                         # STRICT PHASE GATE:

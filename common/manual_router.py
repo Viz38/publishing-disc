@@ -126,17 +126,17 @@ def _clean_manual_cell(val: Any) -> str:
 
 
 def _is_cdp_rule7_complete(row: List[str]) -> bool:
-    """Operations Rule 7 gate: Company Name (AJ) valid AND >= 2 of (FY..Phone, AK..AQ) valid."""
+    """Operations publishing gate: Company Name valid AND >= 1 of (FY, Address, LinkedIn) valid."""
     invalid = {"", "-", VAL_NOT_FOUND.upper(), VAL_MISMATCH.upper()}
     cn = _col(row, COL_COMPANY_NAME).upper()
     if cn in invalid:
         return False
     found_secondary = sum(
         1
-        for i in (COL_FY, COL_LOGO, COL_ADDRESS, COL_LINKEDIN, COL_SOCIAL_MEDIA, COL_EMAIL, COL_PHONE)
+        for i in (COL_FY, COL_ADDRESS, COL_LINKEDIN)
         if _col(row, i).upper() not in invalid
     )
-    return found_secondary >= 2
+    return found_secondary >= 1
 
 
 def route_manual_failures_to_ies(

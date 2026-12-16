@@ -231,6 +231,99 @@ def is_valid_sd_ld(sd: Any, ld: Any) -> bool:
     )
 
 
+_DOMAIN_PREFIX_RE = re.compile(
+    r"^(?:Domain URL\s*:[^\n]*\n+Company Description\s*:\s*\n*)+",
+    flags=re.IGNORECASE,
+)
+
+# Common abbreviations that end in a period and must NOT split Sentence 1 of LD
+_NON_SENTENCE_END_RE = re.compile(
+    r"(?:"
+    r"\b(?:U\.S|U\.K|U\.A\.E|E\.U|A\.I|B\.V|S\.A|S\.L|S\.R\.L|P\.C|L\.L\.C|Inc|Ltd|Co|Corp|Dr|Mr|Mrs|Ms|St|Jr|Sr|Prof|No|vs|etc|e\.g|i\.e|Fig|Approx|Est)"
+    r"|\b[A-Z]"
+    r"|\d"
+    r")$",
+    flags=re.IGNORECASE,
+)
+
+
+def strip_domain_url_prefix(text: Any) -> str:
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    return _DOMAIN_PREFIX_RE.sub("", s).strip()
+
+
+def extract_sd_from_ld(ld: Any) -> str:
+    """
+    Deterministically extracts the Short Description (Sentence 1, without trailing period)
+    from a Long Description (LD) per the official SD/LD prompt contract:
+      LD = '<Exact 10-word SD>. <Sentence 2>. <Sentence 3>...'
+    Preserves abbreviations (U.S., Inc., A.I., e.g.) and decimals (3.5) inside Sentence 1.
+    """
+    clean = strip_domain_url_prefix(ld)
+    if not clean or clean.upper() in INVALID_SR_VALUES:
+        return ""
+    clean = " ".join(clean.split())
+
+    for m in re.finditer(r"\.(?:\s+|$)", clean):
+        idx = m.start()
+        prefix = clean[:idx]
+        # Skip abbreviations, initials, or decimals like "3.5" / "U.S." / "Inc."
+        if idx + 1 < len(clean) and clean[idx + 1].isdigit():
+            continue
+        if _NON_SENTENCE_END_RE.search(prefix):
+            continue
+        candidate = prefix.strip().rstrip(".")
+        if len(candidate) >= 15:
+            return candidate
+
+    return clean.rstrip(".").strip()
+
+
+def sanitize_sd_ld_pair(sd: Any, ld: Any) -> Tuple[str, str]:
+    """
+    Normalizes an (SD, LD) pair and heals corrupted duplicate states where:
+      - Phase 2 off-by-1 wrote full LD into SD and left LD empty, OR
+      - Both SD and LD hold identical multi-sentence LD paragraphs.
+    """
+    sd_s = strip_domain_url_prefix(sd)
+    ld_s = strip_domain_url_prefix(ld)
+
+    if sd_s.upper() in INVALID_SR_VALUES:
+        sd_s = sd_s if sd_s.upper() in ("NO_DATA", "PARKED_LLM") else ""
+    if ld_s.upper() in INVALID_SR_VALUES:
+        ld_s = ld_s if ld_s.upper() in ("NO_DATA", "PARKED_LLM") else ""
+
+    if sd_s in ("NO_DATA", "PARKED_LLM") or ld_s in ("NO_DATA", "PARKED_LLM"):
+        return sd_s, ld_s
+
+    # Case 1: LD is missing, but SD actually contains a multi-sentence LD paragraph
+    if sd_s and not ld_s:
+        extracted = extract_sd_from_ld(sd_s)
+        if extracted and len(sd_s) > len(extracted) + 15:
+            return extracted, sd_s
+        return sd_s.rstrip(".").strip(), ld_s
+
+    # Case 2: SD is missing, but LD is present
+    if ld_s and not sd_s:
+        return extract_sd_from_ld(ld_s), ld_s
+
+    # Case 3: Both present, check if SD is accidentally the full LD (exact match or multi-sentence)
+    if sd_s and ld_s:
+        extracted = extract_sd_from_ld(ld_s)
+        sd_norm = " ".join(sd_s.split()).rstrip(".")
+        ld_norm = " ".join(ld_s.split()).rstrip(".")
+        if extracted and (
+            sd_norm == ld_norm
+            or (len(sd_norm) > len(extracted) + 15 and sd_norm.startswith(extracted))
+        ):
+            return extracted, ld_s
+        return sd_norm, ld_s
+
+    return sd_s, ld_s
+
+
 def parse_consolidated_prompts(
     discovery_rows: Sequence[Sequence[Any]],
     sr_rows: Sequence[Sequence[Any]],
@@ -437,6 +530,10 @@ async def sync_sr_profile_descriptions_async(
         logger.info(f"[DRY-RUN] ENABLE_TRACXN_WRITE_APIS=false — skipping sync_sr_profile_descriptions_async({domain_profile_id})")
         return False
     if not domain_profile_id or not token or not is_valid_sd_ld(sd, ld):
+        return False
+
+    sd, ld = sanitize_sd_ld_pair(sd, ld)
+    if not is_valid_sd_ld(sd, ld):
         return False
 
     import aiohttp

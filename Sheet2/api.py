@@ -259,17 +259,18 @@ async def _daily_5am_ist_watchdog():
                         logger.error(f"Error during daily cache rotation: {re}")
 
             # 4. Autonomous Daily Guardian (Self-healing daily restart & rollover)
-            saved_exec_state = EXEC_TRACKER.get_state()
-            should_start_today, start_reason = should_trigger_daily_guardian(saved_exec_state, state, current_dt=now_ist)
-            if should_start_today:
-                now_ts = time.time()
-                if now_ts - last_auto_start_attempt_ts >= 60:
-                    last_auto_start_attempt_ts = now_ts
-                    logger.info(
-                        f"🌟 [Autonomous Daily Guardian] Triggering daily batch start: reason={start_reason} "
-                        f"for date {current_date_str} at {now_ist.strftime('%H:%M:%S')} IST..."
-                    )
-                    asyncio.create_task(run_clear_and_fetch_task(settings.CF_SHEET_ID))
+            if _startup_carryover_done.is_set():
+                saved_exec_state = EXEC_TRACKER.get_state()
+                should_start_today, start_reason = should_trigger_daily_guardian(saved_exec_state, state, current_dt=now_ist)
+                if should_start_today:
+                    now_ts = time.time()
+                    if now_ts - last_auto_start_attempt_ts >= 60:
+                        last_auto_start_attempt_ts = now_ts
+                        logger.info(
+                            f"🌟 [Autonomous Daily Guardian] Triggering daily batch start: reason={start_reason} "
+                            f"for date {current_date_str} at {now_ist.strftime('%H:%M:%S')} IST..."
+                        )
+                        asyncio.create_task(run_clear_and_fetch_task(settings.CF_SHEET_ID))
 
             # 5. Autonomous Self-Healing Pipeline Launcher (Runs outside maintenance cutoff)
             if not is_pre_cutoff_window(now_ist) and not is_5am_ist_cutoff(now_ist):
@@ -368,6 +369,9 @@ async def _startup_precrawl_check() -> None:
         logger.warning(f"Startup pre-crawl upgrade/resume check skipped: {pc_err}")
 
 
+_startup_carryover_done = asyncio.Event()
+
+
 async def _startup_legacy_today_carryover() -> None:
     """One-time transition: carries over today's legacy sheet rows into empty FWD sheet (Waterfall-Only today)."""
     await asyncio.sleep(16)
@@ -392,6 +396,8 @@ async def _startup_legacy_today_carryover() -> None:
             await run_pipeline_task(RunRequest(start_row=3, mode="full", sheet_id=settings.CF_SHEET_ID))
     except Exception as lc_err:
         logger.warning(f"Startup legacy today carryover check skipped: {lc_err}")
+    finally:
+        _startup_carryover_done.set()
 
 
 @app.on_event("startup")
@@ -956,6 +962,17 @@ async def run_clear_and_fetch_task(sheet_id: str):
                 logger.info(f"🔁 Appended {carried_over} carry-over backlog domains (total sheet batch: {count}).")
         except Exception as be:
             logger.error(f"Error appending carry-over backlog for sheet {sheet_id}: {be}")
+
+        if sync_gc and sheet_id:
+            try:
+                from common.schema_constants import apply_section_left_borders_sync
+                target_sheet_name = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
+                def _apply_borders():
+                    ws_b = sync_gc.open_by_key(sheet_id).worksheet(target_sheet_name)
+                    apply_section_left_borders_sync(ws_b)
+                await asyncio.to_thread(_apply_borders)
+            except Exception as b_err:
+                logger.warning(f"Post-ingestion section border update skipped for {sheet_id}: {b_err}")
 
         if count and count > 0:
             init_prog = {

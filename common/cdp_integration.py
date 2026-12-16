@@ -184,7 +184,7 @@ def is_cdp_ready_for_publish(
       3. CF->IF Movement == DONE
       4. IF->PF Movement == DONE
       5. Hashtags Added non-empty
-      6. Company Name valid AND >= 2 of (Founded Year, Address, LinkedIn) valid
+      6. Company Name valid AND >= 1 of (Founded Year, Address, LinkedIn) valid
     """
     from common.sr_integration import is_valid_sd_ld
 
@@ -218,7 +218,7 @@ def is_cdp_ready_for_publish(
         1 if (addr_val.upper() not in invalid and len(addr_val) >= 3) else 0,
         1 if (li_val.upper() not in invalid and "linkedin.com/" in li_val.lower()) else 0,
     ])
-    return other_valid >= 2
+    return other_valid >= 1
 
 
 def classify_manual_team_with_reason(
@@ -278,7 +278,7 @@ def classify_manual_team_with_reason(
     found_core = 3 - len(missing_core)
     if cn in invalid:
         return "CPT - Manual", f"Missing Company Name; missing core CDP: {', '.join(missing_core)}"
-    if found_core < 2:
+    if found_core < 1:
         return "CPT - Manual", f"Only {found_core}/3 core CDP fields found; missing: {', '.join(missing_core)}"
 
     return "", ""

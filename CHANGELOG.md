@@ -1,6 +1,26 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Fix Phase 2 SD/LD Off-By-1 Bug, Relax CDP Publishing Rule (>=1 Core), Enforce Section Left Borders & Startup Carryover Ordering
+Files changed:
+- `common/sr_integration.py`
+- `common/pipeline_engine.py`
+- `common/cdp_integration.py`
+- `common/ie_router.py`
+- `common/manual_router.py`
+- `common/schema_constants.py`
+- `common/daily_lifecycle.py`
+- `Sheet1/api.py`, `Sheet2/api.py`, `Sheet3/api.py`, `Sheet4/api.py`
+Reason:
+1. Fixed off-by-1 index bug in `Extract_AI_Engine_Output(..., mode="phase2")` (missing 28th slot for `tag_status_discovery`) that caused `sr_sd` to receive full `sr_ld` and `sr_ld` to become empty, cascading `SD == LD` into Google Sheets (Col AH/AI), `discovery_cache.csv`, SS Console, and Tracxn `shortDescription`.
+2. Added `extract_sd_from_ld()` and `sanitize_sd_ld_pair()` in `common/sr_integration.py`, updated `nim_producer_worker` and `downstream_consumer_worker` to pass structured `{"sd", "ld"}` dicts, and guarded `sync_sr_profile_descriptions_async()` so duplicate multi-sentence LD is never written as `shortDescription`.
+3. Relaxed CDP minimum publishing requirement from `Company Name + >=2 of (FY, Address, LinkedIn)` to `Company Name + >=1 of (FY, Address, LinkedIn)` across `is_cdp_ready_for_publish()`, `classify_manual_team_with_reason()`, `_record_needs_company()`, and `_is_cdp_rule7_complete()`.
+4. Added `SECTION_LEFT_BORDER_COLS` (`R, T, AH, AS, AX, BF`) and `apply_section_left_borders()` in `common/schema_constants.py`, wired automatically into `ensure_operations_62col_schema()`, `carryover_legacy_today_rows_if_empty()`, and `run_clear_and_fetch_task()` on all 4 engines.
+5. Added `_startup_carryover_done` gate in `Sheet1..4/api.py` so `_daily_5am_ist_watchdog` never clears an empty sheet via `run_clear_and_fetch_task` before `_startup_legacy_today_carryover` completes.
+Related tests:
+- `Temp_Test/test_sd_ld_cdp_borders.py` (5/5 passed)
+- `Temp_Test/test_legacy_today_waterfall_carryover.py` & `Temp_Test/test_upgrade_backward_compat.py` (18/18 passed total)
+
 ## [2026-12-16] Add 429 Backoff, Backup Service Account Failover & Staggered Startup to Legacy Carryover & IE Monitor
 Files changed:
 - `common/daily_lifecycle.py`

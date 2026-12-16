@@ -500,7 +500,7 @@ def _record_needs_company(rec: Dict[str, Any]) -> bool:
     if not _clean(rec.get("company_name")):
         return True
     missing_sec = sum(1 for k in ("fy", "address", "linkedin") if not _clean(rec.get(k)))
-    return missing_sec >= 2
+    return missing_sec >= 3
 
 
 async def dispatch_manual_curation_batches(
