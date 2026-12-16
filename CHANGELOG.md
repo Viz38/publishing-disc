@@ -1,6 +1,19 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-16] Populate Row 44/50 Unique Domain Counts & Rename All FWD/OR MIS Tabs (`@31`)
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@31`)
+- `Temp_Test/mis_email_clasp/mis_email.js` (pushed & deployed `@31`)
+- `Temp_Test/mis_email_clasp/mis_5_emails.js` (pushed & deployed `@31`)
+- `Temp_Test/mis_email_clasp/dashboard.html` (pushed & deployed `@31`)
+- `Temp_Test/backfill_central_mis_and_ie_history.py`
+Reason:
+1. Renamed all 6 FWD presentation tabs in Central MIS (`1-uaHr9ng...`) to match the `OR - *` naming convention (`FWD - MIS`, `FWD - Processing MIS`, `FWD - Processing Payload MIS`, `FWD - Payload MIS`, `FWD - Data Points MIS`, `FWD - Manual Assignments MIS`) while preserving GIDs, formatting, and legacy aliases in Apps Script.
+2. Populated Row 44 (`4. OPTIONAL CONTACT FIELDS CAPTURED`, unique accepted domains with >= 1 optional contact field, `% of Accepted`, tracked via `Optional Contact (Unique)` in `Longlist (Processing)`) and Row 50 (`5. PUBLISHING`, unique published domains, `% of Accepted`) on both `FWD - Processing MIS` and `OR - Processing MIS`.
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed, asserting Row 44 non-double-counted unique domains and Row 50 unique published counts)
+
 ## [2026-12-16] Separate FWD vs OR Central MIS (`@29`, Zero OD) & Multi-Day Historical Backfill
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@29` on `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
