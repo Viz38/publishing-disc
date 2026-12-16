@@ -249,6 +249,7 @@ async def _load_roster_entries(
         name = _clean(row[0])
         email = _clean(row[1])
         availability = _clean(row[2]).lower()
+        escalation_availability = _clean(row[17] if len(row) > 17 else "").lower()
         can_curation = _clean(row[3]).lower() == "yes"
         can_company = _clean(row[4]).lower() == "yes"
         mgr_email = _parse_first_manager_email(row[16] if len(row) > 16 else "")
@@ -266,6 +267,7 @@ async def _load_roster_entries(
             "name": name,
             "email": email,
             "availability": availability,
+            "escalation_availability": escalation_availability,
             "can_curation": can_curation,
             "can_company": can_company,
             "manager_email": mgr_email,
@@ -999,7 +1001,8 @@ async def sync_ie_clear_times(
     for entry in all_roster:
         idx = entry["row_number"]
         avail = entry["availability"]
-        if avail and avail != "in" and entry["assigned_count"] <= entry["completed_count"]:
+        esc_avail = entry.get("escalation_availability", "")
+        if avail and avail != "in" and esc_avail != "in" and entry["assigned_count"] <= entry["completed_count"]:
             continue
         sid = entry["sheet_id"]
         if not sid:
@@ -1020,9 +1023,27 @@ async def sync_ie_clear_times(
                     continue
 
                 if col_w == "escalated":
-                    mgr_email = entry.get("manager_email", "")
-                    mgr_entry = roster_by_email.get(mgr_email) if mgr_email else None
-                    if mgr_entry and mgr_entry.get("sheet_id") and mgr_entry.get("availability") == "in":
+                    needs_cur = col_u != "not required"
+                    needs_comp = col_v != "not required"
+                    eligible_mgrs = [
+                        m for m in all_roster
+                        if m.get("is_manager")
+                        and m.get("sheet_id")
+                        and (m.get("escalation_availability") == "in" or m.get("availability") == "in")
+                        and (
+                            (needs_cur and needs_comp and (m.get("can_curation") or m.get("can_company")))
+                            or (needs_cur and not needs_comp and m.get("can_curation"))
+                            or (needs_comp and not needs_cur and m.get("can_company"))
+                            or (not needs_cur and not needs_comp and (m.get("can_curation") or m.get("can_company")))
+                        )
+                    ]
+                    if needs_cur and needs_comp:
+                        both_mgrs = [m for m in eligible_mgrs if m.get("can_curation") and m.get("can_company")]
+                        if both_mgrs:
+                            eligible_mgrs = both_mgrs
+                    if eligible_mgrs:
+                        esc_rr_idx = len(pending_escalations) % len(eligible_mgrs)
+                        mgr_entry = eligible_mgrs[esc_rr_idx]
                         pending_escalations.append((idx, sid, ws, r_num, row, mgr_entry))
                     continue
 
