@@ -1,6 +1,19 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] Period-Aware OR Overview (Exact Sync Across Published, Domain Types & Full Domain Table) + SS Done-Only TAT (`@43`)
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@43`)
+- `Temp_Test/mis_email_clasp/dashboard.html` (pushed & deployed `@43`)
+- `Temp_Test/test_mis_and_roster_gs.cjs`
+Reason:
+1. Added `buildOrPeriodSlices_()` and `byPeriod` (`daily` / `weekly` / `monthly`) to OR Engine live overview snapshots (raising the OR `Published Domains` cache cap to `600` so ALL published OR domains are displayed without truncation) and wired `renderOverviewLive()` & `filterPublishedTable()` in `dashboard.html` to switch seamlessly by active period.
+2. Added the 4th **`Others`** card to `Domain Types` (`['A', 'B', 'C', 'Others']`, 4-column grid) so `Type A + Type B + Type C + Others` always sums to 100.0% of Total Published.
+3. Updated `syncAllCentralMis()` to refresh all active `OR Console` dates (`>= 14-12-2026`) in `Longlist (Processing)` & `OR - MIS` and recomputed `14-12..17-12-2026` live (`Daily: 15`, `Weekly/Monthly: 282`, fixing the stale `16-12` 820-row dump) so `OR - MIS` `Published`, `Domain Types`, and `Published Domains` match to the exact integer.
+4. Updated `readOrSsTrackerStats_()` to treat `"Unable to Predict"` strictly as incomplete (counted in total assigned, excluded from `Done` and excluded from `Avg TAT`; bumped snapshot keys to `_V8`).
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed, asserting Daily/Weekly `byPeriod` published counts & type sums, multi-day OR sync, `Others` card, and `"Unable to Predict"` exclusion from SS Done & TAT)
+
 ## [2026-12-17] Simplify SS BM Tracker Subtitle to "Avg TAT: ..." Only (`@42`)
 Files changed:
 - `Temp_Test/mis_email_clasp/dashboard.html` (pushed & deployed `@42`)
