@@ -1,6 +1,15 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] Count Manual `IF_name` Rows (Without `IF_num`) in Industry Predicted (`@45`)
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@45`)
+- `Temp_Test/test_mis_and_roster_gs.cjs`
+Reason:
+Updated `hasIf` in `normalizeDomainRow_()` to check `(ifNum || ifName)` (matching `hasFeed = Boolean(feedNum || feedName)`), fixing manual-writeback rows (`Verif = 'Yes (Manual)'`, e.g. `cremicro.com`) where `IF Name` & `Feed Name` are filled without `IF Num`, and updated live `OR - MIS` (`33 (100.0%)` Daily / `412 (92.6%)` Weekly & Monthly) and `OR - Processing MIS`.
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed, asserting `OR - MIS` Daily `Industry Predicted = 2 (100.0%)` with manual `IF_name`-only row)
+
 ## [2026-12-17] Fix Scraped Website % Denominator = Working Websites (`@44`)
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@44`)
