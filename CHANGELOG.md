@@ -1,6 +1,23 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] Live Dashboard (`Live (Today)` + Completed `1W`/`1M`) vs Previous-Day Google Sheet Separation (`@48`)
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@48`)
+- `Temp_Test/mis_email_clasp/mis_email.js` (pushed & deployed `@48`)
+- `Temp_Test/mis_email_clasp/dashboard.html` (pushed & deployed `@48`)
+- `Temp_Test/fix_remaining_or_backfill.py`
+- `Temp_Test/restore_sheet_to_previous_day.py`
+- `Temp_Test/test_mis_and_roster_gs.cjs`
+Reason:
+1. Separated Live HTML Dashboard behavior from the Google Sheet recording model:
+   - **Google Sheet tabs & Longlists** now strictly record **completed days up to Previous Day (`16-12-2026`)** (`Daily = Previous Day`, `Weekly = 1W ending Previous Day`, `Monthly = MTD ending Previous Day`), updated exclusively by the nightly `23:15 IST` `syncAllCentralMis()` trigger.
+   - **Live HTML Dashboard**: **`Live (Today)`** serves real-time in-progress today data (`buildLiveMisSummaryMap_()` + live TATs/SS/IE snapshots, zero Google Sheet writes); **`1 Week`** and **`1 Month`** serve strictly completed days up to Yesterday matching the Google Sheet 100%.
+2. Added read-only `refreshLiveDashboardOnly()` and wired **`↻ Refresh MIS Counts`** to it so mid-day refreshes never overwrite the Google Sheet's Previous-Day tabs (bumped snapshot keys to `_V10`).
+3. Fixed the 2 audit backfill gaps (`OR` `14-12..16-12` `Longlist (DataPoints)` / `OR - Data Points MIS` and `OR - Manual Assignments MIS`), pruned mid-day `17-12-2026` rows from all 5 Longlists, and fixed US-locale DD/MM date swaps (`09-12..11-12-2026`) by writing Col A dates as literal text.
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed, asserting `refreshLiveDashboardOnly()` leaves Longlists & Previous-Day sheets untouched while updating Live Today snapshots and keeping 1W/1M on completed days up to Yesterday)
+
 ## [2026-12-17] Count `Done` + `Escalated` + `Reject` as IE Completed (`@47`)
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@47`)
