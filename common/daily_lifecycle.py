@@ -496,14 +496,22 @@ def set_waterfall_only_today(
     return cycle_date
 
 
+# Date-scoped Waterfall-Only override dates (IST YYYY-MM-DD); auto-expires at midnight rollover
+_WATERFALL_ONLY_OVERRIDE_DATES = frozenset({"2026-12-18"})
+
+
 def is_waterfall_only_today(
     base_dir: Optional[str],
     current_dt: Optional[datetime.datetime] = None,
 ) -> bool:
     """
-    Returns True ONLY if `<base_dir>/.waterfall_only_date` matches today's IST cycle date.
+    Returns True ONLY if today's IST cycle date is in `_WATERFALL_ONLY_OVERRIDE_DATES`
+    (or `<base_dir>/.waterfall_only_date` matches today's IST cycle date).
     Automatically expires to False at the next day's rollover so tomorrow runs regular TC.
     """
+    today_ist = get_cycle_date_ist(current_dt or get_now_ist())
+    if today_ist in _WATERFALL_ONLY_OVERRIDE_DATES:
+        return True
     if not base_dir:
         return False
     path = os.path.join(base_dir, WATERFALL_ONLY_DATE_FILE)
@@ -514,7 +522,7 @@ def is_waterfall_only_today(
             stored = f.read().strip()
         if not stored:
             return False
-        return stored == get_cycle_date_ist(current_dt or get_now_ist())
+        return stored == today_ist
     except Exception:
         return False
 

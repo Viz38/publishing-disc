@@ -1,6 +1,14 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] Disable Tech Crawler for 2026-12-18 Only (Waterfall-Only Today, Auto-Expires 2026-12-19)
+Files changed:
+- `common/daily_lifecycle.py`
+Reason:
+Added `"2026-12-18"` to `_WATERFALL_ONLY_OVERRIDE_DATES` in `is_waterfall_only_today()` so today's (`18 Dec 2026`) live `clear-and-fetch` runs skip Tech Crawler and process immediately via Waterfall Scraper, while `advance_precrawl.py` continues running Tech Crawler for tomorrow's (`19 Dec 2026`) pre-fetched domains and TC automatically re-enables on `2026-12-19`.
+Related tests:
+- `py_compile` + date-boundary check (`2026-12-18` -> `True`, `2026-12-19` -> `False`)
+
 ## [2026-12-17] Restore 24-Hour Advance Pre-Crawl Relay & Remove 7-Day Historical Exclusion
 Files changed:
 - `common/advance_precrawl.py`
