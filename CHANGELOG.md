@@ -1,6 +1,22 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] Cascading Funnel % Denominators on `OR - MIS` & `FWD - MIS` (`@46`)
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@46`)
+- `Temp_Test/test_mis_and_roster_gs.cjs`
+Reason:
+Aligned all `OR - MIS` and `FWD - MIS` Overview KPI percentage denominators in `writeSingleStreamProcessingAndMis_()` and updated both live sheets:
+- `Working Websites` / `Domains Picked`
+- `Scraped Website` / `Working Websites`
+- `SD/LD Generated` / `Scraped Website`
+- `Industry Predicted` / `SD/LD Generated`
+- `Feed Predicted` / `Industry Predicted`
+- `Company Name / FY / Logo / Address / Social Media / Contact Details Found` / `Scraped Website`
+- `Published` / `Domains Picked`
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed, asserting cascading denominators and `FWD - MIS` Daily `Published = 2 (50.0%)`)
+
 ## [2026-12-17] Count Manual `IF_name` Rows (Without `IF_num`) in Industry Predicted (`@45`)
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@45`)
