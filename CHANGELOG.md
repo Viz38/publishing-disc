@@ -1,6 +1,20 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] Add 4-Period `Live` / `Daily` / `Weekly` / `Monthly` View on Dashboard (`@49`)
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@49`)
+- `Temp_Test/mis_email_clasp/mis_email.js` (pushed & deployed `@49`)
+- `Temp_Test/mis_email_clasp/dashboard.html` (pushed & deployed `@49`)
+- `Temp_Test/test_mis_and_roster_gs.cjs`
+Reason:
+Added all 4 period selectors on the live HTML dashboard (`Live`, `Daily`, `Weekly`, `Monthly`) and updated `byPeriod` slices in `buildOrPeriodSlices_()`, `readOrSsTrackerStats_()`, and `getDashboardData()` (bumped snapshot keys to `_V11`):
+- **`Live`**: Real-time today (`17-12-2026`) counts, TATs, SS BM Tracker, Domain Types, and Published Domains without modifying the Google Sheet.
+- **`Daily`**: Completed Previous Day (`16-12-2026`) matching the Google Sheet's `Daily` column 100%.
+- **`Weekly`** & **`Monthly`**: Completed 1-Week / Month-to-Date ending Previous Day (`16-12-2026`), matching the Google Sheet 100%.
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed, asserting distinct `live` / `daily` / `weekly` / `monthly` slices for KPIs, TATs, Domain Types, Published Domains, and SS BM Tracker)
+
 ## [2026-12-17] Live Dashboard (`Live (Today)` + Completed `1W`/`1M`) vs Previous-Day Google Sheet Separation (`@48`)
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@48`)
