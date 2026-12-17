@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import sqlite3
+import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1788,6 +1789,256 @@ async def validate_logo_url_async(
     return VAL_NOT_FOUND
 
 
+class RailwayBatchCoordinator:
+    """
+    Process-wide shared coordinator for the Railway LinkedIn enrichment Google Sheet.
+    Coalesces concurrent worker writes into periodic ws.append_rows() batches and shares
+    a single periodic ws.get_all_values() snapshot across all workers instead of per-worker
+    120x10s (20-minute) polling loops that trigger Google Sheets 429 quota storms.
+    """
+
+    def __init__(
+        self,
+        sheet_id: str,
+        gc: Any,
+        flush_interval_sec: Optional[float] = None,
+        refresh_interval_sec: Optional[float] = None,
+        wait_timeout_sec: Optional[float] = None,
+    ):
+        self.sheet_id = str(sheet_id).strip()
+        self.gc = gc
+        self.flush_interval_sec = float(
+            flush_interval_sec
+            if flush_interval_sec is not None
+            else os.getenv("RAILWAY_FLUSH_INTERVAL_SEC", "10")
+        )
+        self.refresh_interval_sec = float(
+            refresh_interval_sec
+            if refresh_interval_sec is not None
+            else os.getenv("RAILWAY_REFRESH_INTERVAL_SEC", "120")
+        )
+        self.wait_timeout_sec = float(
+            wait_timeout_sec
+            if wait_timeout_sec is not None
+            else os.getenv("RAILWAY_WAIT_TIMEOUT_SEC", "260")
+        )
+        self._ws = None
+        self._closed_cache: Dict[str, Dict[str, str]] = {}
+        self._known_in_sheet: set = set()
+        self._pending_append: Dict[str, Tuple[str, str]] = {}
+        self._waiters: Dict[str, List[asyncio.Event]] = {}
+        self._loaded_initial = False
+        self._load_lock: Optional[asyncio.Lock] = None
+        self._bg_task: Optional[asyncio.Task] = None
+        self._stopped = False
+        self._last_flush = 0.0
+        self._last_refresh = 0.0
+
+    def _get_ws(self):
+        if self._ws is None:
+            sh = self.gc.open_by_key(self.sheet_id)
+            self._ws = sh.get_worksheet(0)
+        return self._ws
+
+    def _parse_rows(self, rows: List[List[Any]]) -> None:
+        for r in rows[1:]:
+            r_dom = extract_registrable_domain(r[0] if len(r) > 0 else "")
+            r_li = str(r[1] if len(r) > 1 else "").strip().lower()
+            if r_dom:
+                self._known_in_sheet.add(r_dom)
+            if r_li:
+                self._known_in_sheet.add(r_li)
+            col_c_status = str(r[2] if len(r) > 2 else "").strip().lower()
+            if col_c_status != "closed":
+                continue
+
+            w_site = str(r[14] if len(r) > 14 else "").strip()
+            parsed: Dict[str, str]
+            if w_site:
+                w_root = extract_registrable_domain(w_site)
+                if r_dom and w_root and w_root != r_dom:
+                    parsed = {"mismatch": VAL_MISMATCH}
+                else:
+                    fy_raw = str(r[13] if len(r) > 13 else "").strip()
+                    hq_raw = str(r[11] if len(r) > 11 else "").strip()
+                    cc_raw = str(r[12] if len(r) > 12 else "").strip().upper()
+                    if hq_raw and cc_raw and cc_raw not in hq_raw.upper():
+                        hq_raw = f"{hq_raw}, {cc_raw}"
+                    parsed = {
+                        "company_name": str(r[4] if len(r) > 4 else "").strip(),
+                        "address": hq_raw,
+                        "fy": fy_raw if _YEAR_RE.fullmatch(fy_raw) else "",
+                        "logo": str(r[19] if len(r) > 19 else "").strip(),
+                    }
+            else:
+                fy_raw = str(r[13] if len(r) > 13 else "").strip()
+                hq_raw = str(r[11] if len(r) > 11 else "").strip()
+                cc_raw = str(r[12] if len(r) > 12 else "").strip().upper()
+                if hq_raw and cc_raw and cc_raw not in hq_raw.upper():
+                    hq_raw = f"{hq_raw}, {cc_raw}"
+                parsed = {
+                    "company_name": str(r[4] if len(r) > 4 else "").strip(),
+                    "address": hq_raw,
+                    "fy": fy_raw if _YEAR_RE.fullmatch(fy_raw) else "",
+                    "logo": str(r[19] if len(r) > 19 else "").strip(),
+                }
+
+            for key in (r_dom, r_li):
+                if key:
+                    self._closed_cache[key] = parsed
+                    self._pending_append.pop(key, None)
+                    for ev in self._waiters.get(key, []):
+                        ev.set()
+
+    def _sync_read_all(self) -> List[List[Any]]:
+        ws = self._get_ws()
+        return ws.get_all_values()
+
+    def _sync_append_batch(self, batch_rows: List[List[str]]) -> None:
+        ws = self._get_ws()
+        if hasattr(ws, "append_rows"):
+            ws.append_rows(batch_rows, value_input_option="RAW")
+        else:
+            for row in batch_rows:
+                ws.append_row(row, value_input_option="RAW")
+
+    async def _refresh_once(self) -> None:
+        try:
+            rows = await asyncio.to_thread(self._sync_read_all)
+            self._parse_rows(rows)
+            self._loaded_initial = True
+            self._last_refresh = time.monotonic()
+        except Exception as e:
+            self._ws = None
+            logger.debug(f"RailwayBatchCoordinator refresh error ({self.sheet_id}): {e}")
+
+    async def _flush_pending_once(self) -> None:
+        if not self._pending_append:
+            return
+        to_write: List[Tuple[str, str]] = []
+        keys_popped: List[str] = []
+        for dom_key, (d_val, li_val) in list(self._pending_append.items()):
+            li_norm = li_val.strip().lower()
+            if dom_key in self._known_in_sheet or (li_norm and li_norm in self._known_in_sheet):
+                self._pending_append.pop(dom_key, None)
+                continue
+            to_write.append((d_val, li_val))
+            keys_popped.append(dom_key)
+            self._pending_append.pop(dom_key, None)
+
+        if not to_write:
+            return
+
+        batch_rows = [[d_val, li_val, "open"] for d_val, li_val in to_write]
+        try:
+            await asyncio.to_thread(self._sync_append_batch, batch_rows)
+            for d_val, li_val in to_write:
+                self._known_in_sheet.add(d_val)
+                li_norm = li_val.strip().lower()
+                if li_norm:
+                    self._known_in_sheet.add(li_norm)
+            self._last_flush = time.monotonic()
+        except Exception as e:
+            self._ws = None
+            for k, pair in zip(keys_popped, to_write):
+                self._pending_append.setdefault(k, pair)
+            logger.debug(f"RailwayBatchCoordinator batch append error ({self.sheet_id}): {e}")
+
+    def _ensure_started(self) -> None:
+        if self._bg_task is None or self._bg_task.done():
+            self._stopped = False
+            self._bg_task = asyncio.create_task(self._background_loop())
+
+    async def _background_loop(self) -> None:
+        tick = max(0.01, min(self.flush_interval_sec, self.refresh_interval_sec, 1.0))
+        while not self._stopped:
+            try:
+                await asyncio.sleep(tick)
+                if self._stopped:
+                    break
+                now = time.monotonic()
+                if self._pending_append and (now - self._last_flush) >= self.flush_interval_sec:
+                    await self._flush_pending_once()
+                if self._waiters and (now - self._last_refresh) >= self.refresh_interval_sec:
+                    await self._refresh_once()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.debug(f"RailwayBatchCoordinator loop warning: {e}")
+
+    async def lookup_or_enqueue(self, domain: str, linkedin_url: str) -> Dict[str, str]:
+        clean_dom = extract_registrable_domain(domain)
+        li_clean = (linkedin_url or "").strip()
+        li_norm = li_clean.lower()
+        if not clean_dom or not li_clean or "/company/" not in li_norm or self.gc is None or not self.sheet_id:
+            return {}
+
+        if self._load_lock is None:
+            self._load_lock = asyncio.Lock()
+        if not self._loaded_initial:
+            async with self._load_lock:
+                if not self._loaded_initial:
+                    await self._refresh_once()
+
+        cached = self._closed_cache.get(clean_dom) or self._closed_cache.get(li_norm)
+        if cached is not None:
+            return dict(cached)
+
+        if (
+            clean_dom not in self._known_in_sheet
+            and li_norm not in self._known_in_sheet
+            and clean_dom not in self._pending_append
+        ):
+            self._pending_append[clean_dom] = (clean_dom, li_clean)
+
+        ev = asyncio.Event()
+        self._waiters.setdefault(clean_dom, []).append(ev)
+        if li_norm and li_norm != clean_dom:
+            self._waiters.setdefault(li_norm, []).append(ev)
+
+        self._ensure_started()
+
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=self.wait_timeout_sec)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            for k in (clean_dom, li_norm):
+                if k and k in self._waiters:
+                    try:
+                        self._waiters[k].remove(ev)
+                    except ValueError:
+                        pass
+                    if not self._waiters[k]:
+                        self._waiters.pop(k, None)
+
+        res = self._closed_cache.get(clean_dom) or self._closed_cache.get(li_norm)
+        return dict(res) if res is not None else {}
+
+    async def stop(self) -> None:
+        self._stopped = True
+        if self._bg_task and not self._bg_task.done():
+            self._bg_task.cancel()
+            try:
+                await self._bg_task
+            except asyncio.CancelledError:
+                pass
+        self._bg_task = None
+
+
+_RAILWAY_COORDINATORS: Dict[Tuple[str, int], RailwayBatchCoordinator] = {}
+
+
+def _get_railway_coordinator(sheet_id: str, gc: Any) -> RailwayBatchCoordinator:
+    loop = asyncio.get_running_loop()
+    key = (str(sheet_id).strip(), id(loop))
+    coord = _RAILWAY_COORDINATORS.get(key)
+    if coord is None or coord.gc is not gc:
+        coord = RailwayBatchCoordinator(sheet_id=sheet_id, gc=gc)
+        _RAILWAY_COORDINATORS[key] = coord
+    return coord
+
+
 async def fetch_railway_linkedin_data_async(
     domain: str,
     linkedin_url: str,
@@ -1797,8 +2048,8 @@ async def fetch_railway_linkedin_data_async(
 ) -> Dict[str, str]:
     """
     Reads or submits a LinkedIn company URL to the Railway Google Sheet
-    (1JjUuskO6JUDAPace0-58azoGLrMltP1424fEVrAE-zY) and polls until Col C
-    status becomes 'closed' (not 'open'), then returns companyName, HQ, FY, Logo.
+    through the shared process-wide RailwayBatchCoordinator, coalescing
+    reads and batched append_rows writes to prevent Google Sheets 429 storms.
     """
     sheet_id = (railway_sheet_id or os.getenv("RAILWAY_SPREADSHEET_ID") or RAILWAY_SPREADSHEET_ID).strip()
     clean_dom = extract_registrable_domain(domain)
@@ -1807,44 +2058,9 @@ async def fetch_railway_linkedin_data_async(
     if "/company/" not in linkedin_url.lower():
         return {}
 
-    def _sync_lookup_or_submit() -> Tuple[Optional[Dict[str, str]], bool]:
-        sh = gc.open_by_key(sheet_id)
-        ws = sh.get_worksheet(0)
-        rows = ws.get_all_values()
-        for r in rows[1:]:
-            r_dom = extract_registrable_domain(r[0] if len(r) > 0 else "")
-            r_li = str(r[1] if len(r) > 1 else "").strip().lower()
-            if r_dom == clean_dom or (r_li and r_li == linkedin_url.strip().lower()):
-                col_c_status = str(r[2] if len(r) > 2 else "").strip().lower()
-                if col_c_status != "closed":
-                    return None, False
-                w_site = str(r[14] if len(r) > 14 else "").strip()
-                if w_site:
-                    w_root = extract_registrable_domain(w_site)
-                    if w_root and w_root != clean_dom:
-                        return {"mismatch": VAL_MISMATCH}, False
-                fy_raw = str(r[13] if len(r) > 13 else "").strip()
-                hq_raw = str(r[11] if len(r) > 11 else "").strip()
-                cc_raw = str(r[12] if len(r) > 12 else "").strip().upper()
-                if hq_raw and cc_raw and cc_raw not in hq_raw.upper():
-                    hq_raw = f"{hq_raw}, {cc_raw}"
-                return {
-                    "company_name": str(r[4] if len(r) > 4 else "").strip(),
-                    "address": hq_raw,
-                    "fy": fy_raw if _YEAR_RE.fullmatch(fy_raw) else "",
-                    "logo": str(r[19] if len(r) > 19 else "").strip(),
-                }, False
-        ws.append_row([clean_dom, linkedin_url, "open"], value_input_option="RAW")
-        return None, True
-
     try:
-        res, _ = await asyncio.to_thread(_sync_lookup_or_submit)
-        polls = 0
-        while res is None and polls < 120:
-            await asyncio.sleep(poll_interval_sec)
-            res, _ = await asyncio.to_thread(_sync_lookup_or_submit)
-            polls += 1
-        return res or {}
+        coord = _get_railway_coordinator(sheet_id, gc)
+        return await coord.lookup_or_enqueue(clean_dom, linkedin_url)
     except Exception as e:
         logger.debug(f"Railway LinkedIn lookup failed for {domain}: {e}")
     return {}

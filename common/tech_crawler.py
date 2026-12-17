@@ -255,18 +255,53 @@ class TechCrawlerClient:
         current_time: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
-        Evaluates job status respecting the 15-minute / 3-hour timeout cadence.
-        If job is still PROCESSING after 3 hours (10,800s), transitions to FAILED to trigger Waterfall Scraper fallback.
+        Evaluates single or newline-separated multi-page job statuses respecting the
+        15-minute / 3-hour timeout cadence.
+        If still PROCESSING after 3 hours (10,800s), transitions to FAILED to trigger
+        Waterfall Scraper fallback.
         """
         now = current_time if current_time is not None else time.time()
         elapsed_sec = now - created_timestamp
 
-        track_res = await self.track_job_id(session, job_id)
+        job_ids = [j.strip() for j in str(job_id or "").splitlines() if j.strip()]
+        if len(job_ids) > 1:
+            results = await asyncio.gather(
+                *(self.track_job_id(session, j) for j in job_ids),
+                return_exceptions=True,
+            )
+            valid_res = [r for r in results if isinstance(r, dict)]
+            statuses = [str(r.get("status") or "").strip().upper() for r in valid_res]
+            any_processing = any(st == "PROCESSING" for st in statuses)
+            any_success = any(st == "SUCCESS" for st in statuses)
+            first_ok = next((r for r in valid_res if str(r.get("status") or "").strip().upper() == "SUCCESS"), None)
+            base_res = dict(first_ok or (valid_res[0] if valid_res else {"job_id": job_id, "status": "FAILED"}))
+            base_res["job_id"] = "\n".join(job_ids)
+            if any_processing:
+                if elapsed_sec >= self.MAX_POLL_DURATION_SEC:
+                    logger.warning(
+                        f"Multi-page Tech Crawler jobs ({len(job_ids)}) have been PROCESSING for >= 3 hours "
+                        f"({elapsed_sec/3600:.1f}h). Switching to Waterfall Scraper fallback."
+                    )
+                    base_res["status"] = "SUCCESS" if any_success else "FAILED"
+                    if not any_success:
+                        base_res["error_code"] = "TIMEOUT_3HR"
+                        base_res["error_reason"] = (
+                            f"Job exceeded max duration of 3 hours ({elapsed_sec:.0f}s >= 10,800s). "
+                            f"Switching to Waterfall Scraper."
+                        )
+                else:
+                    base_res["status"] = "PROCESSING"
+            else:
+                base_res["status"] = "SUCCESS" if any_success else "FAILED"
+            return base_res
+
+        single_jid = job_ids[0] if job_ids else str(job_id or "").strip()
+        track_res = await self.track_job_id(session, single_jid)
         status = track_res.get("status", "")
 
         if status == "PROCESSING" and elapsed_sec >= self.MAX_POLL_DURATION_SEC:
             logger.warning(
-                f"Tech Crawler job {job_id} has been PROCESSING for >= 3 hours "
+                f"Tech Crawler job {single_jid} has been PROCESSING for >= 3 hours "
                 f"({elapsed_sec/3600:.1f}h). Switching to Waterfall Scraper fallback."
             )
             track_res["status"] = "FAILED"

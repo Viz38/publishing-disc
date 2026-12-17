@@ -1,6 +1,26 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] Throughput & Quota Storm Fixes (Railway Batch Poller, Sheet `batch_update`, TC Double-Scrape Gate, 4× Browser Semaphores, 16 Tracxn Tokens)
+Files changed:
+- `common/cdp_integration.py`
+- `common/pipeline_engine.py`
+- `common/tech_crawler.py`
+- `common/waterfall_scraper.py`
+- `.env` (local only, gitignored — expanded `TRACXN_API_TOKENS` from 3 to 16 unique tokens)
+Reason:
+Resolved the primary throughput bottlenecks throttling FWD-1..4 below 5k/day (without modifying LLM thinking modes or Feed Check prompts):
+1. **Shared Batched Railway LinkedIn Coordinator (`RailwayBatchCoordinator`)**: Replaced per-worker 20-minute (`120 × 10s`) polling loops and individual `append_row()` calls in `fetch_railway_linkedin_data_async()` with a process-wide shared coordinator that batches writes via `ws.append_rows()` every `10s` (`RAILWAY_FLUSH_INTERVAL_SEC`), reads the Railway sheet once every **2 minutes** (`RAILWAY_REFRESH_INTERVAL_SEC=120`), wakes waiting workers via `asyncio.Event`, and enforces a bounded `RAILWAY_WAIT_TIMEOUT_SEC=260` (~2 refresh cycles).
+2. **True Single-Call Google Sheets `batch_update`**: Added `batch_write_sheet_ranges()` and upgraded `_flush_sheet_buffer()` in `common/pipeline_engine.py` to flush all non-contiguous buffered row/column ranges in **1 single `worksheet.batch_update()` API call** (with chunked fallback on error), eliminating Google Sheets 429 rate-limit storms.
+3. **Eliminated Tech Crawler → Waterfall Double-Scraping & Parallelized TC Job Creation**:
+   - Kept `max_internal_pages=10` per user directive (`get_tc_max_internal_pages()` default `10`), while parallelizing all TC `generate_job_id()` calls per domain via `asyncio.gather()`.
+   - Added `should_fallback_to_waterfall_after_tc()` so newly generated or actively `PROCESSING` (< 3h) TC jobs defer cleanly to TC polling without immediately triggering `WaterfallScraper` double-scraping.
+   - Added multi-line `job_id` support in `TechCrawlerClient.check_job_status_with_cadence()` (`common/tech_crawler.py`).
+4. **Scaled Waterfall Browser Semaphores**: Increased default `_camoufox_semaphore` and `_playwright_semaphore` from `2` → `4` (`MAX_CAMOUFOX_CONCURRENCY`, `MAX_PLAYWRIGHT_CONCURRENCY`).
+5. **Tracxn API Key Expansion**: Added 13 new unique Tracxn tokens to local `.env` (16 total unique tokens across `TRACXN_API_TOKENS`, 5.3× Tracxn API headroom).
+Related tests:
+- `Temp_Test/test_throughput_fixes.py` (6/6 passed: Railway batch coalescing & 120s refresh default, bounded timeout, single `batch_update` call, TC `PROCESSING` gate & `max_internal_pages == 10`, 4× browser semaphores, multi-line TC cadence)
+
 ## [2026-12-17] Add 4-Period `Live` / `Daily` / `Weekly` / `Monthly` View on Dashboard (`@49`)
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@49`)

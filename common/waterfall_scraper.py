@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse, urldefrag
@@ -36,8 +37,8 @@ except ImportError:
     PLAYWRIGHT_AVAILABLE = False
 
 # Global semaphores to limit concurrent browser instances per process
-_camoufox_semaphore = asyncio.Semaphore(2)
-_playwright_semaphore = asyncio.Semaphore(2)
+_camoufox_semaphore = asyncio.Semaphore(max(1, int(os.getenv("MAX_CAMOUFOX_CONCURRENCY", "4"))))
+_playwright_semaphore = asyncio.Semaphore(max(1, int(os.getenv("MAX_PLAYWRIGHT_CONCURRENCY", "4"))))
 
 
 # Prioritized internal page keywords matching Operations full-webpage requirements

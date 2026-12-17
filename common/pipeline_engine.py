@@ -1070,6 +1070,116 @@ async def write_sheet_data(client, SHEET_ID, sheet_name, data, start_row, start_
             raise
 
 
+async def batch_write_sheet_ranges(client, SHEET_ID, sheet_name, ranges, max_ranges_per_call=500):
+    """
+    Write multiple non-contiguous ranges to a Google Sheet in a single worksheet.batch_update()
+    API call (chunked at max_ranges_per_call), replacing dozens of sequential worksheet.update()
+    calls per flush that otherwise trigger Google Sheets 429 rate-limit storms.
+
+    Args:
+        ranges: Iterable of (start_row, start_col, data_2d) tuples (1-based row & col).
+    Returns:
+        True on success (or empty payload), False if skipped due to circuit breaker.
+    """
+    payload = []
+    for item in (ranges or []):
+        start_row, start_col, data = item
+        if not data:
+            continue
+        norm_rows = [row if isinstance(row, list) else [row] for row in data]
+        if not norm_rows or not norm_rows[0]:
+            continue
+        cleaned_data = [[_format_sheet_cell(val) for val in row] for row in norm_rows]
+        max_cols = max(len(r) for r in cleaned_data)
+        if max_cols <= 0:
+            continue
+        for r in cleaned_data:
+            if len(r) < max_cols:
+                r.extend([""] * (max_cols - len(r)))
+        cell_range = (
+            f"{get_column_letter(start_col)}{start_row}:"
+            f"{get_column_letter(start_col + max_cols - 1)}{start_row + len(cleaned_data) - 1}"
+        )
+        payload.append({"range": cell_range, "values": cleaned_data})
+
+    if not payload:
+        return True
+
+    if GSHEET_CIRCUIT_BREAKER.should_skip_gsheet():
+        return False
+
+    cache_key = (str(SHEET_ID).strip(), str(sheet_name).strip())
+    worksheet = _WORKSHEET_CACHE.get(cache_key)
+
+    first_mgr = None
+    second_mgr = None
+
+    async def _resolve_managers():
+        nonlocal first_mgr, second_mgr
+        if first_mgr is not None or second_mgr is not None:
+            return
+        is_pipe = is_pipeline_sheet(SHEET_ID)
+        primary_mgr = await get_gspread_client()
+        backup_mgr = await get_gspread_client_backup()
+        if is_pipe:
+            first_mgr, second_mgr = primary_mgr, backup_mgr
+        else:
+            first_mgr, second_mgr = (backup_mgr or primary_mgr), (primary_mgr if backup_mgr else None)
+
+    if worksheet is None:
+        await _resolve_managers()
+        sheet = None
+        if first_mgr:
+            try:
+                gc = await first_mgr.authorize()
+                sheet = await gc.open_by_key(SHEET_ID)
+            except Exception as e:
+                if second_mgr:
+                    logging.warning(f"First async client failed for sheet {SHEET_ID} ({e}). Retrying with fallback...")
+                    gc = await second_mgr.authorize()
+                    sheet = await gc.open_by_key(SHEET_ID)
+                else:
+                    raise
+        elif second_mgr:
+            gc = await second_mgr.authorize()
+            sheet = await gc.open_by_key(SHEET_ID)
+
+        worksheet = await sheet.worksheet(sheet_name)
+        _WORKSHEET_CACHE[cache_key] = worksheet
+
+    async def _send_chunks(ws):
+        for i in range(0, len(payload), max_ranges_per_call):
+            chunk = payload[i : i + max_ranges_per_call]
+            await ws.batch_update(chunk, value_input_option="USER_ENTERED")
+
+    try:
+        await _send_chunks(worksheet)
+        GSHEET_CIRCUIT_BREAKER.record_write_success()
+        return True
+    except Exception as update_err:
+        if GSHEET_CIRCUIT_BREAKER.handle_error(update_err):
+            return False
+
+        logging.warning(f"Worksheet batch_update failed ({update_err}). Invalidating cache and retrying...")
+        _WORKSHEET_CACHE.pop(cache_key, None)
+        await _resolve_managers()
+        mgr_to_use = second_mgr or first_mgr
+        if mgr_to_use is None:
+            raise
+        gc = await mgr_to_use.authorize()
+        sheet = await gc.open_by_key(SHEET_ID)
+        worksheet = await sheet.worksheet(sheet_name)
+        _WORKSHEET_CACHE[cache_key] = worksheet
+        try:
+            await _send_chunks(worksheet)
+            GSHEET_CIRCUIT_BREAKER.record_write_success()
+            return True
+        except Exception as retry_err:
+            if GSHEET_CIRCUIT_BREAKER.handle_error(retry_err):
+                return False
+            raise
+
+
 # ****************************** Data Cleaning ************************************************************************
 
 async def fetch_page(session, url, retries=3, delay=2):
@@ -5168,6 +5278,38 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
 
 
 #**************************************************************************************************
+def get_tc_max_internal_pages() -> int:
+    """Maximum internal pages submitted to Tech Crawler per domain (default 10)."""
+    try:
+        return max(0, int(os.getenv("TC_MAX_INTERNAL_PAGES", "10")))
+    except Exception:
+        return 10
+
+
+def should_fallback_to_waterfall_after_tc(
+    home_body: str,
+    tc_status: str,
+    tc_job_id: str,
+    waterfall_only_today: bool,
+    tc_timed_out: bool = False,
+) -> bool:
+    """
+    Decide whether Phase 1 should fall back to WaterfallScraper after Tech Crawler.
+    When Tech Crawler jobs are actively PROCESSING (and < 3 hours old), do NOT
+    double-scrape with WaterfallScraper — let TC finish and collect via polling.
+    """
+    if home_body and len(str(home_body).strip()) >= 400:
+        return False
+    if waterfall_only_today:
+        return True
+    if tc_timed_out:
+        return True
+    status_lines = [s.strip().upper() for s in str(tc_status or "").splitlines() if s.strip()]
+    if tc_job_id and status_lines and any(st == "PROCESSING" for st in status_lines):
+        return False
+    return True
+
+
 async def Integrated_Process_domain(
     session, domain, row, client, semaphore, rowData, SHEET_ID, 
     EXTRACTING_SHEET_NAME, cache_id_IF_Prediction, token_IF_Prediction, 
@@ -5341,8 +5483,10 @@ async def Integrated_Process_domain(
                         "write_data": [cls_status],
                         "start_col": COL_CRAWLING_STATUS + 1,
                     }
+            wf_only_mode = is_waterfall_only_today(_SHEET_DIR)
+            just_generated_tc = False
             if not home_body and engineClearedStatus.strip().upper() not in TERMINAL_SKIP_STATUSES:
-              if is_waterfall_only_today(_SHEET_DIR):
+              if wf_only_mode:
                 # Today-only legacy carryover mode: reuse existing S3 scraped content if already available,
                 # skip ALL Tech Crawler job generation/polling, and fall directly into Waterfall Scraper.
                 if tc_s3_markdown and str(tc_s3_markdown).strip().startswith("http"):
@@ -5377,7 +5521,8 @@ async def Integrated_Process_domain(
                         logging.info(f"⏰ [Pre-Cutoff Wind-Down] Skipping new Tech Crawler job generation for {domain}")
                     else:
                         wf_probe = WaterfallScraper()
-                        probe = await wf_probe.probe_homepage_for_tc(session, domain, max_internal_pages=10)
+                        max_internal = get_tc_max_internal_pages()
+                        probe = await wf_probe.probe_homepage_for_tc(session, domain, max_internal_pages=max_internal)
                         probe_st = str(probe.get("status") or "").strip().upper()
                         probe_dest = str(probe.get("primary_domain") or probe.get("final_url") or "").strip()
                         if probe_st in ("REDIRECTING", "REDIRECTION") and probe_dest:
@@ -5412,23 +5557,23 @@ async def Integrated_Process_domain(
                                 "write_data": ["REDIRECTION"],
                                 "start_col": COL_CRAWLING_STATUS + 1,
                             }
-                        urls_to_crawl = [u for u in (probe.get("urls") or [])[:11] if u] or [f"https://{domain}"]
-                        gen_jids = []
-                        gen_ts_list = []
+                        urls_to_crawl = [u for u in (probe.get("urls") or [])[: max_internal + 1] if u] or [f"https://{domain}"]
                         now_gen = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
-                        for u_target in urls_to_crawl:
-                            jid = await tc_client.generate_job_id(session, u_target)
-                            if jid:
-                                gen_jids.append(jid)
-                                gen_ts_list.append(now_gen)
+                        raw_jids = await asyncio.gather(
+                            *(tc_client.generate_job_id(session, u_target) for u_target in urls_to_crawl),
+                            return_exceptions=True,
+                        )
+                        gen_jids = [j.strip() for j in raw_jids if isinstance(j, str) and j.strip()]
+                        gen_ts_list = [now_gen] * len(gen_jids)
                         if gen_jids:
                             tc_job_id = "\n".join(gen_jids)
                             tc_job_gen_time = "\n".join(gen_ts_list)
                             created_timestamp = time.time()
                             tc_status = "\n".join(["PROCESSING"] * len(gen_jids))
+                            just_generated_tc = True
 
-                # 2. Track all Job IDs (1 or multi-page) & aggregate Markdown (for SD/LD) + HTML (for CDP) separately
-                if tc_job_id and not home_body:
+                # 2. Track existing Job IDs (skip immediate poll if job IDs were just generated 1ms ago)
+                if tc_job_id and not home_body and not just_generated_tc:
                     agg = await tc_client.track_multi_jobs_and_aggregate(
                         session,
                         tc_job_id,
@@ -5461,9 +5606,41 @@ async def Integrated_Process_domain(
                     if agg.get("aggregated_html"):
                         tc_raw_html = agg["aggregated_html"]
 
-            # 4. Mandatory Waterfall Scraper Fallback:
-            # If home_body is empty or < 400 chars (sparse/JS shell), reattempt with Waterfall Scraper.
+            # 4. Mandatory Waterfall Scraper Fallback (only when NOT actively PROCESSING in Tech Crawler):
+            # If home_body is empty or < 400 chars (sparse/JS shell), check if TC is still PROCESSING (< 3h).
             if not home_body or len(home_body.strip()) < 400:
+                tc_elapsed_sec = (time.time() - created_timestamp) if created_timestamp else 0.0
+                tc_timed_out = bool(tc_job_id and tc_elapsed_sec >= getattr(TechCrawlerClient, "MAX_POLL_DURATION_SEC", 10800))
+                if not should_fallback_to_waterfall_after_tc(
+                    home_body=home_body,
+                    tc_status=tc_status,
+                    tc_job_id=tc_job_id,
+                    waterfall_only_today=wf_only_mode,
+                    tc_timed_out=tc_timed_out,
+                ):
+                    logging.info(
+                        f"⏳ Tech Crawler job(s) still PROCESSING for {domain} "
+                        f"({tc_elapsed_sec/60:.1f}m elapsed). Deferring to TC polling (skipping Waterfall double-scrape)."
+                    )
+                    LOCAL_CACHE.save_record(domain, {
+                        "tc_job_id": tc_job_id,
+                        "tc_job_gen_time": tc_job_gen_time,
+                        "tc_status": tc_status or "PROCESSING",
+                        "scraping_type": "Tech Crawler",
+                        "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
+                    })
+                    return {
+                        "tc_status": "PROCESSING",
+                        "domain": domain,
+                        "row": row,
+                        "tc_job_id": tc_job_id,
+                        "tc_job_gen_time": tc_job_gen_time,
+                        "created_timestamp": created_timestamp,
+                        "summary_status": "",
+                        "summary": "",
+                        "rowData": rowData,
+                    }
+
                 logging.info(
                     f"Tech Crawler yielded < 400 chars for {domain} ({len(home_body.strip()) if home_body else 0} chars, TC Status: {tc_status}). "
                     "Executing Waterfall Scraper fallback..."
@@ -6763,49 +6940,73 @@ async def Integrated_Extract_domains(
                 sanitized_val = [_sanitize_val(x) for x in val] if isinstance(val, list) else _sanitize_val(val)
                 by_col.setdefault(c_num, []).append((r_num, sanitized_val))
 
+            all_grouped_blocks = []  # list of (c_num, grp)
+            all_ranges = []  # list of (start_r, c_num, chunk_rows)
             for c_num, items in by_col.items():
                 items.sort(key=lambda x: x[0])
                 groups = []
                 curr_grp = [items[0]]
                 for it in items[1:]:
-                    if it[0] == curr_grp[-1][0] + 1 and len(curr_grp) < 1000:
+                    prev_w = len(curr_grp[-1][1]) if isinstance(curr_grp[-1][1], list) else 1
+                    curr_w = len(it[1]) if isinstance(it[1], list) else 1
+                    if it[0] == curr_grp[-1][0] + 1 and len(curr_grp) < 1000 and curr_w == prev_w:
                         curr_grp.append(it)
                     else:
                         groups.append(curr_grp)
                         curr_grp = [it]
                 groups.append(curr_grp)
-
                 for grp in groups:
                     start_r = grp[0][0]
-                    chunk_rows = [x[1] for x in grp]
-                    try:
-                        await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, chunk_rows, start_r, c_num)
-                        await asyncio.sleep(0.05)
-                    except Exception as ex:
-                        if GSHEET_CIRCUIT_BREAKER.handle_error(ex):
+                    chunk_rows = [x[1] if isinstance(x[1], list) else [x[1]] for x in grp]
+                    all_grouped_blocks.append((c_num, grp, start_r, chunk_rows))
+                    all_ranges.append((start_r, c_num, chunk_rows))
+
+            if all_ranges:
+                try:
+                    await batch_write_sheet_ranges(client, SHEET_ID, EXTRACTING_SHEET_NAME, all_ranges)
+                    return
+                except Exception as batch_ex:
+                    if GSHEET_CIRCUIT_BREAKER.handle_error(batch_ex):
+                        for c_num, grp, _, _ in all_grouped_blocks:
                             for r_num, val in grp:
                                 GSHEET_CIRCUIT_BREAKER.record_pending_sync(PENDING_SYNC_FILE, "unknown", r_num, c_num, val)
-                            if _SHEET_DIR and pf_data:
-                                persist_local_sheet_csv(_SHEET_DIR, pf_data)
-                            return
+                        if _SHEET_DIR and pf_data:
+                            persist_local_sheet_csv(_SHEET_DIR, pf_data)
+                        return
+                    logging.warning(
+                        f"Combined batch_update ({len(all_ranges)} ranges) failed ({batch_ex}). "
+                        "Falling back to per-group writes..."
+                    )
 
-                        logging.warning(f"Batch write failed for rows {start_r}-{start_r + len(chunk_rows)-1} col {c_num}: {ex}. Trying chunked fallback (5 rows)...")
-                        # Chunked fallback in batches of 5 to isolate rogue rows (inspired by publishing-sr)
-                        chunk_size = 5
-                        for ci in range(0, len(chunk_rows), chunk_size):
-                            sub_rows = chunk_rows[ci : ci + chunk_size]
-                            sub_start = start_r + ci
-                            try:
-                                await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, sub_rows, sub_start, c_num)
-                                await asyncio.sleep(0.05)
-                            except Exception as sub_ex:
-                                if GSHEET_CIRCUIT_BREAKER.handle_error(sub_ex):
-                                    for r_num, val in grp:
-                                        GSHEET_CIRCUIT_BREAKER.record_pending_sync(PENDING_SYNC_FILE, "unknown", r_num, c_num, val)
-                                    if _SHEET_DIR and pf_data:
-                                        persist_local_sheet_csv(_SHEET_DIR, pf_data)
-                                    break
-                                logging.error(f"Chunked fallback failed for rows {sub_start}-{sub_start + len(sub_rows)-1} col {c_num}: {sub_ex}")
+            for c_num, grp, start_r, chunk_rows in all_grouped_blocks:
+                try:
+                    await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, chunk_rows, start_r, c_num)
+                    await asyncio.sleep(0.05)
+                except Exception as ex:
+                    if GSHEET_CIRCUIT_BREAKER.handle_error(ex):
+                        for r_num, val in grp:
+                            GSHEET_CIRCUIT_BREAKER.record_pending_sync(PENDING_SYNC_FILE, "unknown", r_num, c_num, val)
+                        if _SHEET_DIR and pf_data:
+                            persist_local_sheet_csv(_SHEET_DIR, pf_data)
+                        return
+
+                    logging.warning(f"Batch write failed for rows {start_r}-{start_r + len(chunk_rows)-1} col {c_num}: {ex}. Trying chunked fallback (5 rows)...")
+                    # Chunked fallback in batches of 5 to isolate rogue rows (inspired by publishing-sr)
+                    chunk_size = 5
+                    for ci in range(0, len(chunk_rows), chunk_size):
+                        sub_rows = chunk_rows[ci : ci + chunk_size]
+                        sub_start = start_r + ci
+                        try:
+                            await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, sub_rows, sub_start, c_num)
+                            await asyncio.sleep(0.05)
+                        except Exception as sub_ex:
+                            if GSHEET_CIRCUIT_BREAKER.handle_error(sub_ex):
+                                for r_num, val in grp:
+                                    GSHEET_CIRCUIT_BREAKER.record_pending_sync(PENDING_SYNC_FILE, "unknown", r_num, c_num, val)
+                                if _SHEET_DIR and pf_data:
+                                    persist_local_sheet_csv(_SHEET_DIR, pf_data)
+                                break
+                            logging.error(f"Chunked fallback failed for rows {sub_start}-{sub_start + len(sub_rows)-1} col {c_num}: {sub_ex}")
 
         async def sheet_writer_worker():
             buffer = []
