@@ -1,6 +1,15 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] Consolidate Dashboard Action into Single "Refresh MIS Counts" Button (`@35`)
+Files changed:
+- `Temp_Test/mis_email_clasp/dashboard.html` (pushed & deployed `@35`)
+- `Temp_Test/test_mis_and_roster_gs.cjs`
+Reason:
+Removed the separate "Sync Live MIS" button and renamed the refresh button to "Refresh MIS Counts", wired directly to `syncAllCentralMis()` followed by view refresh.
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed)
+
 ## [2026-12-16] Period-Aware Overview Top Cards (Daily / Weekly / Monthly) & Fresh V2 Snapshots (`@34`)
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@34`)
