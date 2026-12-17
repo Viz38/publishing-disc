@@ -1,6 +1,15 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] Fix Scraped Website % Denominator = Working Websites (`@44`)
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@44`)
+- `Temp_Test/test_mis_and_roster_gs.cjs`
+Reason:
+Changed Row 10 (`Scraped Website`) in `writeSingleStreamProcessingAndMis_()` from `misTriplet('accepted', 'fetched')` to `misTriplet('accepted', 'accepted')` so its percentage is strictly `Scraped Website / Working Websites` (`100.0%`), and updated live `OR - MIS` (`33 (100.0%)` / `445 (100.0%)`) and `FWD - MIS` Row 10.
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed, asserting `100.0%` on both `OR - MIS` and `FWD - MIS` Row 10)
+
 ## [2026-12-17] Period-Aware OR Overview (Exact Sync Across Published, Domain Types & Full Domain Table) + SS Done-Only TAT (`@43`)
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@43`)
