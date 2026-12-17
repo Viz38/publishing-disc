@@ -1,6 +1,16 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] Count `Done` + `Escalated` + `Reject` as IE Completed (`@47`)
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@47`)
+- `Temp_Test/mis_email_clasp/dashboard.html` (pushed & deployed `@47`)
+- `Temp_Test/test_mis_and_roster_gs.cjs`
+Reason:
+Aligned `readManualRosterMetrics_()` `Completed` counts with `Master_Manager.js` and TAT logic so `Done`, `Escalated`, and `Reject` all count as completed (leaving only genuinely untouched rows in `Pending`), while keeping manual Data Points (`dpBucket[0]` and field fallbacks) scoped to `Done` / `#fefefe`-marked rows; updated the IE Completed card subtitle to `Done / Escalated / Rejected` and bumped snapshot keys to `_V9`.
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed, asserting 3 assigned = 1 Done + 1 Escalated + 1 Pending yields `completed = 2`, `pending = 1`)
+
 ## [2026-12-17] Cascading Funnel % Denominators on `OR - MIS` & `FWD - MIS` (`@46`)
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@46`)
