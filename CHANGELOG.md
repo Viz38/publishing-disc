@@ -1,6 +1,14 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] Update Operations Dashboard (`status_dashboard.gs`) FWD Tracxn Token Capacity (3 → 16)
+Files changed:
+- `status_dashboard.gs` (pushed to Apps Script `11P99Kmn-Eg1m4dylSR924ekGcY0OMWcsVYiJrDo48ThEAZD4ynBsaqex`)
+Reason:
+Updated `STATUS_CONFIG.FWD_KEYS.totalTracxnTokens` (`3` → `16`) and the FWD Engine header `keySubtitle` (`16 Tracxn Tokens`) in the Operations Dashboard (`1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA`) so the Active Tracxn Keys KPI card and Device Health table display `16 / 16 Active` instead of clamping at `3`.
+Related tests:
+- `node --check status_dashboard.gs` syntax check + live `clasp push`
+
 ## [2026-12-17] Throughput & Quota Storm Fixes (Railway Batch Poller, Sheet `batch_update`, TC Double-Scrape Gate, 4× Browser Semaphores, 16 Tracxn Tokens)
 Files changed:
 - `common/cdp_integration.py`

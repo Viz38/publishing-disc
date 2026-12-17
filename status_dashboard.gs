@@ -10,7 +10,7 @@
  *     - Tracks FWD Engine Sheets 1–4 (62-col `CF_IF_Engine_Database` schema)
  *       across Desktop-5080 and Desktop-5321.
  *     - Key pool (.env): 68 NIM Keys (19 SD/LD · 19 IF · 19 Feed · 11 CDP),
- *       3 Tracxn Tokens, 1 Gemini Key.
+ *       16 Tracxn Tokens, 1 Gemini Key.
  *
  *  2. "OR Engine" (Fleet Name: "Processing team - OR Engine"):
  *     - Tracks OR Engine Console (41-col `Console` schema) on Desktop-9493
@@ -61,7 +61,7 @@ var STATUS_CONFIG = {
 
   // Key capacities derived directly from `.env` (FWD) and `.env.or` (OR)
   FWD_KEYS: {
-    totalTracxnTokens: 3,
+    totalTracxnTokens: 16,
     totalNimKeys: 68,       // 19 SD/LD + 19 IF + 19 Feed + 11 CDP (NVIDIA_KEY_1..11)
     perHostNimKeys: 34,     // 68 split across 2 production desktops
     totalGeminiKeys: 1
@@ -632,7 +632,7 @@ function updateFleetDashboards() {
     totalRowLabel: 'TOTAL FWD ENGINE',
     totalHostLabel: 'Both Desktops',
     fleetSummaryLabel: 'TOTAL FWD FLEET',
-    keySubtitle: '68 NIM Keys (19 SD/LD · 19 IF · 19 Feed · 11 CDP)  |  3 Tracxn Tokens  |  1 Gemini Key',
+    keySubtitle: '68 NIM Keys (19 SD/LD · 19 IF · 19 Feed · 11 CDP)  |  16 Tracxn Tokens  |  1 Gemini Key',
     targets: STATUS_CONFIG.TARGET_SHEETS,
     devices: STATUS_CONFIG.DEVICES,
     keys: STATUS_CONFIG.FWD_KEYS,
