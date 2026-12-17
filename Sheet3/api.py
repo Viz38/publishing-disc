@@ -631,7 +631,7 @@ def _get_status_response():
         raw_tc_tokens = [settings.Tracxn_API_Token]
     total_tc_keys = len(get_sheet_tracxn_tokens(3, include_idle_sibling=False)) or len(raw_tc_tokens) or 4
     active_tc = prog.get("active_tc_keys", 0)
-    if not active_tc and state["status"] in ("running", "stopping"):
+    if not active_tc:
         active_tc = len(raw_tc_tokens) or total_tc_keys
 
     all_gemini_keys = list(dict.fromkeys([
@@ -642,12 +642,12 @@ def _get_status_response():
     ]))
     total_gemini_keys = len(all_gemini_keys) or 1
     active_gemini = prog.get("active_gemini_keys", 0)
-    if not active_gemini and state["status"] in ("running", "stopping"):
+    if not active_gemini:
         active_gemini = total_gemini_keys
 
     sheet_nim_keys = get_sheet_all_nim_keys(3, include_idle_sibling=True)
     active_nim = prog.get("active_nim_keys", 0)
-    if not active_nim and state["status"] in ("running", "stopping"):
+    if not active_nim:
         active_nim = len(sheet_nim_keys) if sheet_nim_keys else 17
     
     active_workers_count = prog.get("active_workers", 48 if state["status"] in ("running", "stopping") else 0)
