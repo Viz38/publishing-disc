@@ -1,6 +1,20 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] OR 14-Dec History Floor, Date-Object Filter Fix, Remove OR IE Workload Card & SS BM Tracker Avg TAT (`@38`–`@39`)
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@39`)
+- `Temp_Test/mis_email_clasp/mis_email.js` (pushed & deployed `@39`)
+- `Temp_Test/mis_email_clasp/dashboard.html` (pushed & deployed `@39`)
+- `Temp_Test/prune_or_before_dec14.py`
+- `Temp_Test/test_mis_and_roster_gs.cjs`
+Reason:
+1. Enforced Monday **`14-12-2026`** as the strict OR Engine history floor (`OR_HISTORY_START_UTC_`) across `OR Console` reads, Longlist upserts (`Longlist (Processing)`, `Longlist (DataPoints)`, `Longlist (Manual Assignments)`), `OR - MIS` / `OR - Processing MIS` Weekly & Monthly rollups (clamping date range labels to `14-12-2026 to ...`), and `getDashboardData()` TAT calculations.
+2. Fixed `parseDmyDate_()` & `parseDateTimeMs_()` to handle native Google Sheets JS `Date` objects across realms (`isDateObj_()`), eliminating prior-day leakage into `17-12-2026` OR counts (corrected `17-12-2026` OR from `849` -> `37` fetched; Weekly/Monthly `14-12..17-12` Ticket TAT `30.6h`, Processing TAT `11.7h`).
+3. Removed the `OR IE Team Workload` card from the OR Engine `Overview` strip, renamed `OR SS BM Tracker` -> **`SS BM Tracker`**, and replaced its subtitle with period-aware **`Avg TAT`** (`Closure at` Col J − `Shared to SS Timestamp` Col A on the SS sheet, starting from `14-12-2026`; bumped snapshot keys to `_V6`).
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed, verifying JS `Date`-object filtering, pre-14-Dec OR exclusion on counts & TATs, SS BM Tracker 45m TAT, card removal, and title/subtitle updates)
+
 ## [2026-12-17] OR Processing Team TAT (Engine Pick → SS Handoff), Card Reorder & Subtitle Updates (`@37`)
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@37`)
