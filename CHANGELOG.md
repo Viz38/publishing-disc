@@ -1,6 +1,16 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] OR Engine Curation Type Lookup from SS BM Tracker Col O & Strict Type A/B/C/Others Bucketing (`@41`)
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@41`)
+- `Temp_Test/test_mis_and_roster_gs.cjs`
+Reason:
+1. Tightened `parseCurationBucket_()` to match only explicit `A1`/`A2`/`Type A` (`A1`/`A2`), `B1`/`Type B` (`B`), and `C1`/`Type C` (`C`), putting `E1 - 100% Re-hashed Feeds`, blank cells, and OR manual failure strings (`Company Data Points`, `Curation`, `Both`) into `Others` (eliminating false-matches to Type B/C).
+2. Updated `readOrSsTrackerStats_()` to also read SS BM Tracker Col O (`Curation Type`) and added `enrichOrCurationTypes_()` so OR Engine `Type A / B / C / Others` counts match FWD definitions; backfilled accurate `14-12..17-12-2026` OR Feed/Published Type A/B/C into `Longlist (Processing)` and `OR - Processing MIS` (bumped snapshot keys to `_V7`).
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed, asserting SS Col O resolution and strict `parseCurationBucket_()` on all FWD + OR labels)
+
 ## [2026-12-17] Fix "Show All Sub-Filters / Grouped Rows" Expansion on Collapsed Sheet Groups (`@40`)
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_email.js` (pushed & deployed `@40`)
