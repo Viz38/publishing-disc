@@ -766,7 +766,7 @@ def _get_status_response():
         "active_tc_keys": active_tc,
         "total_tc_keys": total_tc_keys,
         "active_nim_keys": active_nim,
-        "total_nim_keys": len(combined_nim_keys) or 68,
+        "total_nim_keys": len(sheet_nim_keys) or 17,
         "active_gemini_keys": active_gemini,
         "total_gemini_keys": total_gemini_keys,
         "workers_per_phase": workers_phase,
