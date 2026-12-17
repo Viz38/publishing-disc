@@ -1,6 +1,15 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] Simplify SS BM Tracker Subtitle to "Avg TAT: ..." Only (`@42`)
+Files changed:
+- `Temp_Test/mis_email_clasp/dashboard.html` (pushed & deployed `@42`)
+- `Temp_Test/test_mis_and_roster_gs.cjs`
+Reason:
+Removed the `(N closed)` suffix from the `SS BM Tracker` card subtitle so it cleanly displays only `Avg TAT: <duration>`.
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed)
+
 ## [2026-12-17] OR Engine Curation Type Lookup from SS BM Tracker Col O & Strict Type A/B/C/Others Bucketing (`@41`)
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@41`)
