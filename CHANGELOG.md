@@ -1,6 +1,21 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] OR Engine IE Avg TAT, Manager Avg TAT, Individual TAT & Overall Ticket TAT (`@36`)
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@36`)
+- `Temp_Test/mis_email_clasp/mis_email.js` (pushed & deployed `@36`)
+- `Temp_Test/mis_email_clasp/dashboard.html` (pushed & deployed `@36`)
+- `Temp_Test/backfill_or_tat.py`
+- `Temp_Test/test_mis_and_roster_gs.cjs`
+Reason:
+1. Added OR Engine **Overall Average Ticket TAT** comparing `Engine Clear Time` (OR Console Col F) against `Assigned at (Time)` from the Tickets sheets (`TS2 DB` `gid=1281303344`, fallback `TS1 Tracking Sheet` `gid=0`), assuming **`30 min`** TAT for domains without a Ticket ID.
+2. Added **IE Avg TAT**, **Manager Avg TAT**, and per-person **Avg TAT** (`Clear Time` Col F − `Assigned Time` Col E on resolved rows: `Done`/`Escalated`/`Reject`) with automatic Role classification (`Manager` vs `IE`) across OR Roster sheets.
+3. Added `Avg Ticket TAT (min)` & `Ticket TAT Samples` to `Longlist (Processing)` and `Role`, `Avg TAT (min)`, `TAT Samples` to `Longlist (Manual Assignments)`, with period-scoped (Daily/Weekly/Monthly) weighted averages in `getDashboardData(period, stream)` and bumped snapshot keys to `_V3`.
+4. Updated OR Engine HTML dashboard (`Overview` 3 TAT cards + `IE Assignments & Manual` summary cards, `All Roles / IEs Only / Managers Only` filter, `Role` badge, and per-person `Avg TAT` column) and backfilled historical OR Ticket TAT (`12-12..16-12-2026`) + live `17-12-2026` OR IE & Manager TAT.
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed, verifying 120m TS2 matched ticket + 30m no-ticket default = 75m Overall Ticket TAT, Manager 20m TAT, IE 40m TAT, and period-scoped `getDashboardData('daily', 'OR').tat`)
+
 ## [2026-12-17] Consolidate Dashboard Action into Single "Refresh MIS Counts" Button (`@35`)
 Files changed:
 - `Temp_Test/mis_email_clasp/dashboard.html` (pushed & deployed `@35`)
