@@ -1,6 +1,17 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] Fix "Show All Sub-Filters / Grouped Rows" Expansion on Collapsed Sheet Groups (`@40`)
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_email.js` (pushed & deployed `@40`)
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@40`)
+- `Temp_Test/test_mis_and_roster_gs.cjs`
+Reason:
+1. Fixed `getMisTabTable()` skipping collapsed grouped rows & columns even when `includeGroupedRows` was checked (in Google Sheets, collapsed groups report BOTH `getRowGroupDepth() > 0` AND `isRowHiddenByUser() === true`, so the unconditional `isRowHiddenByUser()` check hid all 35 grouped breakdown rows on `OR - Processing MIS` and `FWD - Processing MIS`).
+2. Bumped `getMisTabTable()` cache prefix to `mis_tab_v2_` (and updated `clearMisTabCaches_()`) so stale pre-cleanup cached tables never cause count discrepancies when toggling the checkbox.
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed, verifying collapsed grouped rows with `isRowHiddenByUser=true` remain hidden when unchecked, expand when checked, and non-grouped user-hidden rows stay hidden)
+
 ## [2026-12-17] OR 14-Dec History Floor, Date-Object Filter Fix, Remove OR IE Workload Card & SS BM Tracker Avg TAT (`@38`–`@39`)
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@39`)
