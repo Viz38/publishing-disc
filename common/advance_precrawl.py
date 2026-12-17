@@ -126,10 +126,10 @@ def initialize_fleet_exclusion_pool(gc=None) -> Set[str]:
     pool = set()
     try:
         registry = DailyProcessedRegistry()
-        pool.update(registry.get_historical_processed(days=7))
-        logger.info(f"Loaded {len(pool)} domains from 7-day historical processed registry to exclude")
+        pool.update(registry.get_daily_processed())
+        logger.info(f"Loaded {len(pool)} domains from today's daily registry to exclude (7-day historical exclusion disabled)")
     except Exception as re:
-        logger.warning(f"Could not load 7-day historical processed registry: {re}")
+        logger.warning(f"Could not load today's daily registry: {re}")
 
     if gc is None:
         try:
@@ -673,6 +673,26 @@ def save_precrawl_to_csv(folder: str, rows: List[List[str]]) -> str:
         logger.warning(f"Could not stage domains into daily registry: {se}")
     return out_path
 
+def should_trigger_precrawl_relay(sheet_num: Optional[int]) -> bool:
+    """Returns True if Sheet N (1..3) should auto-trigger Sheet N+1 advance pre-crawl."""
+    fleet_role = os.getenv("FLEET_ROLE", "operations").strip().lower()
+    return fleet_role in ("main", "operations", "") and sheet_num in (1, 2, 3)
+
+
+def build_fleet_relay_headers() -> Dict[str, str]:
+    """Build authenticated Cloudflare Zero Trust + Bearer headers for cross-desktop relay."""
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Authorization": f"Bearer {os.getenv('SERVICE_AUTH_TOKEN', '').strip()}",
+    }
+    cf_id = os.getenv("CF_ACCESS_CLIENT_ID", "").strip()
+    cf_sec = os.getenv("CF_ACCESS_CLIENT_SECRET", "").strip()
+    if cf_id and cf_sec:
+        headers["CF-Access-Client-Id"] = cf_id
+        headers["CF-Access-Client-Secret"] = cf_sec
+    return headers
+
+
 async def run_precrawl_for_sheet(target: Dict[str, Any], budget: Optional[int] = None, shared_exclusion_set: Optional[Set[str]] = None):
     num = target["num"]
     sheet_id = target["id"]
@@ -710,9 +730,8 @@ async def run_precrawl_for_sheet(target: Dict[str, Any], budget: Optional[int] =
     # When Sheet N completes, automatically trigger Sheet N+1 across the fleet.
     # Guarantees 100% strict cross-sheet uniqueness without parallel collision.
     # =========================================================================
-    fleet_role = os.getenv("FLEET_ROLE", "main").strip().lower()
     sheet_num = target.get("num")
-    if fleet_role == "main" and sheet_num and sheet_num in (1, 2, 3):
+    if should_trigger_precrawl_relay(sheet_num):
         next_num = sheet_num + 1
         fleet_domain = os.getenv("FLEET_DOMAIN", "rajath.world").strip() or "rajath.world"
         next_urls = {
@@ -724,8 +743,8 @@ async def run_precrawl_for_sheet(target: Dict[str, Any], budget: Optional[int] =
         if next_url:
             logger.info(f"🔗 [Sequential Relay] Sheet {sheet_num} pre-crawl finished. Auto-triggering Sheet {next_num} ({next_url})...")
             try:
-                auth_h = {"Authorization": f"Bearer {os.getenv('SERVICE_AUTH_TOKEN', '')}"}
-                resp = requests.post(next_url, json={}, headers=auth_h, timeout=10)
+                auth_h = build_fleet_relay_headers()
+                resp = requests.post(next_url, json={}, headers=auth_h, timeout=15)
                 logger.info(f"🔗 [Sequential Relay] Sheet {next_num} pre-crawl successfully triggered: HTTP {resp.status_code}")
             except Exception as e:
                 logger.error(f"🚨 [Sequential Relay] Failed to trigger Sheet {next_num} ({next_url}): {e}")
@@ -855,27 +874,10 @@ def load_precrawl_to_sheet(sheet_id: str, folder: str, chunk_size: int = 500) ->
     # =========================================================================
     logger.info(f"🛡️ [Pre-Load Gatekeeper] Auditing {len(rows_to_load)} staged pre-crawl rows for {folder} before sheet loading...")
     
-    # 1. 7-Day Historical Registry Exclusion
-    from common.fleet_deduplicator import DailyProcessedRegistry
-    registry = DailyProcessedRegistry()
-    try:
-        historical_seen = registry.get_historical_processed(days=7)
-        logger.info(f"🛡️ [Pre-Load Gatekeeper] Loaded {len(historical_seen)} domains from 7-day historical registry.")
-    except Exception as re:
-        logger.warning(f"🛡️ [Pre-Load Gatekeeper] Could not query 7-day historical registry: {re}")
-        historical_seen = set()
-
-    non_historical_rows = []
+    # 1. 7-Day Historical Registry Exclusion disabled per user directive
+    historical_seen = set()
+    non_historical_rows = list(rows_to_load)
     historical_purged = 0
-    for r in rows_to_load:
-        dom = r[0].strip().lower() if r and r[0] else ""
-        if dom and dom in historical_seen:
-            historical_purged += 1
-        else:
-            non_historical_rows.append(r)
-
-    if historical_purged > 0:
-        logger.warning(f"🚨 [Pre-Load Gatekeeper] Purged {historical_purged} duplicate rows already processed in fleet within last 7 days!")
 
     # 2. Live Platform Leak & Published Status Validation Gate
     from common.domain_filter_validator import batch_validate_domains

@@ -1034,8 +1034,15 @@ async def run_clear_and_fetch_task(sheet_id: str):
             pipeline_req = RunRequest(start_row=3, mode="full", sheet_id=sheet_id)
             await run_pipeline_task(pipeline_req)
 
-            # Note: Advance pre-crawl is scheduled daily at 11:05 PM IST via crontab (run_daily_precrawl.sh).
-            # No redundant spawn needed here.
+            # Immediately kick off tomorrow's 24h advance pre-crawl relay (Sheet 1 -> 2 -> 3 -> 4)
+            # so Tech Crawler gets a full 24 hours to finish scraping tomorrow's domains.
+            if not is_one_shot:
+                try:
+                    from common.advance_precrawl import spawn_advance_precrawl_subprocess
+                    pre_pid = spawn_advance_precrawl_subprocess("Sheet1", sheet_num=1, budget=15000)
+                    logger.info(f"🌟 Auto-spawned tomorrow's 24h advance pre-crawl for Sheet1 (PID {pre_pid}; will relay 1->2->3->4).")
+                except Exception as pre_err:
+                    logger.warning(f"⚠️ Could not auto-spawn tomorrow's advance pre-crawl from Sheet1: {pre_err}")
         else:
             logger.warning(f"⚠️ Clear & Fetch returned {count} domains for sheet {sheet_id}. Downstream pipeline auto-start skipped to prevent running on an empty sheet.")
     except Exception as e:

@@ -1,6 +1,22 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] Restore 24-Hour Advance Pre-Crawl Relay & Remove 7-Day Historical Exclusion
+Files changed:
+- `common/advance_precrawl.py`
+- `common/tracxn_domain_ingestor.py`
+- `Sheet1/api.py`
+Reason:
+Restored the 24-hour advance Tech Crawler pre-crawl flow so tomorrow's domains are fetched and submitted to TC immediately after today's batch starts, giving TC a full 24 hours to scrape before the next day's `mode="full"` run:
+1. **Fixed Sequential Relay (`Sheet 1 → 2 → 3 → 4`)**: Enabled relay for `FLEET_ROLE=operations` (`should_trigger_precrawl_relay()`) and added Cloudflare Zero Trust (`CF-Access-Client-Id`, `CF-Access-Client-Secret`, `User-Agent`) headers (`build_fleet_relay_headers()`) so cross-desktop relay calls succeed instead of returning HTTP 403.
+2. **Auto-Spawned Tomorrow's Pre-Crawl from `Sheet1/api.py`**: Right after `clear-and-fetch` starts today's batch, `Sheet1` automatically spawns `spawn_advance_precrawl_subprocess("Sheet1", sheet_num=1, budget=15000)`, which then relays sequentially `Sheet 1 → 2 → 3 → 4`.
+3. **Removed 7-Day Historical Exclusion**: Removed `get_historical_processed(days=7)` from `initialize_fleet_exclusion_pool()`, `load_precrawl_to_sheet()`, and `common/tracxn_domain_ingestor.py` so only same-day and active cross-sheet duplicates are excluded.
+Related tests:
+- `Temp_Test/test_advance_precrawl_relay.py` (2/2 passed)
+- `Temp_Test/test_memory_cpu_optimizations.py` (6/6 passed)
+- `Temp_Test/test_per_sheet_keys.py` (4/4 passed)
+- `Temp_Test/test_throughput_fixes.py` (6/6 passed)
+
 ## [2026-12-17] Memory Leak & CPU Optimization Pass (Zero Threshold/Setting Changes)
 Files changed:
 - `common/waterfall_scraper.py`
