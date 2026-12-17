@@ -5,6 +5,7 @@ import time
 import random
 import asyncio
 import logging
+import threading
 from typing import Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -17,18 +18,40 @@ if sys.platform.startswith("linux"):
     except Exception:
         _libc = None
 
-def trim_memory() -> None:
+_TRIM_LOCK = threading.Lock()
+_LAST_TRIM_TS: float = 0.0
+_TRIM_COOLDOWN_SEC: float = float(os.getenv("TRIM_MEMORY_COOLDOWN_SEC", "15.0"))
+
+
+def _reset_trim_memory_cooldown_for_tests() -> None:
+    global _LAST_TRIM_TS
+    with _TRIM_LOCK:
+        _LAST_TRIM_TS = 0.0
+
+
+def trim_memory(force: bool = False) -> bool:
     """
-    Runs garbage collection and triggers malloc_trim on Linux
-    to release unfragmented heap arenas directly back to the Linux OS.
-    Critical on Pentium dual-core / 8GB RAM systems.
+    Runs garbage collection and triggers malloc_trim on Linux to release unfragmented
+    heap arenas back to the OS. Protected by a global cooldown lock so 30+ concurrent
+    workers never trigger simultaneous stop-the-world GC GIL freezes.
     """
-    gc.collect()
-    if _libc is not None and hasattr(_libc, "malloc_trim"):
-        try:
-            _libc.malloc_trim(0)
-        except Exception:
-            pass
+    global _LAST_TRIM_TS
+    now = time.monotonic()
+    if not _TRIM_LOCK.acquire(blocking=False):
+        return False
+    try:
+        if not force and _LAST_TRIM_TS > 0.0 and (now - _LAST_TRIM_TS) < _TRIM_COOLDOWN_SEC:
+            return False
+        _LAST_TRIM_TS = now
+        gc.collect()
+        if _libc is not None and hasattr(_libc, "malloc_trim"):
+            try:
+                _libc.malloc_trim(0)
+            except Exception:
+                pass
+        return True
+    finally:
+        _TRIM_LOCK.release()
 
 class SystemHealthMonitor:
     """
@@ -41,6 +64,8 @@ class SystemHealthMonitor:
         self.mem_threshold = mem_threshold
         self.cache_ttl = cache_ttl
         self._last_check: float = 0.0
+        self._last_warn_ts: float = 0.0
+        self._warn_interval_sec: float = 15.0
         self._cached_health: Tuple[bool, str] = (True, "Healthy")
         import psutil
         self._psutil = psutil
@@ -100,7 +125,12 @@ class SystemHealthMonitor:
                 active_logger.warning(f"SystemHealthMonitor: Max wait reached ({reason}). Proceeding with task.")
                 break
 
-            active_logger.warning(f"SystemHealthMonitor: 75% threshold reached ({reason}). Applying micro-backoff...")
+            now_mono = time.monotonic()
+            if (now_mono - self._last_warn_ts) >= self._warn_interval_sec:
+                self._last_warn_ts = now_mono
+                active_logger.warning(
+                    f"SystemHealthMonitor: threshold reached ({reason}; limits CPU>{self.cpu_threshold}%, RAM>{self.mem_threshold}%). Applying micro-backoff..."
+                )
             if "CPU" in reason:
                 await asyncio.sleep(random.uniform(0.5, 1.2))
             else:

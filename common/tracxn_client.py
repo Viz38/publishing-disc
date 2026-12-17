@@ -103,16 +103,23 @@ class TracxnClient:
                             f"Retrying with next active token (attempt {attempt+1}/{max_attempts})..."
                         )
                         continue
-                    elif resp.status == 422:
+                    elif resp.status in (400, 422):
                         text = await resp.text()
+                        t_low = text.lower()
                         if "unsnooze" in url:
-                            logger.debug(f"Unsnooze 422 for domainProfileId (state not SNOOZED): {text[:80]}")
+                            logger.debug(f"Unsnooze {resp.status} for domainProfileId (state not SNOOZED): {text[:80]}")
                             return "NOT_SNOOZED"
-                        if "move" in url and "current state is 'MOVED_OUT'" in text:
+                        if "move" in url and "current state is 'moved_out'" in t_low:
                             logger.debug(f"Domain already moved out in funnel: {text[:80]}")
                             return "ALREADY_MOVED"
-                        logger.debug(f"Tracxn PUT {url} failed with 422 (unassignable/assigned to other user): {text[:80]}. Fast-skipping.")
-                        return "UNASSIGNABLE"
+                        if "snoozed" in t_low and ("assign" in url or "move" in url):
+                            logger.debug(f"Tracxn PUT {url} indicates domain is SNOOZED: {text[:80]}")
+                            return "SNOOZED_STATE"
+                        if resp.status == 422:
+                            logger.debug(f"Tracxn PUT {url} failed with 422 (unassignable/assigned to other user): {text[:80]}. Fast-skipping.")
+                            return "UNASSIGNABLE"
+                        logger.warning(f"Tracxn PUT {url} failed ({resp.status}): {text}")
+                        return "NO"
                     else:
                         text = await resp.text()
                         logger.warning(f"Tracxn PUT {url} failed ({resp.status}): {text}")
@@ -429,21 +436,35 @@ class TracxnClient:
         strictly requires the moving user to match the assigned user.
         """
         tok = await self._acquire_token(token)
-        if is_snoozed:
+        # Try force-assign FIRST without wasting an UNSNOOZED PUT on the ~98% of non-snoozed domains.
+        # Only call unsnooze_domain() if Tracxn actually reports the domain is in SNOOZED state.
+        assign_res = await self.force_assign_domain(
+            session, domain_profile_id, current_funnel_id, filter_group_id, filter_id, comments, token=tok
+        )
+        if assign_res == "SNOOZED_STATE" and is_snoozed:
             unsnooze_res = await self.unsnooze_domain(
                 session, domain_profile_id, current_funnel_id, filter_group_id, filter_id, comments, token=tok
             )
             logger.debug(f"Unsnooze result for {domain_profile_id}: {unsnooze_res}")
-
-        assign_res = await self.force_assign_domain(
-            session, domain_profile_id, current_funnel_id, filter_group_id, filter_id, comments, token=tok
-        )
+            assign_res = await self.force_assign_domain(
+                session, domain_profile_id, current_funnel_id, filter_group_id, filter_id, comments, token=tok
+            )
         if assign_res == "UNASSIGNABLE":
             return "UNASSIGNABLE"
 
         move_res = await self.move_domain_funnel(
             session, domain_profile_id, current_funnel_id, filter_group_id, filter_id, dest_funnel, comments, token=tok
         )
+        if move_res == "SNOOZED_STATE" and is_snoozed:
+            await self.unsnooze_domain(
+                session, domain_profile_id, current_funnel_id, filter_group_id, filter_id, comments, token=tok
+            )
+            await self.force_assign_domain(
+                session, domain_profile_id, current_funnel_id, filter_group_id, filter_id, comments, token=tok
+            )
+            move_res = await self.move_domain_funnel(
+                session, domain_profile_id, current_funnel_id, filter_group_id, filter_id, dest_funnel, comments, token=tok
+            )
         if move_res in ("YES", "ALREADY_MOVED"):
             return "YES"
         return move_res

@@ -5337,6 +5337,26 @@ def get_tc_max_internal_pages() -> int:
         return 10
 
 
+_PERMANENT_TC_DNS_MARKERS = (
+    "INITIAL_TCP_PRECHECK_DNS_FAILED",
+    "ERR_NAME_NOT_RESOLVED",
+    "NO SUCH HOST",
+    "NO_SUCH_HOST",
+    "DNS_FAILED",
+    "NXDOMAIN",
+    "NAME OR SERVICE NOT KNOWN",
+    "NODENAME NOR SERVNAME",
+)
+
+
+def is_permanent_tc_dns_error(error_code: str, error_reason: str) -> bool:
+    """Returns True when Tech Crawler already confirmed permanent DNS resolution failure."""
+    combined = f"{error_code or ''} {error_reason or ''}".upper()
+    if not combined.strip():
+        return False
+    return any(marker in combined for marker in _PERMANENT_TC_DNS_MARKERS)
+
+
 def should_fallback_to_waterfall_after_tc(
     home_body: str,
     tc_status: str,
@@ -5561,6 +5581,40 @@ async def Integrated_Process_domain(
                   logging.info(f"🌊 [Waterfall-Only Today] Skipping Tech Crawler for {domain}; routing directly to Waterfall Scraper.")
                 tc_client = None
               elif tc_error_code or tc_error_reason:
+                if is_permanent_tc_dns_error(tc_error_code, tc_error_reason):
+                    logging.info(
+                        f"Fast-failing permanent TC DNS error for {domain} ({tc_error_code}: {tc_error_reason}); "
+                        "skipping Waterfall Scraper and marking NOT WORKING."
+                    )
+                    snooze_dns = await _apply_non_p0_snooze_if_needed("90", f"Website DNS failed ({tc_error_reason}) - snoozed for 90 days")
+                    man_dns = "Discovery - Manual" if row_is_p0 else ""
+                    LOCAL_CACHE.save_record(domain, {
+                        "engineClearedStatus": "NOT WORKING",
+                        "tc_status": "FAILED",
+                        "tc_error_code": tc_error_code,
+                        "tc_error_reason": tc_error_reason,
+                        "summary_status": "NO_CONTENT",
+                        "cf_if_status": snooze_dns,
+                        "manual_team": man_dns,
+                        "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
+                    })
+                    if write_to_sheet:
+                        await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [["NOT WORKING"]], row, COL_CRAWLING_STATUS + 1)
+                        if snooze_dns:
+                            await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [[snooze_dns, datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")]], row, COL_WRITE_API_STATUS + 1)
+                        if man_dns:
+                            await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [[man_dns]], row, COL_MANUAL_WORK + 1)
+                    return {
+                        "tc_status": "FAILED",
+                        "domain": domain,
+                        "row": row,
+                        "tc_job_id": tc_job_id,
+                        "summary_status": "NO_CONTENT",
+                        "summary": "",
+                        "rowData": rowData,
+                        "write_data": ["NOT WORKING"],
+                        "start_col": COL_CRAWLING_STATUS + 1,
+                    }
                 logging.info(f"Skipping TC network check for {domain} (TC Error {tc_error_code}: {tc_error_reason} in Col AF/AG). Proceeding directly to Waterfall Scraper.")
                 tc_client = None
               else:
@@ -5718,6 +5772,15 @@ async def Integrated_Process_domain(
                     tc_status = "FAILED"
                     tc_signals = f"WATERFALL_FAILED_{scrape_method}"
                     logging.warning(f"❌ Both Tech Crawler and Waterfall Scraper failed for {domain} ({scrape_method}). Marking Phase 1 FAILED.")
+                    if scrape_method in ("FAILED_DNS", "PARKED_DOMAIN"):
+                        term_cls = "PARKED" if scrape_method == "PARKED_DOMAIN" else "NOT WORKING"
+                        LOCAL_CACHE.save_record(domain, {
+                            "engineClearedStatus": term_cls,
+                            "tc_status": "FAILED",
+                            "tc_signals": tc_signals,
+                            "summary_status": "NO_CONTENT",
+                            "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
+                        })
 
             if not scrappingBeautySoup or len(str(scrappingBeautySoup).strip()) < 400:
                 logging.info(
@@ -6978,7 +7041,7 @@ async def Integrated_Extract_domains(
                 for r_num, c_num, val in buf:
                     GSHEET_CIRCUIT_BREAKER.record_pending_sync(PENDING_SYNC_FILE, "unknown", r_num, c_num, val)
                 if _SHEET_DIR and pf_data:
-                    persist_local_sheet_csv(_SHEET_DIR, pf_data)
+                    await asyncio.to_thread(persist_local_sheet_csv, _SHEET_DIR, pf_data)
                 return
 
             # Deduplicate buffer keeping latest update per (row_number, col_number)
@@ -7188,9 +7251,10 @@ async def Integrated_Extract_domains(
         regular_items.clear()
         completed_items.clear()
 
-        # Large decoupled queue (maxsize 10000) allows producers to continuously process all domains without blocking on consumer
-        summarized_queue = asyncio.Queue(maxsize=10000)
+        # Bounded decoupled queue (maxsize 500) provides RAM backpressure without starving Stage 2 consumers
+        summarized_queue = asyncio.Queue(maxsize=500)
         sweep_task = None
+        pending_tc_seen = set()
         batch_processed_domains = set()
 
         # Stage 1: Dedicated NIM Summarizer Producer
@@ -7390,7 +7454,10 @@ async def Integrated_Extract_domains(
                             existing_slice = existing_slice + [""] * (expected_cols - len(existing_slice))
                         await sheet_write_queue.put((row_number, target_start_col, existing_slice))
                     elif isinstance(stage1_res, dict) and stage1_res.get("tc_status") == "PROCESSING":
-                        pending_tech_crawler_jobs.append(stage1_res)
+                        tc_dedup_key = (row_number, safe_str(domain).strip().lower())
+                        if tc_dedup_key not in pending_tc_seen:
+                            pending_tc_seen.add(tc_dedup_key)
+                            pending_tech_crawler_jobs.append(stage1_res)
                         if mode == "phase1":
                             write_data = stage1_res.get("write_data") or [stage1_res.get("tc_job_id", ""), stage1_res.get("tc_job_gen_time", ""), "PROCESSING"]
                             if len(write_data) < expected_cols:

@@ -167,6 +167,64 @@ class LocalSheetCache:
             d = d[4:]
         return d
 
+    _HEAVY_BLOB_FIELDS = ("scrappingBeautySoup", "tc_raw_html")
+    _BLOB_COMPRESS_MIN_CHARS = 512
+
+    @staticmethod
+    def _compress_blob(val: Any) -> Any:
+        if isinstance(val, (bytes, bytearray)):
+            return bytes(val)
+        s = str(val or "")
+        if len(s) >= LocalSheetCache._BLOB_COMPRESS_MIN_CHARS:
+            import zlib
+            return zlib.compress(s.encode("utf-8", errors="replace"), level=3)
+        return s
+
+    @staticmethod
+    def _decompress_blob(val: Any) -> str:
+        if isinstance(val, (bytes, bytearray)):
+            import zlib
+            try:
+                return zlib.decompress(val).decode("utf-8", errors="replace")
+            except Exception:
+                return ""
+        return str(val or "")
+
+    @staticmethod
+    def _should_evict_heavy_blobs(rec: Dict[str, Any]) -> bool:
+        """Evict 49KB+ raw HTML/Markdown from RAM once downstream stages no longer need them."""
+        sum_st = str(rec.get("summary_status") or "").strip().upper()
+        if sum_st in ("NO_CONTENT", "FAILED_NO_CONTENT"):
+            return True
+        has_summary = sum_st == "SUCCESS" or len(str(rec.get("sr_ld") or rec.get("output_data_summery") or "").strip()) > 10
+        has_cdp_or_done = bool(
+            str(rec.get("cdp_company_name") or "").strip()
+            or str(rec.get("cdp_published_status") or "").strip()
+            or str(rec.get("manual_team") or "").strip()
+        )
+        return has_summary and has_cdp_or_done
+
+    def _pack_for_ram(self, rec: Dict[str, Any]) -> Dict[str, Any]:
+        evict = self._should_evict_heavy_blobs(rec)
+        packed: Dict[str, Any] = {}
+        for k, v in rec.items():
+            if k in self._HEAVY_BLOB_FIELDS:
+                if evict or not v:
+                    continue
+                packed[k] = self._compress_blob(v)
+            elif v is not None and v != "":
+                packed[k] = v
+        return packed
+
+    def _unpack_from_ram(self, rec: Dict[str, Any]) -> Dict[str, str]:
+        out: Dict[str, str] = {}
+        for k, v in rec.items():
+            if k in self._HEAVY_BLOB_FIELDS:
+                out[k] = self._decompress_blob(v)
+            else:
+                out[k] = str(v or "")
+        return out
+
     def load(self):
         needs_header_upgrade = False
         with self._lock:
@@ -181,8 +239,8 @@ class LocalSheetCache:
                         row.pop(None, None)
                         norm_d = self._normalize(row.get("domain", ""))
                         if norm_d:
-                            clean_row = {k: row.get(k, "") for k in self.CSV_FIELDS if k in row}
-                            self._cache[norm_d] = clean_row
+                            clean_row = {k: row.get(k, "") for k in self.CSV_FIELDS if k in row and row.get(k, "") != ""}
+                            self._cache[norm_d] = self._pack_for_ram(clean_row)
                             count += 1
                     logging.info(f"Loaded {count} cached domain records from local cache: {self.csv_path}")
             except Exception as e:
@@ -194,7 +252,10 @@ class LocalSheetCache:
     def get(self, domain: str) -> Optional[Dict[str, str]]:
         norm_d = self._normalize(domain)
         with self._lock:
-            return self._cache.get(norm_d)
+            raw = self._cache.get(norm_d)
+            if raw is None:
+                return None
+            return self._unpack_from_ram(raw)
 
     def get_record(self, domain: str) -> Optional[Dict[str, str]]:
         """Alias for get(domain) for compatibility."""
@@ -207,46 +268,49 @@ class LocalSheetCache:
     def compact(self, force: bool = False) -> None:
         """
         Deduplicates the local cache CSV file on disk.
-        Atomically rewrites the file containing only the latest unique record per domain.
+        Snapshots under lock and performs disk I/O outside self._lock so concurrent workers are not stalled.
         """
         with self._lock:
             if not force and self._appended_count < self._compaction_threshold:
                 return
+            snapshot = [dict(r) for r in self._cache.values()]
+            self._appended_count = 0
 
-            try:
-                os.makedirs(os.path.dirname(os.path.abspath(self.csv_path)), exist_ok=True)
-                tmp_path = f"{self.csv_path}.tmp.{os.getpid()}"
-                with open(tmp_path, mode="w", encoding="utf-8", newline="") as f:
-                    writer = csv.DictWriter(f, fieldnames=self.CSV_FIELDS)
-                    writer.writeheader()
-                    for r in self._cache.values():
-                        writer.writerow(r)
-                os.replace(tmp_path, self.csv_path)
-                self._appended_count = 0
-                logging.debug(f"Compacted {len(self._cache)} unique domain records to {self.csv_path}")
-            except Exception as e:
-                logging.warning(f"Error compacting local cache to {self.csv_path}: {e}")
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.csv_path)), exist_ok=True)
+            tmp_path = f"{self.csv_path}.tmp.{os.getpid()}"
+            with open(tmp_path, mode="w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=self.CSV_FIELDS)
+                writer.writeheader()
+                for r in snapshot:
+                    unpacked = self._unpack_from_ram(r)
+                    writer.writerow({k: unpacked.get(k, "") for k in self.CSV_FIELDS})
+            os.replace(tmp_path, self.csv_path)
+            logging.debug(f"Compacted {len(snapshot)} unique domain records to {self.csv_path}")
+        except Exception as e:
+            logging.warning(f"Error compacting local cache to {self.csv_path}: {e}")
 
     def save_record(self, domain: str, record: Dict[str, Any]):
         """
         Appends an incremental domain update in O(1) time without rewriting the whole CSV.
-        Maintains instant in-memory consistency and 100% crash durability.
+        Compresses heavy HTML/Markdown in RAM and evicts them once downstream stages complete,
+        while preserving full text on disk.
         """
         norm_d = self._normalize(domain)
         if not norm_d:
             return
 
         with self._lock:
-            existing = self._cache.get(norm_d, {})
-            merged = dict(existing)
+            existing_raw = self._cache.get(norm_d)
+            merged = self._unpack_from_ram(existing_raw) if existing_raw else {}
             for k, v in record.items():
                 if v is not None and str(v).strip() != "":
                     # Cap string size to prevent CSV bloat while strictly preserving full 49k raw text
                     merged[k] = str(v)[:49500]
 
             merged["domain"] = norm_d
-            self._cache[norm_d] = merged
             full_rec = {k: str(merged.get(k, "") or "") for k in self.CSV_FIELDS}
+            self._cache[norm_d] = self._pack_for_ram(merged)
 
             # Fast incremental append in O(1) time
             try:

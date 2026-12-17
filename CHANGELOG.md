@@ -1,6 +1,26 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] Memory Leak & CPU Optimization Pass (Zero Threshold/Setting Changes)
+Files changed:
+- `common/waterfall_scraper.py`
+- `common/local_cache.py`
+- `common/system_health.py`
+- `common/pipeline_engine.py`
+- `common/tracxn_client.py`
+Reason:
+Fixed 7 memory-leak and CPU-saturation bugs identified from codebase audit and live desktop logs while keeping all `.env` settings and CPU/RAM/concurrency thresholds unchanged:
+1. **Persistent Playwright Browser Pool (`common/waterfall_scraper.py`)**: Added `PersistentPlaywrightPool` reusing 1 headless Chromium instance per process/loop with isolated per-URL `BrowserContext` + `Page` (blocking `image`/`media`/`font`/`stylesheet`), guaranteed `page.close()`/`context.close()` in `try/finally`, automatic browser recycling every 100 pages (`PLAYWRIGHT_MAX_PAGES_PER_BROWSER`), and lightweight JS `innerText.trim().length` polling instead of 7× synchronous `BeautifulSoup` parses per URL. Also guaranteed `page.close()` in Camoufox tiers and removed leaking sync-executor Camoufox fallback on timeout.
+2. **Bounded HTTP Reads & Offloaded HTML Parsing (`common/waterfall_scraper.py`)**: Capped `_try_http()` reads at `2 MB` (`MAX_HTTP_BODY_BYTES`), fast-skipped binary `Content-Type` responses (PDF/image/video/archive), converted `O(N²)` link list deduplication in `clean_html_to_text()` to `O(1)` `set`, and offloaded `clean_html_to_text()` to `asyncio.to_thread()`.
+3. **Compressed & Auto-Evicting In-Memory Cache Blobs (`common/local_cache.py`)**: Transparently `zlib`-compresses `scrappingBeautySoup` and `tc_raw_html` in RAM (5–8× smaller), auto-evicts heavy blobs from RAM once summary & CDP stages complete (preserving 100% full uncompressed text on disk in `discovery_cache.csv`), and snapshots `compact()` outside `self._lock`.
+4. **GC Storm Cooldown & Log Throttling (`common/system_health.py`)**: Protected `trim_memory()` with a non-blocking lock + 15s cooldown so 34+ concurrent workers cannot trigger simultaneous stop-the-world `gc.collect()` GIL freezes; throttled `SystemHealthMonitor.wait_for_resources()` warning logs to once per 15s (preserving all thresholds).
+5. **Queue Backpressure, DNS Fast-Fail & Non-Blocking CSV Flush (`common/pipeline_engine.py`)**: Bounded `summarized_queue` (`maxsize=500`), deduplicated `pending_tech_crawler_jobs` by `(row, domain)`, offloaded `persist_local_sheet_csv()` via `asyncio.to_thread()`, added `is_permanent_tc_dns_error()` to fast-fail `INITIAL_TCP_PRECHECK_DNS_FAILED` / `ERR_NAME_NOT_RESOLVED` without wasting Waterfall retries, and persisted confirmed `FAILED_DNS` / `PARKED_DOMAIN` as terminal in `LOCAL_CACHE`.
+6. **Smart On-Demand Tracxn Unsnooze (`common/tracxn_client.py`)**: Updated `unsnooze_and_move_domain()` to attempt `force_assign_domain()` first and only call `unsnooze_domain()` when Tracxn returns `SNOOZED_STATE`, cutting wasted PUTs by ~33% and preventing 45s token-acquisition timeouts.
+Related tests:
+- `Temp_Test/test_memory_cpu_optimizations.py` (6/6 passed)
+- `Temp_Test/test_per_sheet_keys.py` (4/4 passed)
+- `Temp_Test/test_throughput_fixes.py` (6/6 passed)
+
 ## [2026-12-17] Strict Per-Sheet Isolated Tracxn & NVIDIA API Keys + Same-Device Idle Sibling Borrowing
 Files changed:
 - `common/key_manager.py`

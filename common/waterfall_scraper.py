@@ -1,8 +1,9 @@
 import asyncio
+from contextlib import asynccontextmanager
 import logging
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse, urldefrag
 import aiohttp
 from bs4 import BeautifulSoup
@@ -13,6 +14,16 @@ from common.raw_data_cleaner import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Cap HTTP response reads to 2 MB so giant pages/blobs never spike RAM or BeautifulSoup CPU
+MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
+_BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font", "stylesheet"})
+_BINARY_CONTENT_PREFIXES = (
+    "image/", "video/", "audio/", "font/",
+    "application/pdf", "application/zip", "application/gzip",
+    "application/octet-stream", "application/msword",
+    "application/vnd.", "application/x-tar",
+)
 
 try:
     from scrapling import Fetcher
@@ -39,6 +50,169 @@ except ImportError:
 # Global semaphores to limit concurrent browser instances per process
 _camoufox_semaphore = asyncio.Semaphore(max(1, int(os.getenv("MAX_CAMOUFOX_CONCURRENCY", "4"))))
 _playwright_semaphore = asyncio.Semaphore(max(1, int(os.getenv("MAX_PLAYWRIGHT_CONCURRENCY", "4"))))
+
+
+class PersistentPlaywrightPool:
+    """
+    Reuses a single headless Chromium browser instance per process/event loop instead of
+    cold-booting a full Chromium process tree on every URL.
+    Each URL runs in an isolated BrowserContext + Page (blocking images/media/fonts/CSS),
+    always closes page & context in try/finally, and recycles the browser after
+    `max_pages_per_browser` pages to eliminate long-running Chromium memory creep.
+    """
+
+    def __init__(
+        self,
+        max_pages_per_browser: int = 100,
+        launcher_fn: Optional[Callable[[], Any]] = None,
+    ):
+        self.max_pages_per_browser = max(1, int(max_pages_per_browser))
+        self._launcher_fn = launcher_fn
+        self._pw_cm = None
+        self._pw = None
+        self._browser = None
+        self._pages_served = 0
+        self._active_contexts = 0
+        self._recycle_pending = False
+        self._lock: Optional[asyncio.Lock] = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    async def _close_browser_unlocked(self) -> None:
+        browser = self._browser
+        self._browser = None
+        self._pages_served = 0
+        self._recycle_pending = False
+        if browser is not None:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+
+    async def _ensure_browser(self):
+        async with self._get_lock():
+            if self._browser is not None:
+                is_conn = True
+                if hasattr(self._browser, "is_connected"):
+                    try:
+                        is_conn = bool(self._browser.is_connected())
+                    except Exception:
+                        is_conn = False
+                if not is_conn:
+                    await self._close_browser_unlocked()
+                elif self._recycle_pending and self._active_contexts == 0:
+                    await self._close_browser_unlocked()
+
+            if self._browser is None:
+                if self._launcher_fn is not None:
+                    self._browser = await self._launcher_fn()
+                else:
+                    if self._pw is None:
+                        self._pw_cm = async_playwright()
+                        self._pw = await self._pw_cm.__aenter__()
+                    self._browser = await self._pw.chromium.launch(
+                        headless=True,
+                        args=[
+                            "--disable-blink-features=AutomationControlled",
+                            "--disable-dev-shm-usage",
+                            "--disable-gpu",
+                            "--no-sandbox",
+                            "--disable-extensions",
+                            "--disable-background-networking",
+                            "--disable-renderer-backgrounding",
+                        ],
+                    )
+                self._pages_served = 0
+                self._recycle_pending = False
+
+            self._active_contexts += 1
+            self._pages_served += 1
+            if self._pages_served >= self.max_pages_per_browser:
+                self._recycle_pending = True
+            return self._browser
+
+    async def _release_context_slot(self, crashed: bool = False) -> None:
+        async with self._get_lock():
+            self._active_contexts = max(0, self._active_contexts - 1)
+            if (crashed or self._recycle_pending) and self._active_contexts == 0:
+                await self._close_browser_unlocked()
+
+    @asynccontextmanager
+    async def acquire_page(self, user_agent: str, block_resources: bool = True):
+        browser = await self._ensure_browser()
+        context = None
+        page = None
+        crashed = False
+        try:
+            context = await browser.new_context(
+                user_agent=user_agent,
+                ignore_https_errors=True,
+            )
+            page = await context.new_page()
+            if block_resources and hasattr(page, "route"):
+                async def _abort_heavy(route):
+                    try:
+                        if route.request.resource_type in _BLOCKED_RESOURCE_TYPES:
+                            await route.abort()
+                        else:
+                            await route.continue_()
+                    except Exception:
+                        try:
+                            await route.continue_()
+                        except Exception:
+                            pass
+                try:
+                    await page.route("**/*", _abort_heavy)
+                except Exception:
+                    pass
+            yield page
+        except Exception:
+            if hasattr(browser, "is_connected"):
+                try:
+                    crashed = not browser.is_connected()
+                except Exception:
+                    crashed = True
+            raise
+        finally:
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception:
+                    pass
+            if context is not None:
+                try:
+                    await context.close()
+                except Exception:
+                    pass
+            await self._release_context_slot(crashed=crashed)
+
+    async def close(self) -> None:
+        async with self._get_lock():
+            await self._close_browser_unlocked()
+            if self._pw_cm is not None:
+                try:
+                    await self._pw_cm.__aexit__(None, None, None)
+                except Exception:
+                    pass
+                self._pw_cm = None
+                self._pw = None
+
+
+_PLAYWRIGHT_POOLS: Dict[int, PersistentPlaywrightPool] = {}
+
+
+def _get_playwright_pool() -> PersistentPlaywrightPool:
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    pool = _PLAYWRIGHT_POOLS.get(key)
+    if pool is None:
+        max_pages = max(10, int(os.getenv("PLAYWRIGHT_MAX_PAGES_PER_BROWSER", "100")))
+        pool = PersistentPlaywrightPool(max_pages_per_browser=max_pages)
+        _PLAYWRIGHT_POOLS[key] = pool
+    return pool
 
 
 # Prioritized internal page keywords matching Operations full-webpage requirements
@@ -154,6 +328,7 @@ def clean_html_to_text(html: str, base_url: str) -> Tuple[str, List[str]]:
 
     # Extract internal links BEFORE DOM pruning so nav/footer links (About, Products, Privacy, T&C) are preserved
     links: List[str] = []
+    seen_links = {base_url}
     base_host = _normalize_host(urlparse(base_url).netloc)
     for a_tag in soup.find_all("a", href=True):
         href = a_tag.get("href", "").strip()
@@ -163,7 +338,8 @@ def clean_html_to_text(html: str, base_url: str) -> Tuple[str, List[str]]:
             full_url = urljoin(base_url, href)
             defragged, _ = urldefrag(full_url)
             parsed = urlparse(defragged)
-            if _normalize_host(parsed.netloc) == base_host and defragged not in links and defragged != base_url:
+            if _normalize_host(parsed.netloc) == base_host and defragged not in seen_links:
+                seen_links.add(defragged)
                 links.append(defragged)
         except Exception:
             continue
@@ -393,7 +569,11 @@ class WaterfallScraper:
                 if self._is_external_redirect(url, final_url):
                     return None, "Redirecting", None
                 if resp.status == 200:
-                    text = await resp.text(errors="replace")
+                    ctype = str(resp.headers.get("Content-Type", "") or "").lower()
+                    if any(ctype.startswith(p) for p in _BINARY_CONTENT_PREFIXES):
+                        return None, "", None
+                    raw_bytes = await resp.content.read(MAX_HTTP_BODY_BYTES)
+                    text = raw_bytes.decode("utf-8", errors="replace") if raw_bytes else ""
                     if text and text.strip():
                         return text, "HTTP", None
         except Exception as e:
@@ -421,7 +601,7 @@ class WaterfallScraper:
         return None, ""
 
     async def _try_camoufox(self, url: str, timeout_sec: float = 18.0) -> Tuple[Optional[str], str]:
-        """Tier 2: Camoufox basic headless browser (never downloads binary at runtime)."""
+        """Tier 2: Camoufox basic headless browser (never downloads binary at runtime; strict page cleanup)."""
         if not CAMOUFOX_AVAILABLE or _CAMOUFOX_DISABLED_RUNTIME:
             return None, ""
         if not _is_camoufox_binary_installed():
@@ -429,42 +609,28 @@ class WaterfallScraper:
             return None, ""
         try:
             async with _camoufox_semaphore:
-                try:
-                    from camoufox.async_api import AsyncCamoufox
-                    async with AsyncCamoufox(
-                        headless=True, block_images=True, i_know_what_im_doing=True
-                    ) as browser:
-                        page = await browser.new_page()
+                from camoufox.async_api import AsyncCamoufox
+                async with AsyncCamoufox(
+                    headless=True, block_images=True, i_know_what_im_doing=True
+                ) as browser:
+                    page = await browser.new_page()
+                    try:
                         await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
                         content = await page.content()
                         if content and content.strip():
                             return content, "Camoufox Basic"
-                except Exception as exc:
-                    if _should_trip_camoufox_circuit(exc):
-                        _disable_camoufox_for_runtime(str(exc)[:120])
-                        return None, ""
-                    # Fallback to sync Camoufox in executor if async API encounters an event loop conflict
-                    from camoufox.sync_api import Camoufox
-                    loop = asyncio.get_running_loop()
-
-                    def _sync_camoufox():
-                        with Camoufox(headless=True, block_images=True, i_know_what_im_doing=True) as browser:
-                            page = browser.new_page()
-                            page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
-                            return page.content()
-
-                    content = await asyncio.wait_for(
-                        loop.run_in_executor(None, _sync_camoufox), timeout=timeout_sec + 2.0
-                    )
-                    if content and content.strip():
-                        return content, "Camoufox Basic"
+                    finally:
+                        try:
+                            await page.close()
+                        except Exception:
+                            pass
         except Exception as exc:
             if _should_trip_camoufox_circuit(exc):
                 _disable_camoufox_for_runtime(str(exc)[:120])
         return None, ""
 
     async def _try_camoufox_stealth(self, url: str, timeout_sec: float = 25.0) -> Tuple[Optional[str], str]:
-        """Tier 3: Camoufox stealth browser with humanize=True (never downloads binary at runtime)."""
+        """Tier 3: Camoufox stealth browser with humanize=True (never downloads binary at runtime; strict page cleanup)."""
         if not CAMOUFOX_AVAILABLE or _CAMOUFOX_DISABLED_RUNTIME:
             return None, ""
         if not _is_camoufox_binary_installed():
@@ -472,66 +638,64 @@ class WaterfallScraper:
             return None, ""
         try:
             async with _camoufox_semaphore:
-                try:
-                    from camoufox.async_api import AsyncCamoufox
-                    async with AsyncCamoufox(
-                        headless=True, humanize=True, block_images=True, i_know_what_im_doing=True
-                    ) as browser:
-                        page = await browser.new_page()
+                from camoufox.async_api import AsyncCamoufox
+                async with AsyncCamoufox(
+                    headless=True, humanize=True, block_images=True, i_know_what_im_doing=True
+                ) as browser:
+                    page = await browser.new_page()
+                    try:
                         await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
                         content = await page.content()
                         if content and len(content.strip()) > 50:
                             return content, "Camoufox Full Stealth"
-                except Exception as exc:
-                    if _should_trip_camoufox_circuit(exc):
-                        _disable_camoufox_for_runtime(str(exc)[:120])
+                    finally:
+                        try:
+                            await page.close()
+                        except Exception:
+                            pass
         except Exception as exc:
             if _should_trip_camoufox_circuit(exc):
                 _disable_camoufox_for_runtime(str(exc)[:120])
         return None, ""
 
     async def _try_playwright(self, url: str, timeout_sec: float = 18.0) -> Tuple[Optional[str], str]:
-        """Tier 4: Headless Playwright Chromium fallback for JS SPAs and anti-bot challenges."""
+        """Tier 4: Headless Playwright Chromium fallback using persistent browser pool & lightweight text polling."""
         if not PLAYWRIGHT_AVAILABLE:
             return None, ""
         try:
             async with _playwright_semaphore:
-                async with async_playwright() as p:
-                    browser = await p.chromium.launch(
-                        headless=True,
-                        args=["--disable-blink-features=AutomationControlled"],
+                pool = _get_playwright_pool()
+                async with pool.acquire_page(user_agent=self.headers["User-Agent"], block_resources=True) as page:
+                    resp = await page.goto(
+                        url,
+                        wait_until="domcontentloaded",
+                        timeout=int(timeout_sec * 1000),
                     )
-                    try:
-                        context = await browser.new_context(
-                            user_agent=self.headers["User-Agent"],
-                            ignore_https_errors=True,
-                        )
-                        page = await context.new_page()
-                        resp = await page.goto(
-                            url,
-                            wait_until="domcontentloaded",
-                            timeout=int(timeout_sec * 1000),
-                        )
-                        for _ in range(7):
-                            await page.wait_for_timeout(600)
-                            if self._is_external_redirect(url, page.url):
-                                return None, "REDIRECTING"
-                            candidate = await page.content()
-                            if self._is_browser_or_proxy_error(candidate):
-                                continue
-                            if self._usable_text_len(candidate, url) >= 120:
-                                return candidate, "Playwright"
+                    for _ in range(7):
+                        await page.wait_for_timeout(600)
                         if self._is_external_redirect(url, page.url):
                             return None, "REDIRECTING"
-                        content = await page.content()
-                        if self._is_browser_or_proxy_error(content) or (
-                            resp is not None and resp.status >= 500 and self._usable_text_len(content, url) < 250
-                        ):
+                        try:
+                            vis_len = await page.evaluate(
+                                "() => (document.body && document.body.innerText ? document.body.innerText.trim().length : 0)"
+                            )
+                        except Exception:
+                            vis_len = 0
+                        if isinstance(vis_len, (int, float)) and vis_len >= 120:
+                            candidate = await page.content()
+                            if not self._is_browser_or_proxy_error(candidate):
+                                return candidate, "Playwright"
+                    if self._is_external_redirect(url, page.url):
+                        return None, "REDIRECTING"
+                    content = await page.content()
+                    if self._is_browser_or_proxy_error(content):
+                        return None, ""
+                    if resp is not None and resp.status >= 500:
+                        usable = await asyncio.to_thread(self._usable_text_len, content, url)
+                        if usable < 250:
                             return None, ""
-                        if content and content.strip():
-                            return content, "Playwright"
-                    finally:
-                        await browser.close()
+                    if content and content.strip():
+                        return content, "Playwright"
         except Exception:
             pass
         return None, ""
@@ -646,7 +810,7 @@ class WaterfallScraper:
         if not html:
             return "", "FAILED"
 
-        main_text, inner_links = clean_html_to_text(html, start_url)
+        main_text, inner_links = await asyncio.to_thread(clean_html_to_text, html, start_url)
         html_sections: List[str] = [html]
 
         # Check for parked domain
@@ -668,7 +832,7 @@ class WaterfallScraper:
                         sub_html, _ = await self.fetch(session, u)
                         if not sub_html:
                             return u, "", ""
-                        sub_text, _ = clean_html_to_text(sub_html, u)
+                        sub_text, _ = await asyncio.to_thread(clean_html_to_text, sub_html, u)
                         return u, sub_text, sub_html
 
                 sub_results = await asyncio.gather(*[_fetch_sub(u) for u in sub_urls], return_exceptions=True)
@@ -760,7 +924,7 @@ class WaterfallScraper:
                 "error_reason": "Website not working (unreachable/empty response)",
             }
 
-        main_text, inner_links = clean_html_to_text(html, start_url)
+        main_text, inner_links = await asyncio.to_thread(clean_html_to_text, html, start_url)
         if is_parked_domain(html, main_text):
             return {
                 "status": "PARKED",
