@@ -1,6 +1,19 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] CPT Status Labels (`SAME_AS`, `ALREADY_PUBLISHED`, `Company_FY after oldest funding`), External S3 Logo Upload & Phone Country-Code Guard
+Files changed:
+- `common/cpt_extractor.py`
+- `common/ie_router.py`
+- `common/pipeline_engine.py`
+Reason:
+1. Classified Tracxn CPT HTTP 400 responses into `SAME_AS` (`"marked same as"`) and `Company_FY after oldest funding` (`"founded year is after the year of oldest funding round"` / `400003000`), and returned/displayed `ALREADY_PUBLISHED` whenever a non-virtual profile already has `status == "PUBLISHED"` on Tracxn.
+2. Restricted `_upload_logo_to_tracxn_s3` short-circuit strictly to `tracxn-data-image/logo/company/` and `tracxn.com/` (instead of matching any external `amazonaws.com` / `cloudfront.net` URL, which caused `mama.ventures` to fail Tracxn's folder-path validation).
+3. Updated `_format_tracxn_phone_list` to skip phone numbers lacking a valid `+<digits>` country code instead of emitting bare `"+"` (fixing `frak.to`).
+4. Backfilled `AJ392` (`SAME_AS`), `AJ396` (`ALREADY_PUBLISHED`), `AJ538` & `AJ664` (`Company_FY after oldest funding`), and fixed + updated `mama.ventures` (`AJ708`) and `frak.to` (`AJ828`) to `Ready to Pub` (`Temp_Test/fix_6_http_error_rows.py`).
+Related tests:
+- `Temp_Test/test_ie_router_escalations.py` (6/6 passed)
+
 ## [2026-12-17] Canonicalize Feed Theme IDs in IE Sync, Pipeline & SS Handoff + Backfill 31 Ready to Pub Rows
 Files changed:
 - `common/ie_router.py`

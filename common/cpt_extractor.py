@@ -2328,10 +2328,10 @@ def _format_tracxn_phone_list(raw_phone: str) -> List[Dict[str, str]]:
         if "-" in t or " " in t:
             pieces = re.split(r"[\-\s]+", t, maxsplit=1)
             if len(pieces) == 2 and pieces[0].strip():
-                cc = "+" + pieces[0].strip().lstrip("+")
+                cc_digits = re.sub(r"\D", "", pieces[0])
                 num = re.sub(r"\D", "", pieces[1])
-                if num:
-                    out.append({"countryCode": cc, "number": num})
+                if 1 <= len(cc_digits) <= 4 and len(num) >= 6:
+                    out.append({"countryCode": f"+{cc_digits}", "number": num})
                     continue
         digits = re.sub(r"\D", "", t)
         if len(digits) < 7:
@@ -2343,8 +2343,7 @@ def _format_tracxn_phone_list(raw_phone: str) -> List[Dict[str, str]]:
                 break
         if matched_cc:
             out.append({"countryCode": f"+{matched_cc}", "number": digits[len(matched_cc):]})
-        else:
-            out.append({"countryCode": "+", "number": digits})
+        # Skip phone numbers without a valid country code (Tracxn rejects bare '+')
     return out
 
 
@@ -2442,7 +2441,7 @@ async def _upload_logo_to_tracxn_s3(
     if session is None or not logo_url:
         return ""
     low = logo_url.lower()
-    if "amazonaws.com" in low or "tracxn.com" in low or "cloudfront.net" in low:
+    if "tracxn-data-image/logo/company/" in low or "tracxn.com/" in low:
         return logo_url
 
     tokens = _get_tracxn_write_tokens(token)
@@ -2751,7 +2750,7 @@ async def execute_cpt_write_api(
     elif clean_req_tags and (dry_run or session is None):
         hm["keywords"] = {"value": {"HASHTAGS": clean_req_tags}}
 
-    if current_status == "PUBLISHED" and publish_eligible and not is_virtual_domain:
+    if current_status == "PUBLISHED" and not is_virtual_domain:
         return {"ok": True, "status": "ALREADY_PUBLISHED", "payload": hm}
 
     logo_val = str(cdp_data.get("logo") or "").strip()
@@ -2791,6 +2790,15 @@ async def execute_cpt_write_api(
         async with session.put(WRITE_EP, json=payload_obj, headers=hdrs, timeout=aiohttp.ClientTimeout(total=30), ssl=False) as r:
             return r.status, await r.text()
 
+    def _classify_cpt_http_error(sc: int, body_txt: str) -> str:
+        low_txt = str(body_txt or "").lower()
+        if sc == 400:
+            if "marked same as" in low_txt:
+                return "SAME_AS"
+            if "founded year is after the year of oldest funding round" in low_txt or "400003000" in low_txt:
+                return "Company_FY after oldest funding"
+        return f"HTTP_{sc}"
+
     last_status = 0
     last_txt = ""
     try:
@@ -2804,19 +2812,19 @@ async def execute_cpt_write_api(
                 if publish_eligible:
                     await _write_curation_date(session, domain_profile_id, tok)
                 return {"ok": True, "status": "PUBLISHED" if publish_eligible else "UPDATED", "payload": hm}
-            # Fallback: if Tracxn rejects companyLogo ("Crawled url does not exists"), retry without companyLogo
-            if status_code == 400 and "companyLogo" in hm and "Crawled url" in txt:
+            # Fallback: if Tracxn rejects companyLogo ("Crawled url" or "Folder path is invalid"), retry without companyLogo
+            if status_code == 400 and "companyLogo" in hm and ("Crawled url" in txt or "Folder path is invalid for companyLogo" in txt):
                 hm_retry = {k: v for k, v in hm.items() if k != "companyLogo"}
                 status2, txt2 = await _put_profile(hm_retry, tok)
                 if status2 == 200 or "Successfully updated" in txt2 or "Successfully created" in txt2:
                     if publish_eligible:
                         await _write_curation_date(session, domain_profile_id, tok)
                     return {"ok": True, "status": "PUBLISHED" if publish_eligible else "UPDATED", "payload": hm_retry}
-                return {"ok": False, "status": f"HTTP_{status2}", "error": txt2[:200], "payload": hm_retry}
-            return {"ok": False, "status": f"HTTP_{status_code}", "error": txt[:200], "payload": hm}
+                return {"ok": False, "status": _classify_cpt_http_error(status2, txt2), "error": txt2[:200], "payload": hm_retry}
+            return {"ok": False, "status": _classify_cpt_http_error(status_code, txt), "error": txt[:200], "payload": hm}
         return {
             "ok": False,
-            "status": f"HTTP_{last_status}" if last_status else "MISSING_TOKEN",
+            "status": _classify_cpt_http_error(last_status, last_txt) if last_status else "MISSING_TOKEN",
             "error": last_txt[:200],
             "payload": hm,
         }

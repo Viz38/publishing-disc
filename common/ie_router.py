@@ -1540,7 +1540,9 @@ async def sync_completed_ie_rows_to_main_sheet(
                     cpt_status_note = str(cpt_out.get("status") or "")
                     cpt_write_verified = bool(cpt_out.get("ok")) and cpt_status_note in ("UPDATED", "PUBLISHED", "ALREADY_PUBLISHED")
                     if cpt_write_verified and movements_complete and cdp_complete:
-                        if is_type_c_direct or _clean(m_row[35]).lower() == "published":
+                        if cpt_status_note == "ALREADY_PUBLISHED":
+                            m_row[35] = "ALREADY_PUBLISHED"
+                        elif is_type_c_direct or _clean(m_row[35]).lower() == "published":
                             m_row[35] = "Published"
                         else:
                             m_row[35] = "Ready to Pub"
@@ -1557,7 +1559,11 @@ async def sync_completed_ie_rows_to_main_sheet(
             # Direct Publish for Type C; Ready-to-Pub gate for Type A/B (preserve AK:AN & never overwrite Rejected)
             if movements_complete and cdp_complete and cpt_write_verified:
                 if _clean(m_row[35]).lower() != "rejected":
-                    if is_type_c_direct or _clean(m_row[35]).lower() == "published":
+                    if cpt_status_note == "ALREADY_PUBLISHED":
+                        updates.append({"range": f"AJ{m_rnum}", "values": [["ALREADY_PUBLISHED"]]})
+                        if not _clean(m_row[5]):
+                            updates.append({"range": f"F{m_rnum}", "values": [[get_ist_now_str()]]})
+                    elif is_type_c_direct or _clean(m_row[35]).lower() == "published":
                         updates.append({"range": f"AJ{m_rnum}", "values": [["Published"]]})
                         if not _clean(m_row[5]):
                             updates.append({"range": f"F{m_rnum}", "values": [[get_ist_now_str()]]})
@@ -1672,7 +1678,7 @@ async def dispatch_pending_ie_from_main_sheet(
                     continue
                 manual_flag = _clean(row[37] if len(row) > 37 else "").upper()
                 pub_st = _clean(row[35] if len(row) > 35 else "").lower()
-                if manual_flag != "YES" or pub_st in ("published", "ready to pub", "rejected"):
+                if manual_flag != "YES" or pub_st in ("published", "already_published", "ready to pub", "rejected", "same_as"):
                     continue
                 dom = _clean(row[1])
                 dkey = dom.lower()
@@ -1746,8 +1752,9 @@ async def dispatch_pending_ie_from_main_sheet(
                             cpt_status_note = str(cpt_out.get("status") or "")
                             if cpt_out.get("ok") and cpt_status_note in ("UPDATED", "PUBLISHED", "ALREADY_PUBLISHED"):
                                 pre_updates.append({"range": f"AB{idx}:AI{idx}", "values": [[rec[k] for k in cdp_keys_8]]})
-                                pre_updates.append({"range": f"AJ{idx}", "values": [["Published" if is_tc_rw else "Ready to Pub"]]})
-                                if is_tc_rw and not _clean(row[5] if len(row) > 5 else ""):
+                                aj_new = "ALREADY_PUBLISHED" if cpt_status_note == "ALREADY_PUBLISHED" else ("Published" if is_tc_rw else "Ready to Pub")
+                                pre_updates.append({"range": f"AJ{idx}", "values": [[aj_new]]})
+                                if (is_tc_rw or cpt_status_note == "ALREADY_PUBLISHED") and not _clean(row[5] if len(row) > 5 else ""):
                                     pre_updates.append({"range": f"F{idx}", "values": [[get_ist_now_str()]]})
                                 pre_published_records.append({
                                     "ticket_id": rec["ticket_id"],
@@ -2123,11 +2130,13 @@ async def sync_ss_completed_and_publish(
                 cpt_st = str(cpt_out.get("status") or "")
                 if cpt_out.get("ok") and cpt_st in ("PUBLISHED", "ALREADY_PUBLISHED"):
                     if _clean(padded[35]).lower() != "rejected":
-                        updates.append({"range": f"AJ{r_idx}", "values": [["Published"]]})
+                        updates.append({"range": f"AJ{r_idx}", "values": [["ALREADY_PUBLISHED" if cpt_st == "ALREADY_PUBLISHED" else "Published"]]})
                     if not _clean(padded[5]):
                         updates.append({"range": f"F{r_idx}", "values": [[now_ist]]})
                     published_count += 1
                 else:
+                    if cpt_st in ("SAME_AS", "Company_FY after oldest funding") and _clean(padded[35]).lower() != "rejected":
+                        updates.append({"range": f"AJ{r_idx}", "values": [[cpt_st]]})
                     logging.warning(f"SS Publish Gate: CPT publish non-OK for {dom} (row {r_idx}): {cpt_out}")
             except Exception as pub_err:
                 logging.warning(f"SS Publish Gate: error publishing {dom} (row {r_idx}): {pub_err}")

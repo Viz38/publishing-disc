@@ -5951,7 +5951,10 @@ async def Integrated_Process_domain(
                     orig_an=orig_an,
                 )
             elif eligible_cpt_val == "Yes" and not cpt_write_ok:
-                published_status = existing_pub_status if existing_pub_status.lower() not in ("published", "ready to pub") else ""
+                if cpt_status_note in ("SAME_AS", "Company_FY after oldest funding"):
+                    published_status = cpt_status_note
+                else:
+                    published_status = existing_pub_status if existing_pub_status.lower() not in ("published", "ready to pub", "already_published") else ""
                 curation_type_val = "Company Data Points"
                 manual_work_val = resolve_preserved_manual_work(
                     orig_al,
@@ -5962,24 +5965,27 @@ async def Integrated_Process_domain(
                 )
             else:
                 if eligible_cpt_val == "Yes" and cpt_write_ok:
-                    published_status = (
-                        "Published"
-                        if (existing_pub_status.lower() == "published" or is_type_c_direct)
-                        else "Ready to Pub"
-                    )
+                    if cpt_status_note == "ALREADY_PUBLISHED":
+                        published_status = "ALREADY_PUBLISHED"
+                    else:
+                        published_status = (
+                            "Published"
+                            if (existing_pub_status.lower() == "published" or is_type_c_direct)
+                            else "Ready to Pub"
+                        )
                 else:
                     published_status = (
                         existing_pub_status
                         if existing_pub_status
                         else ("Completed" if both_movements_done else "")
                     )
-                if published_status in ("Published", "Ready to Pub", "Rejected"):
+                if published_status in ("Published", "ALREADY_PUBLISHED", "Ready to Pub", "Rejected", "SAME_AS"):
                     curation_type_val = orig_ak
                     manual_work_val = orig_al
                 else:
                     manual_work_val = ""
 
-            if published_status in ("Published", "Ready to Pub", "Rejected"):
+            if published_status in ("Published", "ALREADY_PUBLISHED", "Ready to Pub", "Rejected", "SAME_AS"):
                 am_an_update = [orig_am, orig_an]
                 sync_cdp_ie = False
             elif (not manual_needed) and cdp_manual_needed and orig_an:
