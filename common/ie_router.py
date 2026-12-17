@@ -1384,7 +1384,7 @@ async def sync_completed_ie_rows_to_main_sheet(
                         prof_id = _clean(m_row[2])
                         ind_fid = _clean(m_row[16])
                         pf_id = _clean(m_row[22])
-                        if (not _clean(m_row[19]) or not pf_id) and (_clean(m_row[17]) or _clean(m_row[18])):
+                        if _clean(m_row[17]) or _clean(m_row[18]):
                             try:
                                 fm = Return_Funnel_FeedWise(None)
                                 matched_fm = _lookup_feed_mapping_row(
@@ -1394,9 +1394,13 @@ async def sync_completed_ie_rows_to_main_sheet(
                                     fm.get("FeedNameFunnelMap", {}),
                                 )
                                 if matched_fm:
-                                    if not _clean(m_row[19]) and len(matched_fm) > 3 and matched_fm[3]:
-                                        m_row[19] = str(matched_fm[3]).strip()
-                                        updates.append({"range": f"T{m_rnum}", "values": [[m_row[19]]]})
+                                    # Always canonicalize Col T (Feed ID) to the Theme ID (matched_fm[3])
+                                    # so a Publishing Funnel ID (5dc586...) pasted by an IE never blocks tdpId generation
+                                    if len(matched_fm) > 3 and matched_fm[3]:
+                                        canon_fid = str(matched_fm[3]).strip()
+                                        if canon_fid and _clean(m_row[19]) != canon_fid:
+                                            m_row[19] = canon_fid
+                                            updates.append({"range": f"T{m_rnum}", "values": [[m_row[19]]]})
                                     if not pf_id and len(matched_fm) > 6 and matched_fm[6]:
                                         m_row[21] = m_row[21] or str(matched_fm[5] or "").strip()
                                         m_row[22] = str(matched_fm[6]).strip()

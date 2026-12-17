@@ -574,26 +574,28 @@ async def push_published_domains_to_ss(
                     if v and not curation_types.get(k):
                         curation_types[k] = v
 
-            # If tdpId is still missing after 3 retries, re-add Feed via theme-company-association to generate/fetch tdpId
+            # If tdpId is still missing after 3 retries, re-add SD/LD + Feed (using canonical Theme ID) + movements + hashtags
             still_missing = [
                 r for r in pending
                 if not _clean(r.get("tdp_id")) and not tdp_ids_by_domain.get(_norm_domain(r.get("domain", "")))
             ]
             if still_missing:
-                import sys as _sys
-                _pe_mod = _sys.modules.get("common.pipeline_engine")
-                _fmap = ((_pe_mod._RUN_CACHE.get("feed_mappings") or {}).get("FeedNameFunnelMap") or {}) if _pe_mod and isinstance(getattr(_pe_mod, "_RUN_CACHE", None), dict) else {}
+                from common.pipeline_engine import Return_Funnel_FeedWise, TRACXN_KEY_MANAGER, ensure_domain_hashtags_with_retry
+                from common.industry_funnel_map import resolve_industry_funnel
                 from common.tracxn_client import TracxnClient
-                _tr_client = TracxnClient(token=token)
+
+                _fmap = (Return_Funnel_FeedWise(None) or {}).get("FeedNameFunnelMap") or {}
+                _tr_client = TracxnClient(token=token, token_rotator=TRACXN_KEY_MANAGER)
+                cf_fid = getattr(_tr_client, "CENTRAL_FUNNEL_ID", "5dc559138787070a80be21ba")
                 for r in still_missing:
                     dom_norm = _norm_domain(r.get("domain", ""))
-                    dp_id = _clean(r.get("dp_id"))
-                    feed_id = _clean(r.get("feed_id"))
-                    if not feed_id and _fmap:
-                        fname = _clean(r.get("feed"))
-                        frow = _fmap.get(fname) or _fmap.get(fname.lower())
-                        if isinstance(frow, (list, tuple)) and len(frow) >= 4:
-                            feed_id = _clean(frow[3])
+                    dp_id = _clean(r.get("dp_id") or r.get("domain_profile_id"))
+                    fname = _clean(r.get("feed"))
+                    frow = (_fmap.get(fname) or _fmap.get(fname.lower())) if (_fmap and fname) else None
+                    # Always prefer canonical Theme ID (frow[3]) over a potentially pasted Publishing Funnel ID (5dc586...)
+                    feed_id = _clean(frow[3]) if (isinstance(frow, (list, tuple)) and len(frow) >= 4 and _clean(frow[3])) else _clean(r.get("feed_id"))
+                    if feed_id and feed_id != _clean(r.get("feed_id")):
+                        r["feed_id"] = feed_id
                     if dp_id and feed_id:
                         sd_val = _clean(r.get("sd"))
                         ld_val = _clean(r.get("ld"))
@@ -614,55 +616,35 @@ async def push_published_domains_to_ss(
                             tdp_ids_by_domain[dom_norm] = tdp_assoc
                         # Ensure CF->IF, IF->PF movements and hashtags are also synced
                         try:
-                            frow_mv = _fmap.get(_clean(r.get("feed"))) or _fmap.get(_clean(r.get("feed")).lower())
-                            if isinstance(frow_mv, (list, tuple)) and len(frow_mv) > 6:
-                                if_fid = _clean(frow_mv[1])
-                                pf_fid = _clean(frow_mv[6])
+                            if isinstance(frow, (list, tuple)) and len(frow) > 6:
+                                _, if_fid = resolve_industry_funnel(_clean(frow[0]))
+                                pf_fid = _clean(frow[6])
+                                if if_fid:
+                                    await _tr_client.move_domain_funnel(
+                                        session, dp_id, cf_fid, None, None, if_fid, "SS Handoff retry CF->IF", token=token or None
+                                    )
                                 if if_fid and pf_fid:
                                     await _tr_client.move_domain_funnel(
-                                        session, dp_id, if_fid, None, None, pf_fid, "MOVED_OUT", "SS Handoff retry IF->PF"
+                                        session, dp_id, if_fid, None, None, pf_fid, "SS Handoff retry IF->PF", token=token or None
                                     )
-                            await _tr_client.sync_domain_hashtags(session, dp_id, [], is_published=False)
+                            await ensure_domain_hashtags_with_retry(
+                                dom_norm,
+                                ["bu_llm_industry_prediction", "bu_llm_feed_prediction", "bu_llm_discovery_processing"],
+                                token=token,
+                                session=session,
+                                domain_profile_id=dp_id,
+                            )
                         except Exception as mv_exc:
                             logger.warning(f"SS Handoff: Movement/hashtag sync warning for '{dom_norm}': {mv_exc}")
-
-            # If tdpId is still missing after 3 retries, re-add Feed via theme-company-association to generate/fetch tdpId
-            still_missing = [
-                r for r in pending
-                if not _clean(r.get("tdp_id")) and not tdp_ids_by_domain.get(_norm_domain(r.get("domain", "")))
-            ]
-            if still_missing:
-                import sys as _sys
-                _pe_mod = _sys.modules.get("common.pipeline_engine")
-                _fmap = ((_pe_mod._RUN_CACHE.get("feed_mappings") or {}).get("FeedNameFunnelMap") or {}) if _pe_mod and isinstance(getattr(_pe_mod, "_RUN_CACHE", None), dict) else {}
-                from common.tracxn_client import TracxnClient
-                _tr_client = TracxnClient(token=token)
-                for r in still_missing:
-                    dom_norm = _norm_domain(r.get("domain", ""))
-                    dp_id = _clean(r.get("dp_id"))
-                    feed_id = _clean(r.get("feed_id"))
-                    if not feed_id and _fmap:
-                        fname = _clean(r.get("feed"))
-                        frow = _fmap.get(fname) or _fmap.get(fname.lower())
-                        if isinstance(frow, (list, tuple)) and len(frow) >= 4:
-                            feed_id = _clean(frow[3])
-                    if dp_id and feed_id:
-                        ok_assoc, tdp_assoc = await _tr_client.associate_feed_to_company(session, dp_id, feed_id)
-                        if ok_assoc and tdp_assoc:
-                            tdp_ids_by_domain[dom_norm] = tdp_assoc
-                        # Ensure CF->IF, IF->PF movements and hashtags are also synced
-                        try:
-                            frow_mv = _fmap.get(_clean(r.get("feed"))) or _fmap.get(_clean(r.get("feed")).lower())
-                            if isinstance(frow_mv, (list, tuple)) and len(frow_mv) > 6:
-                                if_fid = _clean(frow_mv[1])
-                                pf_fid = _clean(frow_mv[6])
-                                if if_fid and pf_fid:
-                                    await _tr_client.move_domain_funnel(
-                                        session, dp_id, if_fid, None, None, pf_fid, "MOVED_OUT", "SS Handoff retry IF->PF"
-                                    )
-                            await _tr_client.sync_domain_hashtags(session, dp_id, [], is_published=False)
-                        except Exception as mv_exc:
-                            logger.warning(f"SS Handoff: Movement/hashtag sync warning for '{dom_norm}': {mv_exc}")
+                # One final /api/2.2/domains fetch for any re-associated domains that didn't return tdpId inline
+                recheck_missing = [
+                    (_clean(r.get("domain")), _clean(r.get("feed_id")), _clean(r.get("feed")))
+                    for r in still_missing
+                    if not _clean(r.get("tdp_id")) and not tdp_ids_by_domain.get(_norm_domain(r.get("domain", "")))
+                ]
+                if recheck_missing:
+                    await asyncio.sleep(2)
+                    await fetch_tracxn_curation_types(session, recheck_missing, token=token, tdp_out=tdp_ids_by_domain)
         finally:
             if close_session:
                 await session.close()

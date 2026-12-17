@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] Canonicalize Feed Theme IDs in IE Sync, Pipeline & SS Handoff + Backfill 31 Ready to Pub Rows
+Files changed:
+- `common/ie_router.py`
+- `common/pipeline_engine.py`
+- `common/ss_handoff.py`
+Reason:
+1. Canonicalized `Col T` (`Feed ID`) resolution in `common/ie_router.py`, `common/pipeline_engine.py`, and `common/ss_handoff.py` to always resolve to the Tracxn Theme ID (`matched_fm[3]`) from `FeedNameFunnelMap`, preventing Publishing Funnel IDs (`5dc586...`) pasted on IE sheets from blocking `theme-company-association` and `tdpId` generation.
+2. Fixed `common/ss_handoff.py` `still_missing` retry block to accept `domain_profile_id` alongside `dp_id`, use `Return_Funnel_FeedWise` + `resolve_industry_funnel` + `TRACXN_KEY_MANAGER`, and pass exact `move_domain_funnel` arguments (fixing the shifted `token` bug).
+3. Fixed 16 `Col T` Publishing Funnel IDs in OR Main Console and pushed all 31 missing `Ready to Pub` rows to the SS `OR` sheet with valid `tdpId` (`Temp_Test/backfill_31_ready_to_pub_to_ss.py`, 31/31 verified).
+Related tests:
+- `Temp_Test/test_ie_router_escalations.py` (5/5 passed)
+
 ## [2026-12-16] Tag Manager-Rejected Domains with `bu_OR_tagremoval` & Exclude in OR Payloads
 Files changed:
 - `common/ie_router.py`

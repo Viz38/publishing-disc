@@ -4932,12 +4932,12 @@ async def Extract_AI_Engine_Output(
             final_feed_id = safe_str(row[19] if len(row) > 19 else "").strip()
             final_pub_funnel_name = safe_str(row[21] if len(row) > 21 else "").strip()
             final_pub_funnel_id = safe_str(row[22] if len(row) > 22 else "").strip()
-            if output_data_feed and not final_feed_id:
+            if output_data_feed or final_feed_name:
                 output_data_feed, r_fn, r_fid, r_pn, r_pid = _resolve_feed_mapping_tuple(
-                    output_data_if_name, output_data_feed
+                    output_data_if_name, final_feed_name or output_data_feed
                 )
                 final_feed_name = final_feed_name or r_fn
-                final_feed_id = final_feed_id or r_fid
+                final_feed_id = r_fid or final_feed_id
                 final_pub_funnel_name = final_pub_funnel_name or r_pn
                 final_pub_funnel_id = final_pub_funnel_id or r_pid
             feed_check_result = (
