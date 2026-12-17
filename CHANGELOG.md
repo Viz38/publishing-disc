@@ -1,6 +1,35 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] Strict Per-Sheet Isolated Tracxn & NVIDIA API Keys + Same-Device Idle Sibling Borrowing
+Files changed:
+- `common/key_manager.py`
+- `common/pipeline_engine.py`
+- `common/cpt_extractor.py`
+- `Sheet1/api.py`
+- `Sheet2/api.py`
+- `Sheet3/api.py`
+- `Sheet4/api.py`
+- `status_dashboard.gs` (pushed live via `clasp push` to `11P99Kmn-Eg1m4dylSR924ekGcY0OMWcsVYiJrDo48ThEAZD4ynBsaqex`)
+- `.env` & `Temp_Test/.env.5321` (local only, gitignored)
+Reason:
+Eliminated all cross-sheet Tracxn and NVIDIA API key collisions while keeping only Gemini shared across sheets, with automatic idle/stopped sibling redistribution on the same desktop:
+1. **Explicit Disjoint Per-Sheet Keys in `.env`**:
+   - **Tracxn (16 unique → 4 per sheet, 0 overlap)**: `SHEET1_TRACXN_API_TOKENS` .. `SHEET4_TRACXN_API_TOKENS`.
+   - **NVIDIA NIM (68 unique → 17 per sheet across SD_LD / IF / FEED / CDP, 0 overlap)**: `SHEET{1..4}_NIM_{SD_LD,IF,FEED,CDP}_API_KEYS` (Sheet 1: 5/5/5/2, Sheet 2: 5/5/4/3, Sheet 3: 5/4/5/3, Sheet 4: 4/5/5/3).
+   - **Gemini**: Remains shared across all 4 sheets.
+2. **Same-Device Idle/Stopped Sibling Borrowing (`common/key_manager.py`)**:
+   - Added `get_sheet_tracxn_tokens()`, `get_sheet_nim_keys()`, `get_sheet_all_nim_keys()`, `is_sheet_active_on_host()`, `get_idle_sibling_sheets()`, and `sync_sheet_key_managers()`.
+   - When both sheets on a desktop run (`1 & 2` on Desktop-5080, `3 & 4` on Desktop-5321), each sheet uses strictly its own `4` Tracxn + `17` NVIDIA keys.
+   - When the same-desktop sibling is idle/stopped (or dead PID / `.stop_requested`), the active sheet automatically borrows its keys (`8` Tracxn + `34` NVIDIA) and immediately releases them within ≤20s (`_maybe_sync_sibling_keys()`) as soon as the sibling starts running.
+3. **Full Pipeline, CDP & Dashboard Wiring**:
+   - Updated `configure_engine()` to set `ACTIVE_SHEET_NUM`, rebuild per-sheet `TRACXN_KEY_MANAGER` / `TRACXN_CLIENT` / stage `NIMKeyManager`s, and run throttled sibling sync during progress updates.
+   - Updated `common/cpt_extractor.py` (`_get_dedicated_nvidia_keys()`, `_get_tracxn_write_tokens()`) and `Sheet1..4/api.py` status reporting to strictly reference sheet-assigned keys.
+   - Updated `status_dashboard.gs` to sum per-sheet active Tracxn and NIM keys per desktop (`8/8` per host, `16/16` fleet Tracxn; `34/34` per host, `68/68` fleet NIM).
+Related tests:
+- `Temp_Test/test_per_sheet_keys.py` (4/4 passed)
+- `Temp_Test/test_throughput_fixes.py` (6/6 passed)
+
 ## [2026-12-17] Update Operations Dashboard (`status_dashboard.gs`) FWD Tracxn Token Capacity (3 → 16)
 Files changed:
 - `status_dashboard.gs` (pushed to Apps Script `11P99Kmn-Eg1m4dylSR924ekGcY0OMWcsVYiJrDo48ThEAZD4ynBsaqex`)

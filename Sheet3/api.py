@@ -625,13 +625,14 @@ def _get_status_response():
     prog = state.get("progress", {})
     curr_phase = prog.get("phase", "Running" if state["status"] in ("running", "stopping") else "Idle")
     
-    raw_tc_tokens = [t.strip() for t in os.getenv("TRACXN_API_TOKENS", "").split(",") if t.strip()]
+    from common.key_manager import get_sheet_tracxn_tokens, get_sheet_all_nim_keys
+    raw_tc_tokens = get_sheet_tracxn_tokens(3, include_idle_sibling=True)
     if not raw_tc_tokens and getattr(settings, "Tracxn_API_Token", None):
         raw_tc_tokens = [settings.Tracxn_API_Token]
-    total_tc_keys = len(raw_tc_tokens) if raw_tc_tokens else 3
+    total_tc_keys = len(get_sheet_tracxn_tokens(3, include_idle_sibling=False)) or len(raw_tc_tokens) or 4
     active_tc = prog.get("active_tc_keys", 0)
     if not active_tc and state["status"] in ("running", "stopping"):
-        active_tc = total_tc_keys
+        active_tc = len(raw_tc_tokens) or total_tc_keys
 
     all_gemini_keys = list(dict.fromkeys([
         k.strip()
@@ -644,18 +645,10 @@ def _get_status_response():
     if not active_gemini and state["status"] in ("running", "stopping"):
         active_gemini = total_gemini_keys
 
-    from common.key_manager import get_combined_nim_keys_from_env
-    combined_nim_keys = list(dict.fromkeys(
-        list(get_combined_nim_keys_from_env())
-        + [os.getenv(f"NVIDIA_KEY_{i}", "").strip() for i in range(1, 31) if os.getenv(f"NVIDIA_KEY_{i}", "").strip()]
-    ))
+    sheet_nim_keys = get_sheet_all_nim_keys(3, include_idle_sibling=True)
     active_nim = prog.get("active_nim_keys", 0)
     if not active_nim and state["status"] in ("running", "stopping"):
-        from common import get_sharded_nim_keys
-        svc_name = getattr(settings, "SERVICE_NAME", "")
-        shard_idx = 2 if ("CF-2" in svc_name or "Sheet2" in BASE_DIR) else (4 if ("Filter-V2" in svc_name or "Sheet4" in BASE_DIR) else (3 if ("CF-3" in svc_name or "Sheet3" in BASE_DIR) else 1))
-        sharded = get_sharded_nim_keys(shard_idx, total_sheets=4, keys=combined_nim_keys)
-        active_nim = len(sharded) if sharded else 8
+        active_nim = len(sheet_nim_keys) if sheet_nim_keys else 17
     
     active_workers_count = prog.get("active_workers", 48 if state["status"] in ("running", "stopping") else 0)
     nim_w = prog.get("nim_workers", 16)

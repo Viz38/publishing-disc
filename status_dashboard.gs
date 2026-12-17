@@ -62,8 +62,9 @@ var STATUS_CONFIG = {
   // Key capacities derived directly from `.env` (FWD) and `.env.or` (OR)
   FWD_KEYS: {
     totalTracxnTokens: 16,
-    totalNimKeys: 68,       // 19 SD/LD + 19 IF + 19 Feed + 11 CDP (NVIDIA_KEY_1..11)
-    perHostNimKeys: 34,     // 68 split across 2 production desktops
+    perHostTracxnTokens: 8, // 4 per sheet × 2 sheets per desktop (8 when sibling idle)
+    totalNimKeys: 68,       // 17 per sheet × 4 sheets (zero overlap)
+    perHostNimKeys: 34,     // 68 split across 2 production desktops (34 when sibling idle)
     totalGeminiKeys: 1
   },
   OR_KEYS: {
@@ -632,7 +633,7 @@ function updateFleetDashboards() {
     totalRowLabel: 'TOTAL FWD ENGINE',
     totalHostLabel: 'Both Desktops',
     fleetSummaryLabel: 'TOTAL FWD FLEET',
-    keySubtitle: '68 NIM Keys (19 SD/LD · 19 IF · 19 Feed · 11 CDP)  |  16 Tracxn Tokens  |  1 Gemini Key',
+    keySubtitle: '68 NIM Keys (17/sheet · zero overlap)  |  16 Tracxn Tokens (4/sheet · zero overlap)  |  1 Shared Gemini Key',
     targets: STATUS_CONFIG.TARGET_SHEETS,
     devices: STATUS_CONFIG.DEVICES,
     keys: STATUS_CONFIG.FWD_KEYS,
@@ -707,7 +708,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       runningSheets: [],
       networkRoute: dev.networkRoute,
       activeTcKeys: 0,
-      totalTcKeys: cfg.keys.totalTracxnTokens,
+      totalTcKeys: cfg.keys.perHostTracxnTokens || cfg.keys.totalTracxnTokens,
       activeNimKeys: 0,
       totalNimKeys: cfg.keys.perHostNimKeys || cfg.keys.totalNimKeys,
       activeGeminiKeys: 0,
@@ -768,9 +769,12 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
             if (data.memory_percent !== undefined) dm.ramUsage = data.memory_percent;
             if (data.device_active_sheets !== undefined) dm.activeSheets = data.device_active_sheets;
             if (data.device_health) dm.health = data.device_health;
-            if (data.active_tc_keys !== undefined) dm.activeTcKeys = Math.max(dm.activeTcKeys, data.active_tc_keys);
-            if (data.total_tc_keys !== undefined && data.total_tc_keys > 0) dm.totalTcKeys = data.total_tc_keys;
-            if (data.active_nim_keys !== undefined) dm.activeNimKeys = Math.max(dm.activeNimKeys, data.active_nim_keys);
+            if (data.active_tc_keys !== undefined && (data.active || data.status === 'running')) {
+              dm.activeTcKeys = Math.min(dm.totalTcKeys, dm.activeTcKeys + data.active_tc_keys);
+            }
+            if (data.active_nim_keys !== undefined && (data.active || data.status === 'running')) {
+              dm.activeNimKeys = Math.min(dm.totalNimKeys, dm.activeNimKeys + data.active_nim_keys);
+            }
             if (data.active_gemini_keys !== undefined) dm.activeGeminiKeys = Math.max(dm.activeGeminiKeys, data.active_gemini_keys);
             if (data.total_gemini_keys !== undefined && data.total_gemini_keys > 0) dm.totalGeminiKeys = data.total_gemini_keys;
           }
@@ -814,10 +818,10 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       }
     }
 
-    if (bestData && bestData.active_tc_keys) {
-      maxActiveTcKeys = Math.max(maxActiveTcKeys, Math.min(bestData.active_tc_keys, cfg.keys.totalTracxnTokens));
+    if (bestData && bestData.active_tc_keys && isActive) {
+      maxActiveTcKeys = Math.min(cfg.keys.totalTracxnTokens, maxActiveTcKeys + bestData.active_tc_keys);
     }
-    if (bestData && bestData.active_nim_keys) {
+    if (bestData && bestData.active_nim_keys && isActive) {
       maxActiveNimKeys = Math.min(cfg.keys.totalNimKeys, maxActiveNimKeys + bestData.active_nim_keys);
     }
     if (bestData && bestData.active_gemini_keys) {

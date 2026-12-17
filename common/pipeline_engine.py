@@ -264,17 +264,53 @@ SYSTEM_HEALTH = SystemHealthMonitor(
     cache_ttl=1.0
 )
 
+from common.key_manager import (
+    get_sheet_tracxn_tokens,
+    get_sheet_nim_keys,
+    get_sheet_all_nim_keys,
+    sync_sheet_key_managers,
+)
+
+_LAST_KEY_SYNC_TS: float = 0.0
+
+def _maybe_sync_sibling_keys(force: bool = False) -> None:
+    """Periodically sync this sheet's Tracxn & NIM key pools with same-desktop sibling state (every 20s)."""
+    global _LAST_KEY_SYNC_TS
+    now = time.time()
+    if not force and (now - _LAST_KEY_SYNC_TS) < 20.0:
+        return
+    _LAST_KEY_SYNC_TS = now
+    try:
+        s_num = int(CURRENT_SHEET_NUM)
+        sync_sheet_key_managers(
+            sheet_num=s_num,
+            tracxn_km=globals().get("TRACXN_KEY_MANAGER"),
+            nim_stage_managers={
+                "SD_LD": globals().get("NIM_SD_LD_KEY_MANAGER"),
+                "IF": globals().get("NIM_IF_KEY_MANAGER"),
+                "FEED": globals().get("NIM_FEED_KEY_MANAGER"),
+            },
+            combined_nim_km=globals().get("NIM_KEY_MANAGER"),
+            root_dir=_ROOT_DIR,
+        )
+    except Exception as e:
+        logging.debug(f"Sibling key sync notice: {e}")
+
+
 def configure_engine(sheet_num: int = 1, sheet_dir: str = None, sheet_id: str = None) -> Dict[str, Any]:
     """
     Dynamically configures the pipeline engine for a specific sheet (Sheet 1..4).
-    Switches local cache, circuit breaker, sharded NIM keys, logs, and progress files.
+    Switches local cache, circuit breaker, isolated per-sheet Tracxn & NIM keys (with idle sibling borrowing),
+    logs, and progress files.
     """
     global CURRENT_SHEET_NUM, _SHEET_DIR, BASE_DIR, LOGS_DIR, PROGRESS_FILE, STOP_FILE, ACTIVE_FILE
     global EXEC_STATE_FILE, EXEC_TRACKER, LOCAL_CACHE, GSHEET_CIRCUIT_BREAKER, PENDING_SYNC_FILE
     global CF_SHEET_ID, MAX_WORKERS, NIM_HARDCODED_KEYS, NIM_KEY_MANAGER, TOKEN_ROTATOR
     global NIM_SD_LD_KEY_MANAGER, NIM_IF_KEY_MANAGER, NIM_FEED_KEY_MANAGER
+    global TRACXN_KEY_MANAGER, TRACXN_CLIENT, Tracxn_API_Token
 
     CURRENT_SHEET_NUM = sheet_num
+    os.environ["ACTIVE_SHEET_NUM"] = str(sheet_num)
     _SHEET_DIR = sheet_dir or os.path.join(_ROOT_DIR, f"Sheet{sheet_num}")
     BASE_DIR = _SHEET_DIR
     LOGS_DIR = os.path.join(BASE_DIR, 'Logs')
@@ -296,21 +332,37 @@ def configure_engine(sheet_num: int = 1, sheet_dir: str = None, sheet_id: str = 
     host_env = "MAX_WORKERS_5080" if sheet_num <= 2 else "MAX_WORKERS_5321"
     MAX_WORKERS = int(os.getenv(f"MAX_WORKERS_SHEET{sheet_num}", os.getenv(host_env, getattr(settings, "MAX_WORKERS", 10))))
 
-    nim_source = settings.NIM_API_KEYS if (settings and getattr(settings, "NIM_API_KEYS", None)) else None
-    NIM_HARDCODED_KEYS = get_sharded_nim_keys(sheet_num, total_sheets=4, keys=nim_source)
+    # Strict per-sheet Tracxn token pool (+ same-desktop idle sibling borrowing)
+    TRACXN_KEY_MANAGER = TracxnKeyManager(sheet_num=sheet_num, root_dir=_ROOT_DIR)
+    TRACXN_CLIENT = TracxnClient(token_rotator=TRACXN_KEY_MANAGER)
+    if TRACXN_KEY_MANAGER.tokens:
+        Tracxn_API_Token = TRACXN_KEY_MANAGER.tokens[0]
+
+    # Strict per-sheet NVIDIA NIM stage pools (+ same-desktop idle sibling borrowing)
+    sheet_all_nim = get_sheet_all_nim_keys(sheet_num, include_idle_sibling=True, root_dir=_ROOT_DIR)
+    if not sheet_all_nim:
+        nim_source = settings.NIM_API_KEYS if (settings and getattr(settings, "NIM_API_KEYS", None)) else None
+        sheet_all_nim = get_sharded_nim_keys(sheet_num, total_sheets=4, keys=nim_source)
+    NIM_HARDCODED_KEYS = list(sheet_all_nim)
     NIM_KEY_MANAGER = NIMKeyManager(list(NIM_HARDCODED_KEYS))
     TOKEN_ROTATOR = NIM_KEY_MANAGER
 
-    def _build_stage_nim_manager(env_var: str) -> NIMKeyManager:
-        raw_val = os.getenv(env_var, "").strip().strip('"').strip("'")
-        pool = [k.strip() for k in raw_val.split(",") if k.strip() and not k.strip().startswith("<")]
-        if pool:
-            return NIMKeyManager(list(get_sharded_nim_keys(sheet_num, total_sheets=4, keys=pool)))
+    def _build_stage_nim_manager(stage: str) -> NIMKeyManager:
+        stage_keys = get_sheet_nim_keys(stage, sheet_num=sheet_num, include_idle_sibling=True, root_dir=_ROOT_DIR)
+        if stage_keys:
+            return NIMKeyManager(list(stage_keys))
         return NIM_KEY_MANAGER
 
-    NIM_SD_LD_KEY_MANAGER = _build_stage_nim_manager("NIM_SD_LD_API_KEYS")
-    NIM_IF_KEY_MANAGER = _build_stage_nim_manager("NIM_IF_API_KEYS")
-    NIM_FEED_KEY_MANAGER = _build_stage_nim_manager("NIM_FEED_API_KEYS")
+    NIM_SD_LD_KEY_MANAGER = _build_stage_nim_manager("SD_LD")
+    NIM_IF_KEY_MANAGER = _build_stage_nim_manager("IF")
+    NIM_FEED_KEY_MANAGER = _build_stage_nim_manager("FEED")
+
+    logging.info(
+        f"🔑 [Sheet{sheet_num}] Isolated key pools initialized: "
+        f"Tracxn={len(TRACXN_KEY_MANAGER.tokens)} | "
+        f"NIM SD/LD={len(NIM_SD_LD_KEY_MANAGER.keys)}, IF={len(NIM_IF_KEY_MANAGER.keys)}, "
+        f"Feed={len(NIM_FEED_KEY_MANAGER.keys)}, TotalNIM={len(NIM_KEY_MANAGER.keys)}"
+    )
 
     return {
         "sheet_num": sheet_num,
@@ -318,6 +370,7 @@ def configure_engine(sheet_num: int = 1, sheet_dir: str = None, sheet_id: str = 
         "logs_dir": LOGS_DIR,
         "circuit_breaker_name": GSHEET_CIRCUIT_BREAKER.name,
         "nim_keys": list(NIM_HARDCODED_KEYS),
+        "tracxn_tokens": list(TRACXN_KEY_MANAGER.tokens),
         "sheet_id": CF_SHEET_ID,
         "max_workers": MAX_WORKERS,
     }
@@ -398,6 +451,7 @@ def update_progress_file(current: int, total: int, success: int, fail: int, phas
     live_nim_workers = nim_workers if nim_workers is not None else prev_prog.get('nim_workers', 16)
     live_downstream_workers = downstream_workers if downstream_workers is not None else prev_prog.get('downstream_workers', 32)
 
+    _maybe_sync_sibling_keys()
     prog_data = {
         'current': live_fully_completed,
         'total': total,
@@ -3201,14 +3255,11 @@ def _get_all_available_tracxn_tokens(preferred_token: Optional[str] = None) -> L
         if getattr(tc, "token", None):
             _add(tc.token)
 
-    # Fall back to env/default tokens ONLY if no active tokens came from KeyManager/Client
-    # (prevents resurrecting expired 401/403 tokens that TracxnKeyManager already deactivated).
+    # Fall back to sheet-assigned tokens ONLY if no active tokens came from KeyManager/Client
+    # (prevents cross-sheet token collision and avoids resurrecting expired 401/403 tokens).
     if not ordered or (len(ordered) == 1 and preferred_token and ordered[0] == str(preferred_token).strip()):
-        env_multi = os.getenv("TRACXN_API_TOKENS", "")
-        if env_multi:
-            for t in env_multi.split(","):
-                _add(t)
-        _add(os.getenv("TRACXN_API_TOKEN", ""))
+        for t in get_sheet_tracxn_tokens(CURRENT_SHEET_NUM, include_idle_sibling=True, root_dir=_ROOT_DIR):
+            _add(t)
         _add(globals().get("Tracxn_API_Token"))
     return ordered
 

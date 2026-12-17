@@ -1131,7 +1131,8 @@ async def _lookup_tracxn_smcp_api(
         except Exception:
             token = ""
     if not token:
-        raw_toks = [t.strip() for t in os.getenv("TRACXN_API_TOKENS", "").split(",") if t.strip()]
+        from common.key_manager import get_sheet_tracxn_tokens
+        raw_toks = get_sheet_tracxn_tokens()
         token = raw_toks[0] if raw_toks else os.getenv("TRACXN_API_TOKEN", "").strip()
     if not token:
         return {}
@@ -1241,7 +1242,11 @@ async def _lookup_companyenrich(session: Optional[aiohttp.ClientSession], domain
 
 
 def _get_dedicated_nvidia_keys() -> List[str]:
-    """Collect dedicated NVIDIA_KEY_1..N keys for Company Data Points."""
+    """Collect strictly per-sheet dedicated CDP NVIDIA NIM keys (+ idle same-desktop sibling if idle)."""
+    from common.key_manager import get_sheet_nim_keys
+    sheet_cdp = get_sheet_nim_keys("CDP", include_idle_sibling=True)
+    if sheet_cdp:
+        return sheet_cdp
     keys: List[str] = []
     for k, v in os.environ.items():
         if k.startswith("NVIDIA_KEY_") and v.strip():
@@ -2451,10 +2456,20 @@ _S3_COMPLETE_URL = "https://platform.tracxn.com/fm/upload/multi-part/complete"
 
 
 def _get_tracxn_write_tokens(preferred: str = "") -> List[str]:
-    """Collect configured Tracxn tokens for S3/CPT write retries without hardcoding secrets."""
+    """Collect sheet-assigned Tracxn tokens for S3/CPT write retries without cross-sheet collision."""
+    from common.key_manager import get_active_sheet_num, get_sheet_tracxn_tokens
     raw_pool = []
     if preferred:
         raw_pool.append(preferred)
+    active_s = get_active_sheet_num()
+    if active_s is not None:
+        raw_pool.extend(get_sheet_tracxn_tokens(active_s, include_idle_sibling=True))
+        for env_name in ("CPT_WRITE_TOKEN", "TRACXN_WRITE_TOKEN"):
+            v = os.getenv(env_name, "").strip()
+            if v:
+                raw_pool.append(v)
+        return list(dict.fromkeys(raw_pool))
+
     for env_name in ("CPT_WRITE_TOKEN", "TRACXN_WRITE_TOKEN", "TRACXN_API_TOKEN"):
         v = os.getenv(env_name, "").strip()
         if v:

@@ -1,4 +1,5 @@
 import os
+import json
 import time
 import logging
 import asyncio
@@ -8,6 +9,149 @@ from typing import List, Optional, Dict, Set, Any
 import aiohttp
 
 logger = logging.getLogger(__name__)
+
+# Same-desktop sibling sheet pairs:
+# Desktop-5080 hosts Sheets 1 & 2; Desktop-5321 hosts Sheets 3 & 4.
+_DEVICE_SIBLING_MAP: Dict[int, List[int]] = {
+    1: [2],
+    2: [1],
+    3: [4],
+    4: [3],
+}
+
+
+def _default_repo_root() -> str:
+    env_root = os.getenv("DISCOVERY_ROOT_DIR", "").strip()
+    if env_root:
+        return env_root
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def get_active_sheet_num(explicit: Optional[int] = None) -> Optional[int]:
+    """Return active sheet number (1..4) from explicit arg or ACTIVE_SHEET_NUM env."""
+    if explicit is not None:
+        try:
+            n = int(explicit)
+            if 1 <= n <= 4:
+                return n
+        except Exception:
+            pass
+    raw = os.getenv("ACTIVE_SHEET_NUM", "").strip()
+    if raw.isdigit():
+        n = int(raw)
+        if 1 <= n <= 4:
+            return n
+    return None
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def is_sheet_active_on_host(sheet_num: int, root_dir: Optional[str] = None) -> bool:
+    """
+    Check whether a sibling sheet on the same local desktop is currently running.
+    Returns False if idle, stopped, .stop_requested exists, or PID is dead.
+    """
+    root = root_dir or _default_repo_root()
+    sheet_dir = os.path.join(root, f"Sheet{sheet_num}")
+    if os.path.exists(os.path.join(sheet_dir, ".stop_requested")):
+        return False
+    state_file = os.path.join(sheet_dir, ".active_state.json")
+    if not os.path.exists(state_file):
+        return False
+    try:
+        with open(state_file, "r", encoding="utf-8") as f:
+            st = json.load(f)
+        if not isinstance(st, dict):
+            return False
+        status_val = str(st.get("status") or "").strip().lower()
+        is_marked_active = bool(st.get("active")) or status_val in ("running", "starting")
+        if not is_marked_active:
+            return False
+        pid = st.get("pid")
+        if isinstance(pid, int) and pid > 0:
+            return _is_pid_alive(pid)
+        # No PID recorded: treat as active only if updated within the last 30 minutes
+        mtime = os.path.getmtime(state_file)
+        return (time.time() - mtime) < 1800
+    except Exception:
+        return False
+
+
+def get_idle_sibling_sheets(sheet_num: int, root_dir: Optional[str] = None) -> List[int]:
+    """Return same-device sibling sheet numbers that are currently idle or stopped."""
+    try:
+        s_num = int(sheet_num)
+    except Exception:
+        return []
+    return [
+        sib
+        for sib in _DEVICE_SIBLING_MAP.get(s_num, [])
+        if not is_sheet_active_on_host(sib, root_dir=root_dir)
+    ]
+
+
+def _parse_csv_env(env_name: str, env_map: Optional[Dict[str, Optional[str]]] = None) -> List[str]:
+    raw = (env_map.get(env_name) if env_map is not None else os.getenv(env_name)) or ""
+    raw = str(raw).strip().strip('"').strip("'")
+    return list(dict.fromkeys(
+        x.strip() for x in raw.split(",") if x.strip() and not x.strip().startswith("<")
+    ))
+
+
+def _load_single_sheet_tracxn_tokens(
+    sheet_num: int,
+    env_map: Optional[Dict[str, Optional[str]]] = None,
+) -> List[str]:
+    dedicated = _parse_csv_env(f"SHEET{sheet_num}_TRACXN_API_TOKENS", env_map=env_map)
+    if dedicated:
+        return dedicated
+    # Fallback: deterministically shard global TRACXN_API_TOKENS across 4 sheets
+    pool = _parse_csv_env("TRACXN_API_TOKENS", env_map=env_map)
+    if pool:
+        sharded = [t for idx, t in enumerate(pool) if idx % 4 == (sheet_num - 1)]
+        return sharded or pool
+    single = ((env_map.get("TRACXN_API_TOKEN") if env_map is not None else os.getenv("TRACXN_API_TOKEN")) or "").strip()
+    return [single] if single else []
+
+
+def get_sheet_tracxn_tokens(
+    sheet_num: Optional[int] = None,
+    include_idle_sibling: bool = True,
+    root_dir: Optional[str] = None,
+    env_map: Optional[Dict[str, Optional[str]]] = None,
+) -> List[str]:
+    """
+    Returns dedicated Tracxn API tokens for `sheet_num` (or ACTIVE_SHEET_NUM).
+    - When sibling sheet on the same desktop is running: returns ONLY this sheet's 4 dedicated tokens.
+    - When sibling sheet on the same desktop is idle/stopped and include_idle_sibling=True:
+      borrows sibling's tokens so the active sheet runs at full desktop capacity (8 tokens).
+    - Never borrows tokens from the other desktop (5080 <-> 5321).
+    """
+    s_num = get_active_sheet_num(sheet_num)
+    if s_num is None:
+        pool = _parse_csv_env("TRACXN_API_TOKENS", env_map=env_map)
+        if pool:
+            return pool
+        single = ((env_map.get("TRACXN_API_TOKEN") if env_map is not None else os.getenv("TRACXN_API_TOKEN")) or "").strip()
+        return [single] if single else []
+
+    tokens = list(_load_single_sheet_tracxn_tokens(s_num, env_map=env_map))
+    if include_idle_sibling:
+        for sib in get_idle_sibling_sheets(s_num, root_dir=root_dir):
+            tokens.extend(_load_single_sheet_tracxn_tokens(sib, env_map=env_map))
+    return list(dict.fromkeys(tokens))
 
 class TracxnKeyManager:
     """
@@ -24,17 +168,22 @@ class TracxnKeyManager:
         tokens: Optional[List[str]] = None,
         max_rate_per_sec: int = 2,
         max_rate_per_min: int = 65,
+        sheet_num: Optional[int] = None,
+        root_dir: Optional[str] = None,
+        include_idle_sibling: bool = True,
     ):
         self.invalid_tokens: Set[str] = set()
+        self.sheet_num: Optional[int] = get_active_sheet_num(sheet_num)
+        self.root_dir: Optional[str] = root_dir
+        self.include_idle_sibling: bool = include_idle_sibling
         if tokens is not None:
             raw_tokens = [str(t).strip() for t in tokens if str(t).strip()]
         else:
-            env_tokens = os.getenv("TRACXN_API_TOKENS", "")
-            if env_tokens:
-                raw_tokens = [t.strip() for t in env_tokens.split(",") if t.strip()]
-            else:
-                fallback = os.getenv("TRACXN_API_TOKEN", "")
-                raw_tokens = [fallback] if fallback else []
+            raw_tokens = get_sheet_tracxn_tokens(
+                sheet_num=self.sheet_num,
+                include_idle_sibling=self.include_idle_sibling,
+                root_dir=self.root_dir,
+            )
 
         self.tokens: List[str] = [t for t in raw_tokens if t and t not in self.invalid_tokens]
         self._index = 0
@@ -43,6 +192,18 @@ class TracxnKeyManager:
         self.max_rate_per_min = max_rate_per_min
         self._call_history: Dict[str, deque] = defaultdict(deque)
         self._lock = threading.RLock()
+
+    def set_tokens(self, new_tokens: List[str]) -> bool:
+        """Thread-safely replace the active token list (e.g., on sibling borrow/release). Returns True if changed."""
+        cleaned = list(dict.fromkeys(
+            str(t).strip() for t in (new_tokens or []) if str(t).strip() and str(t).strip() not in self.invalid_tokens
+        ))
+        with self._lock:
+            if cleaned == self.tokens:
+                return False
+            self.tokens = cleaned
+            self._index = (self._index % len(self.tokens)) if self.tokens else 0
+            return True
 
     def get_active_tokens_count(self) -> int:
         now = time.time()
@@ -238,21 +399,27 @@ class TracxnKeyManager:
         """
         try:
             target_env = env_path or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
-            env_tokens = ""
+            vals = None
             if os.path.exists(target_env):
                 try:
                     from dotenv import dotenv_values
                     vals = dotenv_values(target_env)
-                    env_tokens = vals.get("TRACXN_API_TOKENS", "") or ""
                 except Exception:
-                    pass
-            if not env_tokens:
-                env_tokens = os.getenv("TRACXN_API_TOKENS", "")
+                    vals = None
 
-            raw_tokens = [t.strip() for t in env_tokens.split(",") if t.strip()] if env_tokens else []
+            eff_sheet = get_active_sheet_num(self.sheet_num)
+            raw_tokens = get_sheet_tracxn_tokens(
+                sheet_num=eff_sheet,
+                include_idle_sibling=self.include_idle_sibling,
+                root_dir=self.root_dir,
+                env_map=vals,
+            )
             if not raw_tokens:
-                fallback = os.getenv("TRACXN_API_TOKEN", "")
-                raw_tokens = [fallback] if fallback else []
+                raw_tokens = get_sheet_tracxn_tokens(
+                    sheet_num=eff_sheet,
+                    include_idle_sibling=self.include_idle_sibling,
+                    root_dir=self.root_dir,
+                )
 
             with self._lock:
                 new_tokens = [t for t in raw_tokens if t]
@@ -501,6 +668,22 @@ class NIMKeyManager:
         self._lock = threading.RLock()
         self._async_lock: Optional[asyncio.Lock] = None
         self._async_condition: Optional[asyncio.Condition] = None
+
+    def set_keys(self, new_keys: List[str]) -> bool:
+        """Thread-safely replace the active NIM key list (e.g., on sibling borrow/release). Returns True if changed."""
+        cleaned = list(dict.fromkeys(
+            str(k).strip()
+            for k in (new_keys or [])
+            if str(k).strip()
+            and str(k).strip() not in self.invalid_keys
+            and not self.is_key_expired_or_invalid(str(k).strip())
+        ))
+        with self._lock:
+            if cleaned == self.keys:
+                return False
+            self.keys = cleaned
+            self._index = (self._index % len(self.keys)) if self.keys else 0
+            return True
 
     def _get_async_lock(self) -> asyncio.Lock:
         if self._async_lock is None:
@@ -1018,3 +1201,129 @@ def get_all_nim_keys(
 
     # Partition based on fleet role (main fleet gets 10 keys; NIM fleet gets remaining 39 keys)
     return filter_keys_for_fleet_role(valid_candidates)
+
+
+def _load_single_sheet_nim_keys(stage: str, sheet_num: int) -> List[str]:
+    """Load strictly dedicated NVIDIA NIM keys for one sheet & stage (SD_LD, IF, FEED, or CDP)."""
+    st = str(stage or "").strip().upper()
+    dedicated = _parse_csv_env(f"SHEET{sheet_num}_NIM_{st}_API_KEYS")
+    if dedicated:
+        return [k for k in dedicated if not NIMKeyManager.is_key_expired_or_invalid(k)]
+
+    # Fallback: deterministic 4-way shard of legacy stage pool
+    if st == "CDP":
+        def _nk_sort(name: str) -> int:
+            try:
+                return int(name.split("_")[-1])
+            except Exception:
+                return 999
+        nk_names = sorted(
+            [k for k in os.environ if k.startswith("NVIDIA_KEY_") and os.environ[k].strip()],
+            key=_nk_sort,
+        )
+        pool = list(dict.fromkeys(os.environ[k].strip() for k in nk_names))
+    else:
+        pool = _parse_csv_env(f"NIM_{st}_API_KEYS")
+    if not pool:
+        return []
+    return list(get_sharded_nim_keys(sheet_num, total_sheets=4, keys=pool))
+
+
+def get_sheet_nim_keys(
+    stage: str,
+    sheet_num: Optional[int] = None,
+    include_idle_sibling: bool = True,
+    root_dir: Optional[str] = None,
+) -> List[str]:
+    """
+    Returns dedicated NVIDIA NIM keys for `stage` ('SD_LD', 'IF', 'FEED', 'CDP') on `sheet_num`.
+    When the sibling sheet on the same desktop is idle/stopped and include_idle_sibling=True,
+    temporarily borrows the sibling's keys for that stage.
+    """
+    s_num = get_active_sheet_num(sheet_num)
+    st = str(stage or "").strip().upper()
+    if s_num is None:
+        if st == "CDP":
+            def _nk_sort(name: str) -> int:
+                try:
+                    return int(name.split("_")[-1])
+                except Exception:
+                    return 999
+            nk_names = sorted(
+                [k for k in os.environ if k.startswith("NVIDIA_KEY_") and os.environ[k].strip()],
+                key=_nk_sort,
+            )
+            return list(dict.fromkeys(os.environ[k].strip() for k in nk_names))
+        return _parse_csv_env(f"NIM_{st}_API_KEYS")
+
+    keys = list(_load_single_sheet_nim_keys(st, s_num))
+    if include_idle_sibling:
+        for sib in get_idle_sibling_sheets(s_num, root_dir=root_dir):
+            keys.extend(_load_single_sheet_nim_keys(st, sib))
+    return list(dict.fromkeys(keys))
+
+
+def get_sheet_all_nim_keys(
+    sheet_num: Optional[int] = None,
+    include_idle_sibling: bool = True,
+    root_dir: Optional[str] = None,
+) -> List[str]:
+    """Returns deduplicated union of SD_LD, IF, FEED, and CDP NVIDIA keys for this sheet (+ idle sibling)."""
+    all_keys: List[str] = []
+    for st in ("SD_LD", "IF", "FEED", "CDP"):
+        all_keys.extend(
+            get_sheet_nim_keys(
+                st,
+                sheet_num=sheet_num,
+                include_idle_sibling=include_idle_sibling,
+                root_dir=root_dir,
+            )
+        )
+    return list(dict.fromkeys(all_keys))
+
+
+def sync_sheet_key_managers(
+    sheet_num: int,
+    tracxn_km: Optional[TracxnKeyManager] = None,
+    nim_stage_managers: Optional[Dict[str, NIMKeyManager]] = None,
+    combined_nim_km: Optional[NIMKeyManager] = None,
+    root_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Reconciles active Tracxn & NIM key managers with the live state of same-desktop sibling sheets.
+    - Sibling idle/stopped -> borrows sibling's keys for maximum throughput.
+    - Sibling running -> immediately releases borrowed keys so there is ZERO cross-sheet collision.
+    """
+    idle_sibs = get_idle_sibling_sheets(sheet_num, root_dir=root_dir)
+    changed = False
+
+    if tracxn_km is not None:
+        desired_tc = get_sheet_tracxn_tokens(sheet_num, include_idle_sibling=True, root_dir=root_dir)
+        if desired_tc and tracxn_km.set_tokens(desired_tc):
+            changed = True
+
+    if nim_stage_managers:
+        for stage_name, mgr in nim_stage_managers.items():
+            if mgr is None:
+                continue
+            desired_stage = get_sheet_nim_keys(stage_name, sheet_num, include_idle_sibling=True, root_dir=root_dir)
+            if desired_stage and mgr.set_keys(desired_stage):
+                changed = True
+
+    if combined_nim_km is not None:
+        desired_all = get_sheet_all_nim_keys(sheet_num, include_idle_sibling=True, root_dir=root_dir)
+        if desired_all and combined_nim_km.set_keys(desired_all):
+            changed = True
+
+    if changed:
+        logger.info(
+            f"🔄 [Sheet{sheet_num} Key Sync] idle_siblings={idle_sibs} | "
+            f"Tracxn={len(tracxn_km.tokens) if tracxn_km else '-'} | "
+            f"CombinedNIM={len(combined_nim_km.keys) if combined_nim_km else '-'}"
+        )
+
+    return {
+        "sheet_num": sheet_num,
+        "idle_siblings": idle_sibs,
+        "changed": changed,
+    }
