@@ -483,8 +483,8 @@ class TracxnDomainIngestor:
         )
         registry = DailyProcessedRegistry()
         daily_seen = registry.get_daily_processed()
-        historical_seen = registry.get_historical_processed(days=7)
-        logger.info(f"[{s_name}] Loaded {len(daily_seen)} domains from today's registry and {len(historical_seen)} from 7-day historical registry to exclude.")
+        historical_seen = set()  # 7-day historical exclusion removed per user directive
+        logger.info(f"[{s_name}] Loaded {len(daily_seen)} domains from today's registry (7-day historical exclusion disabled).")
 
         cross_sheet_seen = set()
         main_sheets = [
