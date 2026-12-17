@@ -1,6 +1,19 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-17] OR Processing Team TAT (Engine Pick → SS Handoff), Card Reorder & Subtitle Updates (`@37`)
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@37`)
+- `Temp_Test/mis_email_clasp/mis_email.js` (pushed & deployed `@37`)
+- `Temp_Test/mis_email_clasp/dashboard.html` (pushed & deployed `@37`)
+- `Temp_Test/test_mis_and_roster_gs.cjs`
+Reason:
+1. Added **`Processing team TAT (average)`** for OR Engine calculated from `OR Console` `Engine Pick Time` (Col E) vs `OR/OD - SS BM Addition Console/Tracker` `Shared to SS Timestamp` (Col A), stored in `Longlist (Processing)` (`Avg Processing TAT (min)`, `Processing TAT Samples`) with Daily/Weekly/Monthly weighted averages and backfilled for `12-12..17-12-2026` (`519` domains total; `17-12-2026`: `1h 12m` across `16` domains).
+2. Reordered OR Engine `Overview` top cards: placed **`Processing team TAT (average)`** in 2nd position and moved **`OR IE Team Workload`** to 3rd position.
+3. Updated subtitles: changed `OR SS BM Tracker` subtitle to **`"BMs added by SS"`**, removed `"(30m if no Ticket ID)"` from `Overall Avg Ticket TAT`, and replaced `"(Clear − Assigned)"` on `IE Avg TAT` & `Manager Avg TAT` with period-scoped **`tasks assigned`** counts (bumped snapshot keys to `_V4`).
+Related tests:
+- `Temp_Test/test_mis_and_roster_gs.cjs` (all suites passed, verifying 90m Processing Team TAT, role-level assigned counts, card order, and subtitle updates)
+
 ## [2026-12-17] OR Engine IE Avg TAT, Manager Avg TAT, Individual TAT & Overall Ticket TAT (`@36`)
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed & deployed `@36`)
