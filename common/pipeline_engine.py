@@ -58,7 +58,7 @@ from common.website_classifier import classify_website, TERMINAL_SKIP_STATUSES
 from common.cdp_integration import classify_manual_team_with_reason, is_cdp_ready_for_publish, publish_cdp_to_tracxn_async, run_cdp_for_domain_async
 from common.cpt_extractor import compute_cdp_needs_manual, execute_cpt_write_api, extract_company_data_points
 from common.daily_lifecycle import is_waterfall_only_today
-from common.redirecting_exporter import push_redirecting_domains_to_sheet
+from common.redirecting_exporter import push_redirecting_domains_to_sheet, resolve_or_create_primary_domain
 from common.ss_handoff import push_published_domains_to_ss
 from common.schema_constants import (
     COL_ADDRESS,
@@ -5533,7 +5533,28 @@ async def Integrated_Process_domain(
                             )
                         except Exception as red_err:
                             logging.warning(f"Redirecting sheet export warning for {domain}: {red_err}")
-                    elif cls_status == "PARKED":
+                        try:
+                            new_dom, new_dp_id, was_created = await asyncio.to_thread(
+                                resolve_or_create_primary_domain, cls_final_url
+                            )
+                            if was_created and new_dom and new_dp_id:
+                                cf_fid = os.getenv("CF_FUNNEL_ID", "60e553655972226e0c21b002").strip()
+                                while len(rowData) < 17:
+                                    rowData.append("")
+                                for idx_clr in range(17):
+                                    rowData[idx_clr] = ""
+                                rowData[0] = new_dom
+                                rowData[2] = cf_fid
+                                rowData[7] = "REDICRECTED_NEW_DOMAIN"
+                                rowData[10] = new_dp_id
+                                domain = new_dom
+                                engineClearedStatus = ""
+                                if write_to_sheet:
+                                    await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [rowData[:17]], row, 1)
+                                logging.info(f"🆕 Created primary domain {new_dom} ({new_dp_id}) on Tracxn; switching row {row} to process it.")
+                        except Exception as cre_err:
+                            logging.warning(f"Primary domain create check warning for {cls_final_url}: {cre_err}")
+                    if cls_status == "PARKED":
                         snooze_st = await _apply_non_p0_snooze_if_needed("90", f"Domain is parked ({cls_reason}) - snoozed for 90 days")
                     elif cls_status == "NOT WORKING":
                         snooze_st = await _apply_non_p0_snooze_if_needed("90", f"Website is not working ({cls_reason}) - snoozed for 90 days")
@@ -5638,7 +5659,6 @@ async def Integrated_Process_domain(
                         probe_st = str(probe.get("status") or "").strip().upper()
                         probe_dest = str(probe.get("primary_domain") or probe.get("final_url") or "").strip()
                         if probe_st in ("REDIRECTING", "REDIRECTION") and probe_dest:
-                            engineClearedStatus = "REDIRECTION"
                             try:
                                 await asyncio.to_thread(
                                     push_redirecting_domains_to_sheet,
@@ -5652,23 +5672,48 @@ async def Integrated_Process_domain(
                                 )
                             except Exception as red_err:
                                 logging.warning(f"Redirecting sheet export warning for {domain}: {red_err}")
-                            LOCAL_CACHE.save_record(domain, {
-                                "engineClearedStatus": "REDIRECTION",
-                                "tc_final_url": probe_dest,
-                                "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
-                            })
-                            if write_to_sheet:
-                                await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [["REDIRECTION"]], row, COL_CRAWLING_STATUS + 1)
-                            return {
-                                "tc_status": "SKIPPED",
-                                "domain": domain,
-                                "row": row,
-                                "summary_status": "",
-                                "summary": "",
-                                "rowData": rowData,
-                                "write_data": ["REDIRECTION"],
-                                "start_col": COL_CRAWLING_STATUS + 1,
-                            }
+                            switched_to_new = False
+                            try:
+                                new_dom, new_dp_id, was_created = await asyncio.to_thread(
+                                    resolve_or_create_primary_domain, probe_dest
+                                )
+                                if was_created and new_dom and new_dp_id:
+                                    cf_fid = os.getenv("CF_FUNNEL_ID", "60e553655972226e0c21b002").strip()
+                                    while len(rowData) < 17:
+                                        rowData.append("")
+                                    for idx_clr in range(17):
+                                        rowData[idx_clr] = ""
+                                    rowData[0] = new_dom
+                                    rowData[2] = cf_fid
+                                    rowData[7] = "REDICRECTED_NEW_DOMAIN"
+                                    rowData[10] = new_dp_id
+                                    domain = new_dom
+                                    engineClearedStatus = ""
+                                    switched_to_new = True
+                                    if write_to_sheet:
+                                        await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [rowData[:17]], row, 1)
+                                    logging.info(f"🆕 Created primary domain {new_dom} ({new_dp_id}) on Tracxn; switching row {row} to process it.")
+                            except Exception as cre_err:
+                                logging.warning(f"Primary domain create check warning for {probe_dest}: {cre_err}")
+                            if not switched_to_new:
+                                engineClearedStatus = "REDIRECTION"
+                                LOCAL_CACHE.save_record(domain, {
+                                    "engineClearedStatus": "REDIRECTION",
+                                    "tc_final_url": probe_dest,
+                                    "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
+                                })
+                                if write_to_sheet:
+                                    await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [["REDIRECTION"]], row, COL_CRAWLING_STATUS + 1)
+                                return {
+                                    "tc_status": "SKIPPED",
+                                    "domain": domain,
+                                    "row": row,
+                                    "summary_status": "",
+                                    "summary": "",
+                                    "rowData": rowData,
+                                    "write_data": ["REDIRECTION"],
+                                    "start_col": COL_CRAWLING_STATUS + 1,
+                                }
                         urls_to_crawl = [u for u in (probe.get("urls") or [])[: max_internal + 1] if u] or [f"https://{domain}"]
                         now_gen = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
                         raw_jids = await asyncio.gather(

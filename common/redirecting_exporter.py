@@ -96,7 +96,7 @@ def lookup_primary_domain_profile_ids(
                 if resp.status_code == 200:
                     for item in resp.json().get("result", []):
                         d = normalize_host(item.get("domain", ""))
-                        pid = str(item.get("id") or "").strip()
+                        pid = str(item.get("domainProfileId") or item.get("id") or "").strip()
                         if d and pid:
                             out[d] = pid
                     break
@@ -109,6 +109,35 @@ def lookup_primary_domain_profile_ids(
                 break
         tok_idx += 1
     return out
+
+
+def resolve_or_create_primary_domain(
+    primary_domain: str,
+    tokens: Optional[Sequence[str]] = None,
+) -> Tuple[str, str, bool]:
+    """
+    Resolve `domainProfileId` for `primary_domain` on Tracxn.
+    If not present on Tracxn yet, creates it via `common.domain_creator.resolve_or_create_domain_ids`.
+    Returns `(normalized_host, domain_profile_id, was_created)`.
+    """
+    host = normalize_host(primary_domain)
+    if not host or "." not in host:
+        return host, "", False
+    existing = lookup_primary_domain_profile_ids([host], tokens=tokens)
+    if existing.get(host):
+        return host, existing[host], False
+    try:
+        from common.domain_creator import resolve_or_create_domain_ids
+
+        res = resolve_or_create_domain_ids([host]) or {}
+        info = res.get(host) or {}
+        dp_id = str(info.get("domain_profile_id") or "").strip()
+        status = str(info.get("status") or "").strip().lower()
+        was_created = status.startswith("created_") and bool(dp_id)
+        return host, dp_id, was_created
+    except Exception as exc:
+        logger.warning(f"resolve_or_create_primary_domain failed for {host}: {exc}")
+        return host, "", False
 
 
 def is_p0_redirect_record(rec: Dict[str, Any]) -> bool:
