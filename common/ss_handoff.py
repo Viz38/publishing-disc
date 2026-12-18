@@ -1,9 +1,9 @@
 """
-SS Department Handoff Writer (`Other ODs`, gid=1080813081).
+SS Department Handoff Writer.
 
 When a domain reaches `Published` status (either automatically in `pipeline_engine.py`
 or after manual IE completion in `ie_router.py`), appends a deduplicated 16-column
-(`A..P`) handoff row to the SS sheet (`1jNYPZ-A8LCEvHZGKDNOtKb_66JaYEQsbODmx0r-sgKY`).
+(`A..P`) handoff row to the SS sheet configured via `SS_HANDOFF_SHEET_ID`.
 """
 
 import asyncio
@@ -20,23 +20,29 @@ import gspread_asyncio
 from google.oauth2.service_account import Credentials
 
 from common.industry_funnel_map import ALL_FUNNEL_ROWS
+from common.key_manager import ensure_env_loaded, resolve_sheet_env
 from common.schema_constants import append_rows_anchored
+
+ensure_env_loaded()
 
 logger = logging.getLogger(__name__)
 
-SS_HANDOFF_SHEET_ID = os.getenv(
-    "SS_HANDOFF_SHEET_ID", "1jNYPZ-A8LCEvHZGKDNOtKb_66JaYEQsbODmx0r-sgKY"
-).strip()
-SS_HANDOFF_GID = int(os.getenv("SS_HANDOFF_GID", "549848274"))
+_INITIAL_SS_HANDOFF_SHEET_ID = os.getenv("SS_HANDOFF_SHEET_ID", "").strip()
+SS_HANDOFF_SHEET_ID = _INITIAL_SS_HANDOFF_SHEET_ID
+SS_HANDOFF_GID = int(os.getenv("SS_HANDOFF_GID", "549848274") or 549848274)
 SS_HANDOFF_TAB_NAME = os.getenv("SS_HANDOFF_TAB_NAME", "OR").strip()
 
-TS1_SHEET_ID = os.getenv(
-    "TS1_SHEET_ID", "1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo"
-).strip()
-TS2_SHEET_ID = os.getenv(
-    "TS2_SHEET_ID", "1N_eEkkNPaKSdNn_gQXVoILAza6uF9rm897eqT4svRMM"
-).strip()
-TS2_GID = int(os.getenv("TS2_GID", "1281303344"))
+_INITIAL_EXTRA_DOMAINS_SHEET_ID = os.getenv("EXTRA_DOMAINS_SHEET_ID", "").strip()
+EXTRA_DOMAINS_SHEET_ID = _INITIAL_EXTRA_DOMAINS_SHEET_ID
+_INITIAL_SECONDARY_TICKET_SHEET_ID = os.getenv("SECONDARY_TICKET_SHEET_ID", "").strip()
+SECONDARY_TICKET_SHEET_ID = _INITIAL_SECONDARY_TICKET_SHEET_ID
+SECONDARY_TICKET_GID = int(os.getenv("SECONDARY_TICKET_GID", "1281303344") or 1281303344)
+
+
+def get_ss_handoff_sheet_id() -> str:
+    return resolve_sheet_env(
+        "SS_HANDOFF_SHEET_ID", SS_HANDOFF_SHEET_ID, _INITIAL_SS_HANDOFF_SHEET_ID
+    )
 
 TRACXN_DOMAINS_API_URL = "https://platform.tracxn.com/api/2.2/domains"
 
@@ -227,12 +233,18 @@ async def load_ticket_metadata_maps(agc: Any = None, force_refresh: bool = False
             if val and not cur[fld]:
                 cur[fld] = val
 
-    # 1. Read TS2 (`1N_eEkkNPaKSdNn_gQXVoILAza6uF9rm897eqT4svRMM`, gid=1281303344):
+    # 1. Read Secondary Ticket Sheet (`SECONDARY_TICKET_SHEET_ID`):
     # Col A=Ticket ID, Col B=Assigned at, Col C=Domain, Col E=Request Type, Col G=Client Comments, Col H=OD Comments
-    if TS2_SHEET_ID:
+    sec_sid = resolve_sheet_env(
+        "SECONDARY_TICKET_SHEET_ID",
+        SECONDARY_TICKET_SHEET_ID,
+        _INITIAL_SECONDARY_TICKET_SHEET_ID,
+    )
+    sec_gid = int(os.getenv("SECONDARY_TICKET_GID", str(SECONDARY_TICKET_GID)) or SECONDARY_TICKET_GID)
+    if sec_sid:
         try:
-            sh2 = await _open_sheet_with_failover(agc, TS2_SHEET_ID)
-            ws2 = await _get_ws_by_gid_or_name(sh2, TS2_GID, "DB")
+            sh2 = await _open_sheet_with_failover(agc, sec_sid)
+            ws2 = await _get_ws_by_gid_or_name(sh2, sec_gid, "DB")
             rows2 = await _ws_get_all_values(ws2)
             for r in rows2[2:]:
                 tid = _clean(r[0]) if len(r) > 0 else ""
@@ -247,13 +259,18 @@ async def load_ticket_metadata_maps(agc: Any = None, force_refresh: bool = False
                 _merge_entry(by_ticket, tid, rec)
                 _merge_entry(by_domain, dom, rec)
         except Exception as exc:
-            logger.warning(f"SS Handoff: failed reading TS2 ({TS2_SHEET_ID}): {exc}")
+            logger.warning(f"SS Handoff: failed reading SECONDARY_TICKET_SHEET_ID ({sec_sid}): {exc}")
 
-    # 2. Read TS1 (`1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo`, Tracking Sheet):
+    # 2. Read Extra Domains Sheet (`EXTRA_DOMAINS_SHEET_ID`, Tracking Sheet):
     # Col A=Ticket ID, Col B=Assigned Time Stamp, Col C=Domain
-    if TS1_SHEET_ID:
+    extra_sid = resolve_sheet_env(
+        "EXTRA_DOMAINS_SHEET_ID",
+        EXTRA_DOMAINS_SHEET_ID,
+        _INITIAL_EXTRA_DOMAINS_SHEET_ID,
+    )
+    if extra_sid:
         try:
-            sh1 = await _open_sheet_with_failover(agc, TS1_SHEET_ID)
+            sh1 = await _open_sheet_with_failover(agc, extra_sid)
             ws1 = await _get_ws_by_gid_or_name(sh1, 0, "Tracking Sheet")
             rows1 = await _ws_get_all_values(ws1)
             for r in rows1[1:]:
@@ -269,7 +286,7 @@ async def load_ticket_metadata_maps(agc: Any = None, force_refresh: bool = False
                 _merge_entry(by_ticket, tid, rec)
                 _merge_entry(by_domain, dom, rec)
         except Exception as exc:
-            logger.warning(f"SS Handoff: failed reading TS1 ({TS1_SHEET_ID}): {exc}")
+            logger.warning(f"SS Handoff: failed reading EXTRA_DOMAINS_SHEET_ID ({extra_sid}): {exc}")
 
     if by_ticket or by_domain:
         _TICKET_META_CACHE["ts"] = now
@@ -544,7 +561,8 @@ async def push_published_domains_to_ss(
     Append newly published domains to the SS Handoff sheet (`Other ODs`, gid=1080813081),
     deduplicated against existing Domain (Col E) / Ticket ID (Col B) entries.
     """
-    if not published_records or not SS_HANDOFF_SHEET_ID:
+    ss_sheet_id = get_ss_handoff_sheet_id()
+    if not published_records or not ss_sheet_id:
         return 0
 
     clean_recs: List[Dict[str, str]] = []
@@ -563,7 +581,7 @@ async def push_published_domains_to_ss(
 
     async with _HANDOFF_LOCK:
         agc = await _ensure_agc(agc)
-        sh = await _open_sheet_with_failover(agc, SS_HANDOFF_SHEET_ID)
+        sh = await _open_sheet_with_failover(agc, ss_sheet_id)
         ws = await _get_ws_by_gid_or_name(sh, SS_HANDOFF_GID, SS_HANDOFF_TAB_NAME)
         existing_rows = await _ws_get_all_values(ws)
 

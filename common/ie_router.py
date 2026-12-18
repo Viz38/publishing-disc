@@ -21,6 +21,7 @@ import re
 import time
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple
 
+from common.key_manager import ensure_env_loaded, resolve_sheet_env
 from common.schema_constants import (
     IE_IDX_FEED_NAME,
     IE_IDX_FUNNEL_COMMENTS,
@@ -31,23 +32,35 @@ from common.schema_constants import (
     build_ie_added_fill_requests,
 )
 
+ensure_env_loaded()
+
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
 
 def get_ist_now_str() -> str:
     return datetime.datetime.now(IST).strftime("%d/%b/%Y %H:%M:%S")
 
-IE_ROSTER_SHEET_ID = "1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU"
+
+_INITIAL_IE_ROSTER_SHEET_ID = os.getenv("IE_ROSTER_SHEET_ID", "").strip()
+IE_ROSTER_SHEET_ID = _INITIAL_IE_ROSTER_SHEET_ID
 IE_ROSTER_TAB_NAME = "IE - Assignment Schedule"
 IE_HISTORY_TAB_NAME = "IE - Assignment History"
 IE_HISTORY_GID = 94668863
-DEFAULT_IE_CONSOLE_SHEET_ID = "1WGGb9e-Ln9jgpNHSFXfNJ1s1ST0odQvdC49KMOX_C8w"
 IE_CONSOLE_TAB_NAME = "Console"
 MAIN_CONSOLE_TAB_NAME = "Console"
-EXTRA_DOMAINS_SHEET_ID = "1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo"
-SECONDARY_TICKET_SHEET_ID = "1N_eEkkNPaKSdNn_gQXVoILAza6uF9rm897eqT4svRMM"
-SECONDARY_TICKET_GID = 1281303344
+_INITIAL_EXTRA_DOMAINS_SHEET_ID = os.getenv("EXTRA_DOMAINS_SHEET_ID", "").strip()
+EXTRA_DOMAINS_SHEET_ID = _INITIAL_EXTRA_DOMAINS_SHEET_ID
+_INITIAL_SECONDARY_TICKET_SHEET_ID = os.getenv("SECONDARY_TICKET_SHEET_ID", "").strip()
+SECONDARY_TICKET_SHEET_ID = _INITIAL_SECONDARY_TICKET_SHEET_ID
+SECONDARY_TICKET_GID = int(os.getenv("SECONDARY_TICKET_GID", "1281303344") or 1281303344)
 MAX_BATCH_SIZE = 20
+
+
+def _resolve_roster_sheet_id(roster_sheet_id: str = "") -> str:
+    return (
+        roster_sheet_id
+        or resolve_sheet_env("IE_ROSTER_SHEET_ID", IE_ROSTER_SHEET_ID, _INITIAL_IE_ROSTER_SHEET_ID)
+    ).strip()
 
 MANUAL_PENDING = "Manual - Pending"
 DO_NOT_UPDATE = "Do not Update"
@@ -162,28 +175,40 @@ _TICKET_MAP_CACHE_TTL_SECONDS = 300.0
 
 async def fetch_ticket_ids_map(
     agc: Any,
-    extra_domains_sheet_id: str = EXTRA_DOMAINS_SHEET_ID,
-    secondary_ticket_sheet_id: str = SECONDARY_TICKET_SHEET_ID,
+    extra_domains_sheet_id: str = "",
+    secondary_ticket_sheet_id: str = "",
 ) -> Dict[str, str]:
     """Fetch {domain_lower: ticket_id} across TS1 and TS2 DB (preferring blank Col Q) with 5-min TTL cache."""
     now_mono = time.monotonic()
     if _TICKET_MAP_CACHE["map"] and (now_mono - _TICKET_MAP_CACHE["ts"]) < _TICKET_MAP_CACHE_TTL_SECONDS:
         return dict(_TICKET_MAP_CACHE["map"])
+    extra_sid = (
+        extra_domains_sheet_id
+        or resolve_sheet_env("EXTRA_DOMAINS_SHEET_ID", EXTRA_DOMAINS_SHEET_ID, _INITIAL_EXTRA_DOMAINS_SHEET_ID)
+    ).strip()
+    sec_sid = (
+        secondary_ticket_sheet_id
+        or resolve_sheet_env("SECONDARY_TICKET_SHEET_ID", SECONDARY_TICKET_SHEET_ID, _INITIAL_SECONDARY_TICKET_SHEET_ID)
+    ).strip()
+    sec_gid = int(os.getenv("SECONDARY_TICKET_GID", str(SECONDARY_TICKET_GID)) or SECONDARY_TICKET_GID)
+    sheet_ids = []
+    for sid in (extra_sid, sec_sid):
+        if sid and sid not in sheet_ids:
+            sheet_ids.append(sid)
+    if not sheet_ids:
+        return {}
+
     agc = await _ensure_agc(agc)
     ticket_map: Dict[str, str] = {}
     ticket_is_open: Dict[str, bool] = {}
-
-    sheet_ids = [extra_domains_sheet_id]
-    if secondary_ticket_sheet_id and secondary_ticket_sheet_id not in sheet_ids:
-        sheet_ids.append(secondary_ticket_sheet_id)
 
     for sid in sheet_ids:
         try:
             sh = await _open_by_key_with_failover(agc, sid)
             ws = None
-            if sid == SECONDARY_TICKET_SHEET_ID and hasattr(sh, "get_worksheet_by_id"):
+            if sec_sid and sid == sec_sid and hasattr(sh, "get_worksheet_by_id"):
                 try:
-                    ws = await sh.get_worksheet_by_id(SECONDARY_TICKET_GID)
+                    ws = await sh.get_worksheet_by_id(sec_gid)
                 except Exception:
                     try:
                         ws = await sh.worksheet("DB")
@@ -221,14 +246,17 @@ def _to_int_safe(val: Any) -> int:
 
 async def _load_roster_entries(
     agc: Any,
-    roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+    roster_sheet_id: str = "",
     *,
     include_out: bool = False,
     require_capability: bool = True,
 ) -> Tuple[Any, Any, List[Dict[str, Any]]]:
     """Load IE Roster rows with parsed hyperlinks, capabilities, manager mapping, and L:M counts."""
+    target_roster_id = _resolve_roster_sheet_id(roster_sheet_id)
+    if not target_roster_id:
+        return None, None, []
     agc = await _ensure_agc(agc)
-    sh = await _open_by_key_with_failover(agc, roster_sheet_id)
+    sh = await _open_by_key_with_failover(agc, target_roster_id)
     ws = await sh.worksheet(IE_ROSTER_TAB_NAME)
     rows = await _ws_get_all_values(ws)
     manager_emails = extract_manager_emails_from_roster_rows(rows)
@@ -279,7 +307,7 @@ async def _load_roster_entries(
     return sh, ws, entries
 
 
-async def load_available_ies(agc: Any, roster_sheet_id: str = IE_ROSTER_SHEET_ID) -> List[Dict[str, Any]]:
+async def load_available_ies(agc: Any, roster_sheet_id: str = "") -> List[Dict[str, Any]]:
     """Load IEs marked 'In' in Col C with their Curation (Col D) & Company Data (Col E) capabilities."""
     _, _, ies = await _load_roster_entries(agc, roster_sheet_id=roster_sheet_id, include_out=False)
     return ies
@@ -289,7 +317,7 @@ async def increment_ie_roster_counts(
     agc: Any,
     assigned_delta_by_row: Dict[int, int],
     completed_delta_by_row: Optional[Dict[int, int]] = None,
-    roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+    roster_sheet_id: str = "",
     absolute_counts_by_row: Optional[Dict[int, Tuple[int, int]]] = None,
 ) -> None:
     """
@@ -304,11 +332,12 @@ async def increment_ie_roster_counts(
         | set(completed_delta_by_row.keys())
         | set(absolute_counts_by_row.keys())
     )
-    if not target_rows:
+    target_roster_id = _resolve_roster_sheet_id(roster_sheet_id)
+    if not target_rows or not target_roster_id:
         return
 
     agc = await _ensure_agc(agc)
-    sh = await agc.open_by_key(roster_sheet_id)
+    sh = await agc.open_by_key(target_roster_id)
     ws = await sh.worksheet(IE_ROSTER_TAB_NAME)
     all_rows = await _ws_get_all_values(ws)
 
@@ -365,7 +394,7 @@ def _normalize_history_date_token(raw_val: Any) -> str:
 async def should_pause_ie_monitor_for_midnight_reset(
     agc: Any,
     now_dt: Optional[datetime.datetime] = None,
-    roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+    roster_sheet_id: str = "",
 ) -> bool:
     """
     Pause IE clear-time/dispatch automation right before midnight (23:58-23:59 IST)
@@ -378,10 +407,13 @@ async def should_pause_ie_monitor_for_midnight_reset(
     if now_ist.hour != 0:
         return False
 
+    target_roster_id = _resolve_roster_sheet_id(roster_sheet_id)
+    if not target_roster_id:
+        return False
     yesterday_iso = (now_ist - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
     try:
         agc = await _ensure_agc(agc)
-        sh = await _open_by_key_with_failover(agc, roster_sheet_id)
+        sh = await _open_by_key_with_failover(agc, target_roster_id)
         try:
             hist_ws = await sh.worksheet(IE_HISTORY_TAB_NAME)
         except Exception:
@@ -400,15 +432,16 @@ async def should_pause_ie_monitor_for_midnight_reset(
 async def _are_roster_rows_still_in(
     agc: Any,
     row_numbers: Iterable[int],
-    roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+    roster_sheet_id: str = "",
 ) -> bool:
     """Re-verify target IE Roster Col C == 'In' right before appending to prevent shift-end race."""
     nums = sorted({int(n) for n in row_numbers if int(n) >= 2})
-    if not nums:
+    target_roster_id = _resolve_roster_sheet_id(roster_sheet_id)
+    if not nums or not target_roster_id:
         return True
     try:
         agc = await _ensure_agc(agc)
-        sh = await agc.open_by_key(roster_sheet_id)
+        sh = await agc.open_by_key(target_roster_id)
         ws = await sh.worksheet(IE_ROSTER_TAB_NAME)
         rows = await _ws_get_all_values(ws)
     except Exception:
@@ -872,7 +905,7 @@ async def _apply_escalations_to_managers(
             link_det["an"] = mgr_link if v_own else link_det["an"]
 
     if main_link_updates:
-        target_main = main_sheet_id or os.getenv("SHEET_ID_1", "").strip() or os.getenv("SHEET1_ID", "").strip() or "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA"
+        target_main = main_sheet_id or os.getenv("SHEET1_ID", "").strip()
         if target_main:
             sh_main = await _open_by_key_with_failover(agc, target_main)
             ws_main = await sh_main.worksheet(MAIN_CONSOLE_TAB_NAME)
@@ -933,7 +966,7 @@ async def _sync_rejected_ie_rows_to_main_sheet(
         if dom:
             rejected_meta[dom] = {"dp_id": dp_id, "comment": comment}
 
-    target_main = main_sheet_id or os.getenv("SHEET_ID_1", "").strip() or os.getenv("SHEET1_ID", "").strip() or "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA"
+    target_main = main_sheet_id or os.getenv("SHEET1_ID", "").strip()
     if not rejected_meta or not target_main:
         return 0
     sh_main = await _open_by_key_with_failover(agc, target_main)
@@ -1005,7 +1038,7 @@ async def _sync_rejected_ie_rows_to_main_sheet(
 
 async def sync_ie_clear_times(
     agc: Any,
-    roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+    roster_sheet_id: str = "",
 ) -> int:
     """
     Sync completed ('Done'), escalated ('Escalated'), and rejected ('Reject') IE rows:
@@ -1247,7 +1280,7 @@ async def sync_completed_ie_rows_to_main_sheet(
     - Also runs CPT Publish Write API when Curation finishes after automated CDP
       already succeeded and X, Y, Z, AA become complete.
     """
-    target_sheet_id = main_sheet_id or os.getenv("SHEET_ID_1", "").strip() or "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA"
+    target_sheet_id = main_sheet_id or os.getenv("SHEET1_ID", "").strip()
     if not completed_rows or not target_sheet_id:
         return 0
 
@@ -1632,8 +1665,7 @@ async def dispatch_pending_ie_from_main_sheet(
     """
     target_sheet_id = (
         main_sheet_id
-        or os.getenv("SHEET_ID_1", "").strip()
-        or "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA"
+        or os.getenv("SHEET1_ID", "").strip()
     )
     if not target_sheet_id:
         return {"assigned_curation": 0, "assigned_company": 0, "assigned_domains": [], "assigned_details": {}}
@@ -1845,7 +1877,7 @@ async def cleanup_unexhausted_feed_rejections_from_ie_sheets(
     *,
     extra_curation_sheet_ids: Optional[Iterable[str]] = None,
     extra_curation_names: Optional[Iterable[str]] = None,
-    roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+    roster_sheet_id: str = "",
 ) -> Dict[str, Any]:
     """
     Remove unstarted pending Curation rows for unexhausted Feed Verification ('No*') domains
@@ -1958,7 +1990,7 @@ async def sync_cdp_ie_rows_after_curation(
     *,
     extra_company_sheet_ids: Optional[Iterable[str]] = None,
     extra_company_names: Optional[Iterable[str]] = None,
-    roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+    roster_sheet_id: str = "",
 ) -> int:
     """
     When automated Curation finishes (on retry 2..5) for a domain whose Company Data Points
@@ -2044,9 +2076,7 @@ async def sync_ss_completed_and_publish(
     """
     target_main = (
         main_sheet_id
-        or os.getenv("SHEET_ID_1", "").strip()
         or os.getenv("SHEET1_ID", "").strip()
-        or "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA"
     )
     if not target_main:
         return 0
@@ -2055,16 +2085,17 @@ async def sync_ss_completed_and_publish(
 
     from common.ss_handoff import (
         SS_HANDOFF_GID,
-        SS_HANDOFF_SHEET_ID,
         SS_HANDOFF_TAB_NAME,
         _get_ws_by_gid_or_name,
         _norm_domain,
+        get_ss_handoff_sheet_id,
     )
-    if not SS_HANDOFF_SHEET_ID:
+    ss_sheet_id = get_ss_handoff_sheet_id()
+    if not ss_sheet_id:
         return 0
 
     agc = await _ensure_agc(agc)
-    sh_ss = await _open_by_key_with_failover(agc, SS_HANDOFF_SHEET_ID)
+    sh_ss = await _open_by_key_with_failover(agc, ss_sheet_id)
     ws_ss = await _get_ws_by_gid_or_name(sh_ss, SS_HANDOFF_GID, SS_HANDOFF_TAB_NAME)
     ss_rows = await _ws_get_all_values(ws_ss)
 

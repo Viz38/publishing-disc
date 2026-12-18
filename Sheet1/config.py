@@ -16,13 +16,17 @@ class Settings:
     SERVICE_AUTH_TOKEN: str = os.getenv("SERVICE_AUTH_TOKEN", "")
     DISCOVERY_PORT: int = int(os.getenv("SHEET1_PORT", os.getenv("DISCOVERY_PORT", "8769")))
 
-    # Google Sheets Configuration
-    CF_SHEET_ID: str = os.getenv("SHEET1_ID", os.getenv("CF_SHEET_ID", "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA"))
-    EXTRA_DOMAINS_SHEET_ID: str = os.getenv("EXTRA_DOMAINS_SHEET_ID", "1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo")
-    CF_EXTRACTING_SHEET_NAME: str = os.getenv("CF_EXTRACTING_SHEET_NAME", "Console")
-    IF_SHEET_ID: str = os.getenv("IF_SHEET_ID", "")
-    IF_EXTRACTING_SHEET_NAME: str = os.getenv("IF_EXTRACTING_SHEET_NAME", "IF_Engine_Database")
-    Config_Sheet_ID: str = os.getenv("CONFIG_SHEET_ID", "")
+    # Google Sheets Configuration (strictly from env, canonical key names)
+    CF_SHEET_ID: str = field(default_factory=lambda: os.getenv("SHEET1_ID", "").strip())
+    EXTRA_DOMAINS_SHEET_ID: str = field(default_factory=lambda: os.getenv("EXTRA_DOMAINS_SHEET_ID", "").strip())
+    CF_EXTRACTING_SHEET_NAME: str = field(default_factory=lambda: os.getenv("CF_EXTRACTING_SHEET_NAME", "Console").strip())
+    IF_SHEET_ID: str = field(default_factory=lambda: os.getenv("IF_SHEET_ID", "").strip())
+    IF_EXTRACTING_SHEET_NAME: str = field(default_factory=lambda: os.getenv("IF_EXTRACTING_SHEET_NAME", "IF_Engine_Database").strip())
+    Config_Sheet_ID: str = field(default_factory=lambda: os.getenv("CONFIG_SHEET_ID", "").strip())
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        return cls()
 
     # Credentials File
     CREDENTIALS_FILE: str = os.getenv("CREDENTIALS_FILE", "")

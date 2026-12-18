@@ -1,6 +1,38 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-18] Centralize All Google Sheet References Exclusively in `.env` & Remove Unused Legacy Code
+Files changed:
+- `.env` (local; gitignored)
+- `.env.example`
+- `Sheet1/config.py`
+- `Sheet1/local_cache.py` (deleted)
+- `Sheet1/tech_crawler.py` (deleted)
+- `Sheet1/waterfall_scraper.py` (deleted)
+- `common/key_manager.py`
+- `common/budget_allocator.py`
+- `common/cpt_extractor.py`
+- `common/fleet_deduplicator.py`
+- `common/ie_router.py`
+- `common/local_cache.py`
+- `common/pipeline_engine.py`
+- `common/ss_handoff.py`
+- `common/tracxn_domain_ingestor.py`
+- `control.sh`
+- `Temp_Test/test_env_only_sheet_refs.py`
+- `Temp_Test/test_escalated_reject_seq_and_ss_gate.py`
+- `Temp_Test/test_ie_cell_fill_marker.py`
+- `Temp_Test/test_ie_router_escalations.py`
+Reason:
+1. Enforced a single canonical `.env` variable per unique Google Sheet across the entire codebase and `.env` (`SHEET1_ID`, `CONFIG_SHEET_ID`, `IF_SHEET_ID`, `EXTRA_DOMAINS_SHEET_ID`, `SECONDARY_TICKET_SHEET_ID`, `SECONDARY_TICKET_GID`, `RAILWAY_SPREADSHEET_ID`, `SS_HANDOFF_SHEET_ID`, `IE_ROSTER_SHEET_ID`, `PAYLOAD_SHEET_ID`, `MASTER_BUDGET_SPREADSHEET_ID`) with zero duplicate aliases (`SHEET_ID_1`, `CF_SHEET_ID`, `TS1_SHEET_ID`, `TS2_SHEET_ID`, `TS2_GID`, `OR_CONSOLE_SHEET_ID`, `CF_CONFIG_SHEET_ID`).
+2. Removed all hardcoded Google Sheet ID literals, fallback defaults, and stale ID comments across Python modules and `control.sh`, routing env loading and multi-sheet env resolution through shared helpers (`ensure_env_loaded()`, `get_configured_fleet_sheets()`, `resolve_sheet_env()`) in `common/key_manager.py`.
+3. Removed deprecated Test Fleet routing (`TEST_FLEET_SHEET_MAP`, `TEST_BUDGET_WORKSHEET_NAME`), dead hardcoded IDs (`LEGACY_SHEET_IDS`, `DEFAULT_IE_CONSOLE_SHEET_ID`, `12nhpp7e...`, `control.sh` `SHEET_IDS`), and the disabled external 7-day cumulative dedup sheet lookup (`CUMULATIVE_DEDUP_SHEET_ID` and unreachable sheet query code in `fetch_cumulative_sheet_domains()`).
+4. Deleted three verified unused legacy re-export shims (`Sheet1/local_cache.py`, `Sheet1/tech_crawler.py`, `Sheet1/waterfall_scraper.py`).
+Related tests:
+- `.venv/bin/python -m py_compile Sheet1/*.py common/*.py`
+- `bash -n control.sh && bash -n Sheet1/runner.sh`
+- `.venv/bin/python -m unittest -v Temp_Test/test_env_only_sheet_refs.py Temp_Test/test_ie_router_escalations.py Temp_Test/test_domain_creator.py Temp_Test/test_race_hardening.py Temp_Test/test_feed_retry_and_cleanup.py`
+
 ## [2026-12-18] Read Payload Sheet Strictly From `.env` (`PAYLOAD_SHEET_ID` / `PAYLOAD_SHEET_GID` / `PAYLOAD_TAB_NAME`)
 Files changed:
 - `common/budget_allocator.py`

@@ -6,8 +6,18 @@ import threading
 from collections import defaultdict, deque
 from typing import List, Optional, Dict, Set, Any
 import aiohttp
+from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def ensure_env_loaded() -> None:
+    """Load root .env once without overriding caller-provided environment variables."""
+    env_path = os.path.join(_REPO_ROOT, ".env")
+    if os.path.exists(env_path):
+        load_dotenv(env_path, override=False)
 
 class TracxnKeyManager:
     """
@@ -833,10 +843,37 @@ class NIMKeyManager:
 
 def get_fleet_sheet_count() -> int:
     """Returns configured number of active fleet sheets from FLEET_SHEETS env (default 4, clamped 1..4)."""
+    ensure_env_loaded()
     raw = os.getenv("FLEET_SHEETS", "").strip()
     if raw.isdigit():
         return max(1, min(4, int(raw)))
     return 4
+
+
+def get_configured_fleet_sheets(max_sheets: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Build configured fleet sheet entries strictly from SHEET{1..4}_ID env vars."""
+    ensure_env_loaded()
+    count = get_fleet_sheet_count() if max_sheets is None else max(1, min(4, int(max_sheets)))
+    sheets: List[Dict[str, Any]] = []
+    for num in range(1, count + 1):
+        sid = os.getenv(f"SHEET{num}_ID", "").strip()
+        if sid:
+            sheets.append({
+                "num": num,
+                "sheet_num": num,
+                "id": sid,
+                "sheet_id": sid,
+                "name": f"Sheet {num}",
+            })
+    return sheets
+
+
+def resolve_sheet_env(env_key: str, current_attr: Optional[str] = None, initial_attr: Optional[str] = None) -> str:
+    """Resolve sheet ID from env dynamically while honoring explicit module attribute overrides in tests."""
+    ensure_env_loaded()
+    if initial_attr is not None and current_attr != initial_attr:
+        return (current_attr or "").strip()
+    return os.getenv(env_key, "").strip()
 
 
 def get_fleet_role() -> str:

@@ -990,7 +990,6 @@ def is_pipeline_sheet(sheet_id: str) -> bool:
         os.getenv("SHEET2_ID", ""),
         os.getenv("SHEET3_ID", ""),
         os.getenv("SHEET4_ID", ""),
-        "12nhpp7eIkVktYuTMyQ-zMbaP_-CfRRClg1_v0vAlUDQ",
     }
     return sheet_id.strip() in {s.strip() for s in pipeline_ids if s}
 
@@ -2182,10 +2181,8 @@ def ensure_valid_gemini_cache(
     # Persist to legacy Config Sheet Row 3 only if that legacy tab actually exists
     cfg_id = (
         Config_Sheet_ID
-        or getattr(settings, "CF_CONFIG_SHEET_ID", "")
-        or getattr(settings, "Config_Sheet_ID", "")
-        or os.getenv("Config_Sheet_ID", "")
-        or "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k"
+        or (getattr(settings, "Config_Sheet_ID", "") if settings else "")
+        or os.getenv("CONFIG_SHEET_ID", "").strip()
     )
     if gc and cfg_id:
         try:
@@ -2315,7 +2312,7 @@ def _parse_sr_prompts_rows(sr_rows: List[List[Any]]) -> Tuple[Dict[str, list], D
     return num_map, name_map
 
 
-def load_centralised_prompts(gc, cfg_id: str = "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k", force_refresh: bool = False) -> dict:
+def load_centralised_prompts(gc, cfg_id: str = "", force_refresh: bool = False) -> dict:
     """
     Loads prompts from the centralised prompts spreadsheet and caches them in _RUN_CACHE:
       - 'Discovery - Prompts': Summarization, Industry Prediction, Feed Prediction (by Industry)
@@ -2333,7 +2330,24 @@ def load_centralised_prompts(gc, cfg_id: str = "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJ
             or cached_cp.get("feed_check_prompts_by_feed")
         ):
             return cached_cp
-    sh = gc.open_by_key(cfg_id)
+    effective_cfg_id = (
+        cfg_id
+        or Config_Sheet_ID
+        or (getattr(settings, "Config_Sheet_ID", "") if settings else "")
+        or os.getenv("CONFIG_SHEET_ID", "")
+    ).strip()
+    if not effective_cfg_id:
+        return {
+            "summarization_prompt": "",
+            "industry_prompt": "",
+            "feed_prompts_by_industry": {},
+            "industry_funnel_ids": {},
+            "industry_display_names": {},
+            "sd_ld_prompt": "",
+            "feed_check_general_prompt": "",
+            "feed_check_prompts_by_feed": {},
+        }
+    sh = gc.open_by_key(effective_cfg_id)
     result = _load_centralised_prompts_from_sheet(sh)
     if (
         isinstance(_RUN_CACHE, dict)
@@ -2735,7 +2749,7 @@ def Return_Base_Prompt_FunnelWise(client, funnel_id="", funnel_name=""):
             res["inputResult"] = res["FunnelNamePromptMap"][funnel_name]
         return res
 
-    prompts = load_centralised_prompts(client, Config_Sheet_ID or "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k")
+    prompts = load_centralised_prompts(client, Config_Sheet_ID or os.getenv("CONFIG_SHEET_ID", "").strip())
     id_map, name_map = _build_funnel_prompt_maps_from_centralised(prompts)
     res = {
         "FunnelIdPromptMap": id_map,
@@ -2784,8 +2798,9 @@ def Return_Funnel_FeedWise(Client, feed_num="", feed_name=""):
         cfg_id = (
             getattr(settings, "Config_Sheet_ID", "")
             or os.getenv("CONFIG_SHEET_ID", "")
-            or "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k"
-        )
+        ).strip()
+        if not cfg_id:
+            return result_map
         sh = gc.open_by_key(cfg_id)
         ws_titles = [w.title for w in sh.worksheets()]
         if "SR - Prompts" in ws_titles:

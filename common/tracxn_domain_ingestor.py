@@ -18,7 +18,7 @@ if BASE_DIR not in sys.path:
 
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
-from common.key_manager import TracxnKeyManager
+from common.key_manager import TracxnKeyManager, ensure_env_loaded, get_configured_fleet_sheets
 from common.gsheet_circuit_breaker import is_csv_only_mode, set_csv_only_mode, is_doc_too_large_error
 from common.domain_filter_validator import is_domain_leaked, batch_validate_domains
 def classify_filter_category(
@@ -59,28 +59,11 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive"
 ]
 
-TARGET_SHEETS = [
-    {
-        "sheet_num": 1,
-        "sheet_id": "1IWXqnR52IzpFewE0QS0tlJFT65nJE_fmIoJs8ps9nZo",
-        "name": "Discovery Operations - Engine 1"
-    },
-    {
-        "sheet_num": 2,
-        "sheet_id": "1QGraMZOJjc-EIZlt_CieOVpr1jxw6tLa_QnWgWHou5I",
-        "name": "Discovery Operations - Engine 2"
-    },
-    {
-        "sheet_num": 3,
-        "sheet_id": "1MHdkFCsoAY0V7ix_pJ5SpWFq3EFpJEug2ntJk1FkEl8",
-        "name": "Discovery Operations - Engine 3"
-    },
-    {
-        "sheet_num": 4,
-        "sheet_id": "1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM",
-        "name": "Discovery Operations - Engine 4"
-    }
-]
+def build_target_sheets() -> List[Dict[str, Any]]:
+    return get_configured_fleet_sheets()
+
+
+TARGET_SHEETS = build_target_sheets()
 
 FUNNELS = [
     {"name": "CENTRAL FUNNEL", "id": "5dc559138787070a80be21ba"},
@@ -739,12 +722,13 @@ class TracxnDomainIngestor:
             return 0
 
         # Resolve local sheet directory for CSV-only mode
-        from common.fleet_deduplicator import TARGET_SHEETS as FLEET_TARGET_SHEETS
+        from common.fleet_deduplicator import build_target_sheets as _build_fleet_sheets
+        fleet_sheets = _build_fleet_sheets()
         folder = sheet_cfg.get("folder")
         if not folder:
-            for ts in FLEET_TARGET_SHEETS:
+            for ts in fleet_sheets:
                 if ts.get("id") == s_id or ts.get("sheet_id") == s_id:
-                    folder = ts.get("folder")
+                    folder = ts.get("folder") or f"Sheet{ts['num']}"
                     break
         if not folder and "sheet_num" in sheet_cfg:
             folder = f"Sheet{sheet_cfg['sheet_num']}"
@@ -818,20 +802,20 @@ class TracxnDomainIngestor:
         # 3. Process each payload row
         from common.fleet_deduplicator import (
             DailyProcessedRegistry,
-            TARGET_SHEETS as FLEET_TARGET_SHEETS,
-            clean_and_deduplicate_all_sheets
+            build_target_sheets as _build_dedup_sheets,
         )
         registry = DailyProcessedRegistry()
         daily_seen = set()
         historical_seen = set()
         logger.info(f"[{s_name}] 7-day historical & daily registry exclusion disabled for OR Engine (unique domains).")
 
+        fleet_target_sheets = _build_dedup_sheets()
         cross_sheet_seen = set()
-        fleet_count_cfg = int(os.getenv("FLEET_SHEETS", str(len(FLEET_TARGET_SHEETS) or 1)) or 1)
-        if fleet_count_cfg > 1 and len(FLEET_TARGET_SHEETS) > 1:
+        fleet_count_cfg = int(os.getenv("FLEET_SHEETS", str(len(fleet_target_sheets) or 1)) or 1)
+        if fleet_count_cfg > 1 and len(fleet_target_sheets) > 1:
             seen_sids = {s_id}
             all_other_sheets = []
-            for s_cfg in list(FLEET_TARGET_SHEETS):
+            for s_cfg in list(fleet_target_sheets):
                 sid = s_cfg.get("id")
                 if sid and sid not in seen_sids:
                     seen_sids.add(sid)
@@ -849,8 +833,9 @@ class TracxnDomainIngestor:
             logger.info(f"[{s_name}] Loaded {len(cross_sheet_seen)} active domains from other fleet sheets to exclude.")
 
         # Pre-fetch Ticket IDs across TS1 (idx 0) and TS2 DB (gid=1281303344)
-        extra_sheet_id = os.getenv("EXTRA_DOMAINS_SHEET_ID", "1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo").strip()
-        secondary_ticket_sheet_id = os.getenv("SECONDARY_TICKET_SHEET_ID", "1N_eEkkNPaKSdNn_gQXVoILAza6uF9rm897eqT4svRMM").strip()
+        ensure_env_loaded()
+        extra_sheet_id = os.getenv("EXTRA_DOMAINS_SHEET_ID", "").strip()
+        secondary_ticket_sheet_id = os.getenv("SECONDARY_TICKET_SHEET_ID", "").strip()
         secondary_gid = int(os.getenv("SECONDARY_TICKET_GID", "1281303344") or 1281303344)
         self._last_ticket_source_urls = {}
         ticket_map, extra_open_rows = self._collect_ticket_maps(
@@ -1190,7 +1175,7 @@ class TracxnDomainIngestor:
         summary = {}
         fleet_seen: Set[str] = set()
 
-        for s_cfg in TARGET_SHEETS:
+        for s_cfg in build_target_sheets():
             s_name = s_cfg["name"]
             logger.info(f"\n==========================================")
             logger.info(f"[{s_name}] Ingesting fresh domains with sequential fleet handoff ({len(fleet_seen)} domains in fleet_seen)...")

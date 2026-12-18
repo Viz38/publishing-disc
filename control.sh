@@ -214,12 +214,6 @@ FOLDERS=("Sheet1")
 PORTS=(8769)
 NAMES=("discovery-cf1")
 TITLES=("CF-1")
-SHEET_IDS=(
-    "1Sil5fw0l0rc0aMoydtnn7ZHdDbY5hwl7D9rda7bETkc"
-    "1xphjNDv0hHEr8ZXv4PEVDmnEeVrsw_XAUMGaDf8ySUY"
-    "10pacDW-6EqAdWslv9DTJBrRZDsybMczwMSpmKJebWFc"
-    "14kC-RUMrpJB1Ur4CGpXMh1Te-yv7qBjsINJgM7NqySY"
-)
 
 GREEN='\033[0;32m'
 BLUE='\033[0;34m'
@@ -274,7 +268,6 @@ if [[ "${FLEET_SHEETS:-4}" == "1" ]]; then
     PORTS=(${SHEET1_PORT:-8769})
     NAMES=("discovery-cf1")
     TITLES=("CF-1")
-    SHEET_IDS=("${SHEET1_ID:-${CF_SHEET_ID:-1XT_GlvBf2BGO4cEiskpUsK2Fzc5PzB-tcRHFMubDXbk}}")
 fi
 
 if [[ "$HOSTNAME_LOWER" == *"9048"* || "$HOSTNAME_LOWER" == *"048"* || "$USER_LOWER" == *"9048"* || "$USER_LOWER" == *"048"* || "${FLEET_HOST_ID:-}" == "9048" ]]; then
