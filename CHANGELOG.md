@@ -1,6 +1,37 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-18] Automated Python 00:30 IST Tag Removal & Pruning Scheduler in OR Engine
+Files changed:
+- `common/tag_removal_runner.py` (new)
+- `common/ie_router.py`
+- `Sheet1/api.py`
+- `Temp_Test/test_tag_removal_runner.py` (local test; gitignored under `Temp_Test/`)
+Reason:
+1. Implemented `common/tag_removal_runner.py` as both a one-shot CLI script (`python3 -m common.tag_removal_runner`, checks once, acts cleanly, and exits) and an async daily scheduler (`run_daily_tag_removal_scheduler`) wired into `Sheet1/api.py` (`_tag_removal_daily_loop` in `startup_event`) to execute once per day at `00:30 IST`.
+2. Resolves `'OR - Rejected Domains - Removal Tag History'` (`Tracker`) strictly via `.env` (`TAG_REMOVAL_HISTORY_SHEET_ID` and `TAG_REMOVAL_HISTORY_SHEET_NAME`, zero hardcoded spreadsheet IDs), reusing `_resolve_tag_history_sheet_id()`, `_resolve_tag_history_tab_name()`, `_normalize_history_date_token()`, `_open_by_key_with_failover()`, and `_book_batch_update()` from `common/ie_router.py`.
+3. Applies minimal-API rules: skips `"Tag Removed"` rows and non-today dates (`0` Tracxn calls when nothing is due), batch-fetches `keywords.hashTags` via `POST /api/2.2/domains` (chunks of 40), sends 1 `PUT` only when `bu_OR_tagremoval` is still present with token rotation on `401`/`403`/`429`, updates `'Tracker'` `Col E`/`Col F` only (without touching Main Console `Col Z`), logs every request/response (omitting `accessToken`), and prunes `"Tag Removed"` rows `>= 30` days past `Col D` bottom-to-top.
+Related tests:
+- `python3 -m py_compile common/*.py Sheet1/*.py Temp_Test/test_tag_removal_runner.py`
+- `python3 -m unittest Temp_Test/test_tag_removal_runner.py Temp_Test/test_env_only_sheet_refs.py Temp_Test/test_tag_removal_history.py Temp_Test/test_ie_router_escalations.py -v` (29/29 passed)
+- `python3 -m unittest Temp_Test/test_escalated_reject_seq_and_ss_gate.py -k "snooze" -v` (2/2 passed)
+- `python3 -m common.tag_removal_runner` (checked 508 live rows, 0 due on 2026-12-18, 0 API calls, exited 0)
+
+## [2026-12-18] Google Apps Script Automated Tag Removal & 30-Day Post-Removal Pruning
+Files changed:
+- `Temp_Test/clasp_tag_removal/Code.js` (local/clasp only; gitignored under `Temp_Test/`)
+- `Temp_Test/clasp_tag_removal/appsscript.json` (local/clasp only; gitignored under `Temp_Test/`)
+- `Temp_Test/clasp_tag_removal/.claspignore` (local/clasp only; gitignored under `Temp_Test/`)
+- `Temp_Test/clasp_tag_removal/test_tag_removal.js` (local only; gitignored under `Temp_Test/`)
+Reason:
+1. Implemented Google Apps Script (`1c8EIbCh5mTX5S5k5D4A-DewM4diXZwtE3wjcyR0wLZf0HEp0r_tl6irZ`) in `Temp_Test/clasp_tag_removal` (keeping Tracxn tokens out of git-tracked files) and deployed via `clasp push`.
+2. Minimizes Tracxn API calls: skips rows unless `Col D == Today (Asia/Kolkata)` and `Col E != "Tag Removed"` (`0` calls when none due), batch-fetches current `keywords.hashTags` in chunks of 40 via `POST /api/2.2/domains`, and sends at most one `PUT /data/entities/2.0/domain-profile` only when `bu_OR_tagremoval` is still present.
+3. Updates `Col E = "Tag Removed"` and clears `Col F` on success or when the tag is already absent; writes HTTP/API error details to `Col F` while preserving `Col E` on failure; logs every API request (with `accessToken` omitted) and full HTTP response to Apps Script execution logs.
+4. Prunes rows marked `"Tag Removed"` once `Today (IST) >= Col D + 30 days` (bottom-to-top contiguous `deleteRows`) to prevent the sheet from hitting Google Sheets cell limits.
+Related tests:
+- `node Temp_Test/clasp_tag_removal/test_tag_removal.js` (all 4 test scenarios passed)
+- `clasp status` and `clasp push -f` (`Code.js` and `appsscript.json` pushed)
+
 ## [2026-12-18] 30-Day Rejection Snooze & Tag Removal History Sheet Sync
 Files changed:
 - `.env` (local; gitignored)

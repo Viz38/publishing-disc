@@ -77,6 +77,15 @@ def _resolve_tag_history_sheet_id(sheet_id: str = "") -> str:
         )
     ).strip()
 
+
+def _resolve_tag_history_tab_name(tab_name: str = "") -> str:
+    return (
+        tab_name
+        or os.getenv("TAG_REMOVAL_HISTORY_SHEET_NAME", "").strip()
+        or TAG_REMOVAL_HISTORY_TAB_NAME
+        or "Tracker"
+    )
+
 MANUAL_PENDING = "Manual - Pending"
 DO_NOT_UPDATE = "Do not Update"
 NOT_REQUIRED = "NOT REQUIRED"
@@ -398,9 +407,9 @@ def _normalize_history_date_token(raw_val: Any) -> str:
     s = _clean(raw_val)
     if not s:
         return ""
-    for fmt in ("%Y-%m-%d", "%d/%b/%Y", "%m/%d/%Y", "%d/%m/%Y"):
+    for fmt in ("%Y-%m-%d", "%d %b %Y", "%d-%b-%Y", "%d/%b/%Y", "%m/%d/%Y", "%d/%m/%Y"):
         try:
-            return datetime.datetime.strptime(s[:12].strip(), fmt).strftime("%Y-%m-%d")
+            return datetime.datetime.strptime(s[:16].strip(), fmt).strftime("%Y-%m-%d")
         except ValueError:
             continue
     return s[:10] if re.match(r"^\d{4}-\d{2}-\d{2}", s) else s
@@ -984,11 +993,7 @@ async def _record_tag_removal_history_rows(
     target_id = _resolve_tag_history_sheet_id(sheet_id)
     if not target_id or not rows_to_record:
         return 0
-    target_tab = (
-        tab_name
-        or os.getenv("TAG_REMOVAL_HISTORY_SHEET_NAME", "").strip()
-        or TAG_REMOVAL_HISTORY_TAB_NAME
-    )
+    target_tab = _resolve_tag_history_tab_name(tab_name)
     try:
         agc = await _ensure_agc(agc)
         sh = await _open_by_key_with_failover(agc, target_id)

@@ -179,6 +179,19 @@ async def _ie_clear_time_monitor_loop():
             await asyncio.sleep(30)
 
 
+async def _tag_removal_daily_loop():
+    """Daily 00:30 IST scheduled removal of due 'bu_OR_tagremoval' tags and expired Tracker rows."""
+    await asyncio.sleep(20)
+    while True:
+        try:
+            from common.pipeline_engine import get_gspread_client
+            from common.tag_removal_runner import run_daily_tag_removal_scheduler
+            await run_daily_tag_removal_scheduler(get_gspread_client, target_hour=0, target_minute=30)
+        except Exception as e:
+            logger.error(f"❌ [Daily 00:30 Tag Removal] Error: {e}", exc_info=True)
+            await asyncio.sleep(60)
+
+
 async def _continuous_24x7_loop():
     """24x7 continuous loop: at launch (after 5s) and every 15 minutes, append non-duplicate new domains and run pipeline if idle."""
     await asyncio.sleep(5)
@@ -203,6 +216,7 @@ async def startup_event():
     asyncio.create_task(_process_supervisor_loop())
     asyncio.create_task(_continuous_24x7_loop())
     asyncio.create_task(_ie_clear_time_monitor_loop())
+    asyncio.create_task(_tag_removal_daily_loop())
 
     # Check if previous execution died due to desktop shutdown / power cut / reboot
     should_resume, saved_state = EXEC_TRACKER.should_auto_resume()
