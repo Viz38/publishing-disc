@@ -31,7 +31,7 @@ import time
 import unicodedata
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import aiohttp
@@ -53,7 +53,11 @@ TC_CACHE_JSON_PATH = BASE_DIR / "tc_content_cache.json"
 SMCP_API_URL = "https://platform.tracxn.com/api/4.0/socialmediainternal"
 RAILWAY_SPREADSHEET_ID = os.getenv("RAILWAY_SPREADSHEET_ID", "1JjUuskO6JUDAPace0-58azoGLrMltP1424fEVrAE-zY").strip()
 RAILWAY_SHEET_NAME = os.getenv("RAILWAY_SHEET_NAME", "DataBase").strip()
-_RAILWAY_POLL_INTERVAL_SEC = float(os.getenv("RAILWAY_POLL_INTERVAL_SEC", "10.0"))
+_RAILWAY_POLL_INTERVAL_SEC = float(os.getenv("RAILWAY_POLL_INTERVAL_SEC", "120.0"))
+_CDP_NIM_COOLDOWNS: Dict[str, float] = {}
+_CDP_NIM_SEMAPHORES: Dict[int, Tuple[int, asyncio.Semaphore]] = {}
+MAX_CDP_HTML_CHARS = 250_000
+MAX_CDP_SUBPAGE_BYTES = 524_288
 WRITE_EP = "https://platform.tracxn.com/data/entities/2.0/domain-profile"
 COMPANY_EP = "https://platform.tracxn.com/data/entities/2.0/company"
 DOMAINS_EP = "https://platform.tracxn.com/api/2.2/domains"
@@ -299,10 +303,12 @@ async def _save_rw_cache_entry(linkedin_url: str, entry: Dict[str, Any]) -> None
         raw[store_key] = entry
         _JSON_CACHE[cache_key] = raw
         try:
-            rw_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp_file = rw_file.with_name(f".{rw_file.name}.tmp.{os.getpid()}")
-            tmp_file.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp_file, rw_file)
+            def _write_rw_sync():
+                rw_file.parent.mkdir(parents=True, exist_ok=True)
+                tmp_file = rw_file.with_name(f".{rw_file.name}.tmp.{os.getpid()}")
+                tmp_file.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp_file, rw_file)
+            await asyncio.to_thread(_write_rw_sync)
         except Exception as e:
             logger.debug(f"Failed saving rw_cache.json entry for {linkedin_url}: {e}")
 
@@ -1131,7 +1137,8 @@ async def _lookup_tracxn_smcp_api(
         except Exception:
             token = ""
     if not token:
-        raw_toks = [t.strip() for t in os.getenv("TRACXN_API_TOKENS", "").split(",") if t.strip()]
+        from common.key_manager import get_sheet_tracxn_tokens
+        raw_toks = get_sheet_tracxn_tokens()
         token = raw_toks[0] if raw_toks else os.getenv("TRACXN_API_TOKEN", "").strip()
     if not token:
         return {}
@@ -1241,7 +1248,11 @@ async def _lookup_companyenrich(session: Optional[aiohttp.ClientSession], domain
 
 
 def _get_dedicated_nvidia_keys() -> List[str]:
-    """Collect dedicated NVIDIA_KEY_1..N keys for Company Data Points."""
+    """Collect strictly per-sheet dedicated CDP NVIDIA NIM keys (+ idle same-desktop sibling if idle)."""
+    from common.key_manager import get_sheet_nim_keys
+    sheet_cdp = get_sheet_nim_keys("CDP", include_idle_sibling=True)
+    if sheet_cdp:
+        return sheet_cdp
     keys: List[str] = []
     for k, v in os.environ.items():
         if k.startswith("NVIDIA_KEY_") and v.strip():
@@ -1258,52 +1269,94 @@ def _get_dedicated_nvidia_keys() -> List[str]:
     return list(dict.fromkeys(ordered or keys))
 
 
+def _get_overflow_nvidia_keys() -> List[str]:
+    """Return this sheet's dedicated SD_LD NIM keys as secondary CDP overflow (zero cross-sheet collision)."""
+    from common.key_manager import get_sheet_nim_keys
+    cdp_set = set(_get_dedicated_nvidia_keys())
+    sd_keys = get_sheet_nim_keys("SD_LD", include_idle_sibling=True)
+    return [k for k in sd_keys if k and k not in cdp_set]
+
+
+def _get_cdp_nim_semaphore(key_count: int) -> asyncio.Semaphore:
+    loop_id = id(asyncio.get_running_loop())
+    limit = max(4, key_count * 3)
+    entry = _CDP_NIM_SEMAPHORES.get(loop_id)
+    if entry is None or entry[0] != limit:
+        sem = asyncio.Semaphore(limit)
+        _CDP_NIM_SEMAPHORES[loop_id] = (limit, sem)
+        return sem
+    return entry[1]
+
+
 async def _call_dedicated_nvidia_nim(
     session: Optional[aiohttp.ClientSession],
     prompt: str,
     max_tokens: int = 512,
 ) -> str:
-    """Call NVIDIA NIM using dedicated `NVIDIA_KEY_1..27`, rotating across keys on error."""
-    keys = _get_dedicated_nvidia_keys()
+    """Call NVIDIA NIM using dedicated sheet CDP keys (+ sheet SD_LD overflow on 429) with cooldowns."""
+    primary_keys = _get_dedicated_nvidia_keys()
+    overflow_keys = _get_overflow_nvidia_keys()
+    keys = list(dict.fromkeys(list(primary_keys) + list(overflow_keys)))
     if not keys or session is None:
         return ""
     model = os.getenv("NVIDIA_SD_LD_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b").strip()
     endpoint = os.getenv("NVIDIA_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions").strip()
 
-    max_attempts = min(len(keys), 6)
-    start_idx = abs(hash(prompt[:64])) % len(keys)
-    for offset in range(max_attempts):
-        api_key = keys[(start_idx + offset) % len(keys)]
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        }
-        payload = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": "Return strict JSON only. Leave unknown fields as empty string \"\"."},
-                {"role": "user", "content": prompt},
-            ],
-            "max_tokens": max_tokens,
-            "temperature": 0.0,
-            "stream": False,
-            "chat_template_kwargs": {"enable_thinking": False},
-        }
-        try:
-            async with session.post(endpoint, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    choices = data.get("choices", [])
-                    if choices:
-                        msg = choices[0].get("message", {})
-                        txt = str(msg.get("content") or "").strip()
-                        if txt:
-                            return txt
-                elif resp.status in (401, 403, 429) or resp.status >= 500:
-                    continue
-        except Exception:
-            continue
+    sem = _get_cdp_nim_semaphore(len(keys))
+    max_attempts = min(max(len(keys), 2), 6)
+    start_idx = abs(hash(prompt[:64])) % max(1, len(primary_keys) or len(keys))
+
+    async with sem:
+        for offset in range(max_attempts):
+            now = time.monotonic()
+            api_key = None
+            for probe in range(len(keys)):
+                cand = keys[(start_idx + offset + probe) % len(keys)]
+                if _CDP_NIM_COOLDOWNS.get(cand, 0.0) <= now:
+                    api_key = cand
+                    break
+            if api_key is None:
+                await asyncio.sleep(1.5)
+                api_key = keys[(start_idx + offset) % len(keys)]
+
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            }
+            payload = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": "Return strict JSON only. Leave unknown fields as empty string \"\"."},
+                    {"role": "user", "content": prompt},
+                ],
+                "max_tokens": max_tokens,
+                "temperature": 0.0,
+                "stream": False,
+                "chat_template_kwargs": {"enable_thinking": False},
+            }
+            try:
+                async with session.post(endpoint, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        choices = data.get("choices", [])
+                        if choices:
+                            msg = choices[0].get("message", {})
+                            txt = str(msg.get("content") or "").strip()
+                            if txt:
+                                return txt
+                    elif resp.status == 429:
+                        _CDP_NIM_COOLDOWNS[api_key] = time.monotonic() + 5.0
+                        continue
+                    elif resp.status in (401, 403):
+                        _CDP_NIM_COOLDOWNS[api_key] = time.monotonic() + 120.0
+                        continue
+                    elif resp.status >= 500:
+                        _CDP_NIM_COOLDOWNS[api_key] = time.monotonic() + 3.0
+                        continue
+            except Exception:
+                _CDP_NIM_COOLDOWNS[api_key] = time.monotonic() + 2.0
+                continue
     return ""
 
 
@@ -1350,8 +1403,8 @@ async def _fetch_about_contact_subpages(
     domain: str,
     home_html: str,
 ) -> Tuple[List[Dict[str, str]], str]:
-    """Fetch up to 3 internal About/Contact subpages concurrently for missing CDP fields."""
-    urls = _extract_about_contact_urls(home_html, domain, limit=3)
+    """Fetch up to 2 internal About/Contact subpages concurrently for missing CDP fields (capped at 512KB)."""
+    urls = await asyncio.to_thread(_extract_about_contact_urls, home_html, domain, 2)
     if not urls:
         return [], ""
 
@@ -1362,20 +1415,24 @@ async def _fetch_about_contact_subpages(
         )
     }
 
+    def _parse_subpage(sub_html: str) -> Tuple[Dict[str, str], str]:
+        meta = extract_html_contacts_and_meta(raw_html=sub_html, domain=domain)
+        sp = BeautifulSoup(sub_html, "html.parser")
+        for tag in sp(["script", "style", "noscript"]):
+            tag.decompose()
+        txt = re.sub(r"\s+", " ", sp.get_text(" ", strip=True)).strip()
+        return meta, txt[:1500]
+
     async def _get_one(u: str) -> Tuple[Optional[Dict[str, str]], str]:
         try:
             async with session.get(u, headers=headers, timeout=aiohttp.ClientTimeout(total=5.0), ssl=False) as resp:
                 if not (200 <= resp.status < 300):
                     return None, ""
-                sub_html = await resp.text(errors="replace")
+                raw_b = await resp.content.read(MAX_CDP_SUBPAGE_BYTES)
+                sub_html = raw_b.decode("utf-8", errors="replace") if raw_b else ""
                 if not sub_html or len(sub_html) < 100:
                     return None, ""
-                meta = extract_html_contacts_and_meta(raw_html=sub_html, domain=domain)
-                sp = BeautifulSoup(sub_html, "html.parser")
-                for tag in sp(["script", "style", "noscript"]):
-                    tag.decompose()
-                txt = re.sub(r"\s+", " ", sp.get_text(" ", strip=True)).strip()
-                return meta, txt[:1500]
+                return await asyncio.to_thread(_parse_subpage, sub_html)
         except Exception:
             return None, ""
 
@@ -1465,8 +1522,12 @@ def _parse_railway_sheet_row(row: List[Any]) -> Dict[str, Any]:
     }
 
 
+_RAILWAY_WS_CACHE: Dict[int, Tuple[float, Any]] = {}
+_RAILWAY_WS_TTL_SEC = 900.0
+
+
 async def _default_open_railway_worksheet():
-    """Open the active Railway LinkedIn `DataBase` worksheet via Google Service Account."""
+    """Open and cache the active Railway LinkedIn `DataBase` worksheet per event loop."""
     import gspread_asyncio
     from google.oauth2.service_account import Credentials
 
@@ -1474,19 +1535,35 @@ async def _default_open_railway_worksheet():
     tab_name = (os.getenv("RAILWAY_SHEET_NAME", "").strip() or RAILWAY_SHEET_NAME or "DataBase")
     if not sheet_id:
         return None
-    scopes = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
-    for env_var in ("GOOGLE_SERVICE_ACCOUNT_JSON", "GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON"):
-        raw = os.getenv(env_var, "").strip()
-        if not raw:
-            continue
-        try:
-            creds = Credentials.from_service_account_info(json.loads(raw), scopes=scopes)
-            agcm = gspread_asyncio.AsyncioGspreadClientManager(lambda c=creds: c)
-            agc = await agcm.authorize()
-            sh = await agc.open_by_key(sheet_id)
-            return await sh.worksheet(tab_name)
-        except Exception as exc:
-            logger.debug(f"Railway worksheet open via {env_var} failed: {exc}")
+
+    loop_id = id(asyncio.get_running_loop())
+    cached = _RAILWAY_WS_CACHE.get(loop_id)
+    now = time.monotonic()
+    if cached is not None and (now - cached[0]) < _RAILWAY_WS_TTL_SEC:
+        return cached[1]
+
+    _, _, _ = _get_railway_locks()
+    write_lock, read_lock, _ = _get_railway_locks()
+    async with read_lock:
+        cached = _RAILWAY_WS_CACHE.get(loop_id)
+        if cached is not None and (time.monotonic() - cached[0]) < _RAILWAY_WS_TTL_SEC:
+            return cached[1]
+        scopes = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
+        # Prefer backup SA for Railway polling so primary SA quota stays dedicated to main FWD sheets
+        for env_var in ("GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON", "GOOGLE_SERVICE_ACCOUNT_JSON"):
+            raw = os.getenv(env_var, "").strip()
+            if not raw:
+                continue
+            try:
+                creds = Credentials.from_service_account_info(json.loads(raw), scopes=scopes)
+                agcm = gspread_asyncio.AsyncioGspreadClientManager(lambda c=creds: c)
+                agc = await agcm.authorize()
+                sh = await agc.open_by_key(sheet_id)
+                ws = await sh.worksheet(tab_name)
+                _RAILWAY_WS_CACHE[loop_id] = (time.monotonic(), ws)
+                return ws
+            except Exception as exc:
+                logger.debug(f"Railway worksheet open via {env_var} failed: {exc}")
     return None
 
 
@@ -1517,15 +1594,417 @@ def _is_stop_requested() -> bool:
     )
 
 
+class CptRailwayBatchCoordinator:
+    """
+    Process-wide shared Railway LinkedIn validator for CPT/CDP extraction.
+    Replaces per-worker unbatched append_row() + 20s full-sheet polling + 300s blocking waits
+    with:
+      - Single batched ws.append_rows() every `flush_interval_sec` (default 10s)
+      - Single shared ws.get_values("A:T") read once every 2 minutes (`refresh_interval_sec=120s`)
+      - O(1) dictionary lookup and asyncio.Event wakeup with bounded `wait_timeout_sec` (default 140s)
+    """
+
+    def __init__(
+        self,
+        ws_getter: Optional[Callable[[], Any]] = None,
+        flush_interval_sec: Optional[float] = None,
+        refresh_interval_sec: Optional[float] = None,
+        wait_timeout_sec: Optional[float] = None,
+    ):
+        self._ws_getter = ws_getter or (lambda: _open_railway_worksheet())
+        self.flush_interval_sec = float(
+            flush_interval_sec
+            if flush_interval_sec is not None
+            else os.getenv("RAILWAY_FLUSH_INTERVAL_SEC", "10.0")
+        )
+        self.refresh_interval_sec = float(
+            refresh_interval_sec
+            if refresh_interval_sec is not None
+            else os.getenv("RAILWAY_REFRESH_INTERVAL_SEC", "120.0")
+        )
+        self.wait_timeout_sec = float(
+            wait_timeout_sec
+            if wait_timeout_sec is not None
+            else os.getenv("RAILWAY_WAIT_TIMEOUT_SEC", "140.0")
+        )
+        self._ws = None
+        self._rows_by_li: Dict[str, Tuple[int, Dict[str, Any], str]] = {}
+        self._known_li_keys: set = set()
+        self._pending_append: Dict[str, Tuple[str, str]] = {}
+        self._waiters: Dict[str, List[asyncio.Event]] = {}
+        self._reopen_counts: Dict[str, int] = {}
+        self._loaded_initial = False
+        self._load_lock: Optional[asyncio.Lock] = None
+        self._bg_task: Optional[asyncio.Task] = None
+        self._stopped = False
+        self._last_flush = 0.0
+        self._last_refresh = 0.0
+
+    async def _ensure_ws(self):
+        if self._ws is None:
+            self._ws = await self._ws_getter()
+        return self._ws
+
+    async def _refresh_once(self) -> None:
+        try:
+            ws = await self._ensure_ws()
+            if ws is None:
+                return
+            rows = await _rw_get_values(ws, "A:T")
+            reopen_reqs: List[Dict[str, Any]] = []
+            max_429_retries = 3
+            for r_idx, r_val in enumerate(rows[1:], start=2):
+                if len(r_val) <= 1:
+                    continue
+                li_raw = str(r_val[1] or "").strip()
+                li_k = _norm_linkedin_key(li_raw)
+                if not li_k:
+                    continue
+                self._known_li_keys.add(li_k)
+                parsed = _parse_railway_sheet_row(r_val)
+                if parsed["ticket"] != "closed":
+                    continue
+                if parsed["is_429"]:
+                    cnt = self._reopen_counts.get(li_k, 0)
+                    if cnt < max_429_retries:
+                        self._reopen_counts[li_k] = cnt + 1
+                        reopen_reqs.append({"range": f"C{r_idx}:D{r_idx}", "values": [["open", ""]]})
+                        err_c = parsed.get("error_col")
+                        if err_c and err_c > 4:
+                            col_l = _col_num_to_a1(err_c)
+                            reopen_reqs.append({"range": f"{col_l}{r_idx}:{col_l}{r_idx}", "values": [[""]]})
+                        continue
+                self._rows_by_li[li_k] = (r_idx, parsed, li_raw)
+                self._pending_append.pop(li_k, None)
+                for ev in self._waiters.get(li_k, []):
+                    ev.set()
+
+            if reopen_reqs and hasattr(ws, "batch_update"):
+                try:
+                    await ws.batch_update(reopen_reqs, value_input_option="RAW")
+                except Exception as re_err:
+                    logger.debug(f"CptRailwayBatchCoordinator batch reopen notice: {re_err}")
+
+            self._loaded_initial = True
+            self._last_refresh = time.monotonic()
+        except Exception as e:
+            self._ws = None
+            logger.debug(f"CptRailwayBatchCoordinator refresh error: {e}")
+
+    async def _flush_pending_once(self) -> None:
+        if not self._pending_append:
+            return
+        to_write: List[Tuple[str, str, str]] = []
+        for li_k, (dom, li_raw) in list(self._pending_append.items()):
+            self._pending_append.pop(li_k, None)
+            if li_k in self._known_li_keys:
+                continue
+            to_write.append((li_k, dom, li_raw))
+
+        if not to_write:
+            return
+
+        ws = await self._ensure_ws()
+        if ws is None:
+            for li_k, dom, li_raw in to_write:
+                self._pending_append.setdefault(li_k, (dom, li_raw))
+            return
+
+        batch_rows = [[dom, li_raw, "open"] for _, dom, li_raw in to_write]
+        try:
+            if hasattr(ws, "append_rows"):
+                await ws.append_rows(batch_rows, value_input_option="RAW")
+            else:
+                for row in batch_rows:
+                    await ws.append_row(row, value_input_option="RAW")
+            for li_k, _, _ in to_write:
+                self._known_li_keys.add(li_k)
+            self._last_flush = time.monotonic()
+        except Exception as e:
+            self._ws = None
+            for li_k, dom, li_raw in to_write:
+                self._pending_append.setdefault(li_k, (dom, li_raw))
+            logger.debug(f"CptRailwayBatchCoordinator batch append_rows error: {e}")
+
+    def _ensure_started(self) -> None:
+        if self._bg_task is None or self._bg_task.done():
+            self._stopped = False
+            self._bg_task = asyncio.create_task(self._background_loop())
+
+    async def _background_loop(self) -> None:
+        tick = max(0.01, min(self.flush_interval_sec, self.refresh_interval_sec, 1.0))
+        while not self._stopped and not _is_stop_requested():
+            try:
+                await asyncio.sleep(tick)
+                if self._stopped or _is_stop_requested():
+                    break
+                now = time.monotonic()
+                if self._pending_append and (now - self._last_flush) >= self.flush_interval_sec:
+                    await self._flush_pending_once()
+                if self._waiters and (now - self._last_refresh) >= self.refresh_interval_sec:
+                    await self._refresh_once()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.debug(f"CptRailwayBatchCoordinator loop notice: {e}")
+
+    async def _resolve_closed_entry(self, dom: str, li_raw: str, parsed: Dict[str, Any]) -> Tuple[str, Dict[str, str]]:
+        if parsed["is_429"]:
+            return "MISMATCH", {}
+        cache_entry = {
+            "ticket": "closed",
+            "name": parsed["company_name"],
+            "website": parsed["website"],
+            "fy": parsed["fy"],
+            "location": parsed["location"],
+            "countryCode": parsed["countryCode"],
+            "logo": parsed["logo"],
+        }
+        await _save_rw_cache_entry(li_raw, cache_entry)
+        matched, rw_fields = _extract_rw_fields(dom, cache_entry)
+        if matched:
+            return "MATCH", rw_fields
+        return "MISMATCH", {}
+
+    async def validate_and_enrich(self, domain: str, linkedin_url: str) -> Tuple[str, Dict[str, str]]:
+        dom = _norm_domain(domain)
+        li_raw = str(linkedin_url or "").strip()
+        li_k = _norm_linkedin_key(li_raw)
+        if not dom or not li_k or "linkedin.com/company/" not in li_k:
+            return "SKIPPED", {}
+
+        if self._load_lock is None:
+            self._load_lock = asyncio.Lock()
+        if not self._loaded_initial:
+            async with self._load_lock:
+                if not self._loaded_initial:
+                    await self._refresh_once()
+
+        hit = self._rows_by_li.get(li_k)
+        if hit is not None:
+            _, parsed, stored_li = hit
+            return await self._resolve_closed_entry(dom, stored_li or li_raw, parsed)
+
+        if li_k not in self._known_li_keys and li_k not in self._pending_append:
+            self._pending_append[li_k] = (dom, li_raw)
+
+        ev = asyncio.Event()
+        self._waiters.setdefault(li_k, []).append(ev)
+        self._ensure_started()
+
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=self.wait_timeout_sec)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            if li_k in self._waiters:
+                try:
+                    self._waiters[li_k].remove(ev)
+                except ValueError:
+                    pass
+                if not self._waiters[li_k]:
+                    self._waiters.pop(li_k, None)
+
+        hit = self._rows_by_li.get(li_k)
+        if hit is not None:
+            _, parsed, stored_li = hit
+            return await self._resolve_closed_entry(dom, stored_li or li_raw, parsed)
+        return "SKIPPED", {}
+
+    async def stop(self) -> None:
+        self._stopped = True
+        if self._bg_task and not self._bg_task.done():
+            self._bg_task.cancel()
+            try:
+                await self._bg_task
+            except asyncio.CancelledError:
+                pass
+        self._bg_task = None
+
+
+_CPT_RAILWAY_COORDS: Dict[Tuple[int, int], CptRailwayBatchCoordinator] = {}
+
+
+def _get_cpt_railway_coordinator() -> CptRailwayBatchCoordinator:
+    loop_id = id(asyncio.get_running_loop())
+    fn_id = id(_open_railway_worksheet)
+    key = (loop_id, fn_id)
+    coord = _CPT_RAILWAY_COORDS.get(key)
+    if coord is None:
+        coord = CptRailwayBatchCoordinator(ws_getter=lambda: _open_railway_worksheet())
+        _CPT_RAILWAY_COORDS[key] = coord
+    return coord
+
+
+class CptRailwayApiBatcher:
+    """
+    Sheetless HTTP batch client for the FastAPI Railway LinkedIn service (`POST /scrape/batch`).
+    Coalesces concurrent worker lookups into single HTTP batch requests (default 1.0s window or
+    25 items) instead of waiting 2+ minutes on Google Sheets polling.
+    """
+
+    def __init__(
+        self,
+        api_url: Optional[str] = None,
+        api_token: Optional[str] = None,
+        batch_window_sec: float = 1.0,
+        max_batch_size: int = 25,
+    ):
+        self.api_url = (api_url or os.getenv("RAILWAY_API_URL", "")).strip().rstrip("/")
+        self.api_token = (
+            api_token
+            if api_token is not None
+            else (os.getenv("RAILWAY_API_TOKEN", "").strip() or os.getenv("SERVICE_AUTH_TOKEN", "").strip())
+        )
+        self.batch_window_sec = max(0.01, float(batch_window_sec))
+        self.max_batch_size = max(1, int(max_batch_size))
+        self._mem_cache: Dict[str, Dict[str, Any]] = {}
+        self._pending: Dict[str, Tuple[str, str, asyncio.Future]] = {}
+        self._lock: Optional[asyncio.Lock] = None
+        self._flush_task: Optional[asyncio.Task] = None
+        self._session: Any = None
+        self._stopped = False
+
+    def _get_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    async def _flush_batch(self, delay: float = 0.0) -> None:
+        if delay > 0:
+            await asyncio.sleep(delay)
+        async with self._get_lock():
+            if not self._pending:
+                self._flush_task = None
+                return
+            batch_keys = list(self._pending.keys())[: self.max_batch_size]
+            batch = [(k, *self._pending.pop(k)) for k in batch_keys]
+            if self._pending:
+                self._flush_task = asyncio.create_task(self._flush_batch(self.batch_window_sec))
+            else:
+                self._flush_task = None
+
+        items = [{"domain": dom, "linkedin_url": li_raw} for _, dom, li_raw, _ in batch]
+        headers = {"Content-Type": "application/json"}
+        if self.api_token:
+            headers["Authorization"] = f"Bearer {self.api_token}"
+
+        results_map: Dict[str, Any] = {}
+        try:
+            sess = self._session
+            own_sess = False
+            if sess is None:
+                sess = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+                own_sess = True
+            try:
+                async with sess.post(
+                    f"{self.api_url}/scrape/batch",
+                    json={"items": items},
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=30),
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        results_map = data.get("results") or {}
+            finally:
+                if own_sess:
+                    await sess.close()
+        except Exception as e:
+            logger.debug(f"CptRailwayApiBatcher batch POST error: {e}")
+
+        for li_k, dom, li_raw, fut in batch:
+            entry = results_map.get(li_k)
+            if isinstance(entry, dict) and entry.get("status") == "done":
+                fields = entry.get("fields") or {}
+                cache_entry = {
+                    "ticket": "closed",
+                    "name": fields.get("name", ""),
+                    "website": fields.get("website", ""),
+                    "fy": fields.get("founded_year", ""),
+                    "location": fields.get("headquarters", ""),
+                    "countryCode": fields.get("country_code", ""),
+                    "logo": fields.get("logo", ""),
+                }
+                self._mem_cache[li_k] = cache_entry
+                if not fut.done():
+                    fut.set_result(cache_entry)
+            else:
+                if not fut.done():
+                    fut.set_result(None)
+
+    async def validate_and_enrich(
+        self, session: Optional[aiohttp.ClientSession], domain: str, linkedin_url: str
+    ) -> Tuple[str, Dict[str, str]]:
+        dom = _norm_domain(domain)
+        li_raw = str(linkedin_url or "").strip()
+        li_k = _norm_linkedin_key(li_raw)
+        if not dom or not li_k or "linkedin.com/company/" not in li_k or not self.api_url:
+            return "SKIPPED", {}
+
+        cached = self._mem_cache.get(li_k)
+        if isinstance(cached, dict):
+            matched, rw_fields = _extract_rw_fields(dom, cached)
+            return ("MATCH", rw_fields) if matched else ("MISMATCH", {})
+
+        async with self._get_lock():
+            if session is not None:
+                self._session = session
+            existing = self._pending.get(li_k)
+            if existing is not None:
+                fut = existing[2]
+            else:
+                loop = asyncio.get_running_loop()
+                fut = loop.create_future()
+                self._pending[li_k] = (dom, li_raw, fut)
+                if len(self._pending) >= self.max_batch_size:
+                    if self._flush_task and not self._flush_task.done():
+                        self._flush_task.cancel()
+                    self._flush_task = asyncio.create_task(self._flush_batch(0.0))
+                elif self._flush_task is None or self._flush_task.done():
+                    self._flush_task = asyncio.create_task(self._flush_batch(self.batch_window_sec))
+
+        entry = await asyncio.shield(fut)
+        if isinstance(entry, dict):
+            matched, rw_fields = _extract_rw_fields(dom, entry)
+            return ("MATCH", rw_fields) if matched else ("MISMATCH", {})
+        return "SKIPPED", {}
+
+    async def stop(self) -> None:
+        self._stopped = True
+        if self._flush_task and not self._flush_task.done():
+            self._flush_task.cancel()
+            try:
+                await self._flush_task
+            except asyncio.CancelledError:
+                pass
+            self._flush_task = None
+
+
+_CPT_RAILWAY_API_BATCHERS: Dict[Tuple[int, str], CptRailwayApiBatcher] = {}
+
+
+def _get_cpt_railway_api_batcher() -> Optional[CptRailwayApiBatcher]:
+    api_url = os.getenv("RAILWAY_API_URL", "").strip().rstrip("/")
+    if not api_url:
+        return None
+    loop_id = id(asyncio.get_running_loop())
+    key = (loop_id, api_url)
+    batcher = _CPT_RAILWAY_API_BATCHERS.get(key)
+    if batcher is None:
+        batcher = CptRailwayApiBatcher(api_url=api_url)
+        _CPT_RAILWAY_API_BATCHERS[key] = batcher
+    return batcher
+
+
 async def _validate_and_enrich_linkedin_via_railway(
     session: Optional[aiohttp.ClientSession],
     domain: str,
     linkedin_url: str,
 ) -> Tuple[str, Dict[str, str]]:
     """
-    Validate a LinkedIn company URL against local SQLite/rw_cache first, then live Railway
-    Google Sheet (`DataBase`, unlimited wait until `Ticket == 'closed'`, reopening `http_429`).
-    Returns `("MATCH", fields)`, `("MISMATCH", {})`, or `("SKIPPED", {})`.
+    Validate a LinkedIn company URL against local SQLite/rw_cache first, then via the
+    direct Railway FastAPI batch service (`RAILWAY_API_URL`) if configured, else the shared
+    batched Railway Sheet coordinator (1 batched append_rows/10s + 1 shared sheet read every 2min).
     """
     dom = _norm_domain(domain)
     li_raw = str(linkedin_url or "").strip()
@@ -1547,7 +2026,19 @@ async def _validate_and_enrich_linkedin_via_railway(
     if sql_matched is True:
         return "MATCH", sql_fields
 
-    # 3. Live Railway Google Sheet (runs when session is real aiohttp.ClientSession or Railway loader is patched)
+    # 3a. Direct Sheetless Railway HTTP Batch API (if configured in .env)
+    api_batcher = _get_cpt_railway_api_batcher()
+    if api_batcher is not None and _open_railway_worksheet is _default_open_railway_worksheet:
+        try:
+            st, rw_f = await api_batcher.validate_and_enrich(session, dom, li_raw)
+            if st in ("MATCH", "MISMATCH"):
+                return st, rw_f
+        except asyncio.CancelledError:
+            raise
+        except Exception as api_err:
+            logger.debug(f"Railway HTTP API batch error for {dom}: {api_err}")
+
+    # 3b. Live Railway Google Sheet fallback via batched coordinator
     can_use_live = (
         _open_railway_worksheet is not _default_open_railway_worksheet
         or isinstance(session, aiohttp.ClientSession)
@@ -1558,134 +2049,8 @@ async def _validate_and_enrich_linkedin_via_railway(
         return "SKIPPED", {}
 
     try:
-        ws = await _open_railway_worksheet()
-    except Exception as exc:
-        logger.warning(f"Railway worksheet open error for {dom}: {exc}")
-        ws = None
-    if ws is None:
-        return "SKIPPED", {}
-
-    write_lock, read_lock, _ = _get_railway_locks()
-    poll_interval = float(globals().get("_RAILWAY_POLL_INTERVAL_SEC", 10.0))
-
-    async def _get_snapshot_rows(force: bool = False) -> List[List[Any]]:
-        async with read_lock:
-            now = time.monotonic()
-            ttl = max(poll_interval * 6.0, 60.0) if poll_interval > 0 else 0.0
-            if not force and _RAILWAY_SNAPSHOT.get("rows") and ttl > 0 and (now - _RAILWAY_SNAPSHOT.get("ts", 0.0)) < ttl:
-                return _RAILWAY_SNAPSHOT["rows"]
-            rows_all = await _rw_get_values(ws, "A:T")
-            _RAILWAY_SNAPSHOT["ts"] = time.monotonic()
-            _RAILWAY_SNAPSHOT["rows"] = rows_all or []
-            return _RAILWAY_SNAPSHOT["rows"]
-
-    row_num: Optional[int] = _RAILWAY_SUBMITTED.get(li_k)
-    existing_parsed: Optional[Dict[str, Any]] = None
-
-    try:
-        rows = await _get_snapshot_rows()
-        for r_idx, r_val in enumerate(rows[1:], start=2):
-            if len(r_val) > 1 and _norm_linkedin_key(r_val[1]) == li_k:
-                row_num = r_idx
-                existing_parsed = _parse_railway_sheet_row(r_val)
-                break
-
-        if existing_parsed and existing_parsed["ticket"] == "closed" and not existing_parsed["is_429"]:
-            cache_entry = {
-                "ticket": "closed",
-                "name": existing_parsed["company_name"],
-                "website": existing_parsed["website"],
-                "fy": existing_parsed["fy"],
-                "location": existing_parsed["location"],
-                "countryCode": existing_parsed["countryCode"],
-                "logo": existing_parsed["logo"],
-            }
-            await _save_rw_cache_entry(li_raw, cache_entry)
-            matched, rw_fields = _extract_rw_fields(dom, cache_entry)
-            return ("MATCH", rw_fields) if matched else ("MISMATCH", {})
-
-        if row_num is None:
-            async with write_lock:
-                # Re-check after acquiring write lock in case a sibling coroutine just submitted this li_k
-                if li_k in _RAILWAY_SUBMITTED:
-                    row_num = _RAILWAY_SUBMITTED[li_k]
-                else:
-                    res = await ws.append_row([dom, li_raw, "open"], value_input_option="RAW")
-                    upd_range = str(((res or {}).get("updates") or {}).get("updatedRange") or "")
-                    m_r = re.search(r"![A-Z]+(\d+)", upd_range)
-                    if m_r:
-                        row_num = int(m_r.group(1))
-                    else:
-                        fresh = await _get_snapshot_rows(force=True)
-                        for r_idx in range(len(fresh), 1, -1):
-                            rv = fresh[r_idx - 1]
-                            if len(rv) > 1 and _norm_linkedin_key(rv[1]) == li_k:
-                                row_num = r_idx
-                                break
-                    if row_num is not None:
-                        _RAILWAY_SUBMITTED[li_k] = row_num
-                        _RAILWAY_SNAPSHOT["ts"] = 0.0
-
-        if row_num is None:
-            return "SKIPPED", {}
-
-        reopen_attempts = 0
-        max_429_retries = 3
-        while not _is_stop_requested():
-            if poll_interval > 0:
-                await asyncio.sleep(poll_interval)
-            try:
-                slice_rows = await _rw_get_values(ws, f"A{row_num}:T{row_num}")
-                row_data = slice_rows[0] if (slice_rows and len(slice_rows) > 0 and isinstance(slice_rows[0], list)) else []
-                if len(slice_rows) >= row_num and row_data and _norm_linkedin_key(row_data[1] if len(row_data) > 1 else "") != li_k:
-                    # Fallback if mocked ws.get_values() returned full sheet regardless of range argument
-                    row_data = slice_rows[row_num - 1]
-            except asyncio.CancelledError:
-                raise
-            except Exception as poll_err:
-                logger.debug(f"Railway poll error for {dom} row {row_num}: {poll_err}")
-                continue
-
-            if not row_data:
-                continue
-            parsed = _parse_railway_sheet_row(row_data)
-            if parsed["ticket"] != "closed":
-                continue
-
-            if parsed["is_429"] and reopen_attempts < max_429_retries:
-                reopen_attempts += 1
-                logger.info(f"Railway {dom} row {row_num} hit http_429; reopening (attempt {reopen_attempts}/{max_429_retries})")
-                reopen_reqs = [{"range": f"C{row_num}:D{row_num}", "values": [["open", ""]]}]
-                err_c = parsed.get("error_col")
-                if err_c and err_c > 4:
-                    col_l = _col_num_to_a1(err_c)
-                    reopen_reqs.append({"range": f"{col_l}{row_num}:{col_l}{row_num}", "values": [[""]]})
-                try:
-                    await ws.batch_update(reopen_reqs, value_input_option="RAW")
-                except Exception as re_err:
-                    logger.warning(f"Railway reopen error for {dom} row {row_num}: {re_err}")
-                continue
-
-            if parsed["is_429"]:
-                logger.warning(f"Railway {dom} row {row_num} exhausted http_429 retries; treating LinkedIn as unverified.")
-                return "MISMATCH", {}
-
-            cache_entry = {
-                "ticket": "closed",
-                "name": parsed["company_name"],
-                "website": parsed["website"],
-                "fy": parsed["fy"],
-                "location": parsed["location"],
-                "countryCode": parsed["countryCode"],
-                "logo": parsed["logo"],
-            }
-            await _save_rw_cache_entry(li_raw, cache_entry)
-            matched, rw_fields = _extract_rw_fields(dom, cache_entry)
-            if matched:
-                logger.info(f"Railway verified LinkedIn {li_raw} for {dom} (website={parsed['website']!r}).")
-                return "MATCH", rw_fields
-            logger.info(f"Railway rejected LinkedIn {li_raw} for {dom} (website={parsed['website']!r} mismatch/blank).")
-            return "MISMATCH", {}
+        coord = _get_cpt_railway_coordinator()
+        return await coord.validate_and_enrich(dom, li_raw)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -1747,20 +2112,18 @@ async def validate_and_enrich_cdp_row(
     return st, out
 
 
-def compute_cdp_needs_manual(cdp_data: Dict[str, Any], min_secondary: int = 2) -> bool:
+def compute_cdp_needs_manual(cdp_data: Dict[str, Any]) -> bool:
     """
-    Company Data Points curation gate:
-      Requires manual work if Company Name is missing OR fewer than `min_secondary`
-      of (FY, Address, LinkedIn) are present.
-      Default `min_secondary=2` for automated cases; `min_secondary=1` for manual IE cases.
+    Company Data Points manual curation gate:
+      Requires manual work if Company Name is missing OR >=2 of (FY, Address, LinkedIn) are missing.
     """
     name_ok = bool(str((cdp_data or {}).get("company_name") or "").strip())
     if not name_ok:
         return True
-    present_core = sum(
-        1 for k in ("fy", "address", "linkedin") if bool(str((cdp_data or {}).get(k) or "").strip())
+    missing_core = sum(
+        1 for k in ("fy", "address", "linkedin") if not str((cdp_data or {}).get(k) or "").strip()
     )
-    return present_core < min_secondary
+    return missing_core >= 2
 
 
 async def extract_company_data_points(
@@ -1871,16 +2234,17 @@ async def extract_company_data_points(
         if cand_li and not _is_known_mismatched_li(cand_li):
             result["linkedin"] = cand_li
 
-    # 5. Hydrate from untouched `raw_html` first, else `tc_content.db` (`html` / `md`) + `cleaned_text`
-    effective_html = str(raw_html or "")
+    # 5. Hydrate from untouched `raw_html` (capped at MAX_CDP_HTML_CHARS to bound RAM) + run HTML parser off the event loop
+    effective_html = str(raw_html or "")[:MAX_CDP_HTML_CHARS]
     effective_text = str(cleaned_text or "")
     if not effective_html:
         db_html, db_md = _lookup_tc_content_db(dom)
-        effective_html = db_html or ""
+        effective_html = str(db_html or "")[:MAX_CDP_HTML_CHARS]
         if not effective_text and db_md:
             effective_text = db_md
 
-    html_meta = extract_html_contacts_and_meta(
+    html_meta = await asyncio.to_thread(
+        extract_html_contacts_and_meta,
         raw_html=effective_html,
         cleaned_text=effective_text,
         domain=dom,
@@ -1901,59 +2265,44 @@ async def extract_company_data_points(
         if sub_text:
             effective_text = f"{effective_text}\n\n{sub_text}".strip() if effective_text else sub_text
 
-    # 6. Live `/api/4.0/socialmediainternal` if core fields remain incomplete
+    # 6. Live `/api/4.0/socialmediainternal` & CompanyEnrich in parallel when core fields remain incomplete
     if session is not None and any(not result[k] for k in ("company_name", "fy", "address", "linkedin", "logo")):
-        smcp_live = await _lookup_tracxn_smcp_api(session, dom, tr_client=tr_client)
-        _merge_external(smcp_live)
+        smcp_live, ce_live = await asyncio.gather(
+            _lookup_tracxn_smcp_api(session, dom, tr_client=tr_client),
+            _lookup_companyenrich(session, dom),
+            return_exceptions=True,
+        )
+        if isinstance(smcp_live, dict):
+            _merge_external(smcp_live)
+        if isinstance(ce_live, dict):
+            _merge_external(ce_live)
 
-    # 7. Validate LinkedIn via `rw_cache.json` / `smcp_lookup.sqlite3` / Railway Sheet; overwrite website fields on match
+    # Prepare compact LLM context first & release 250KB HTML before Railway/Serper async waits
+    html_excerpt_for_llm = effective_html[:3500]
+    llm_input = effective_text[:6000] if effective_text else ""
+    if not llm_input and effective_html:
+        def _strip_html_txt(h: str) -> str:
+            try:
+                return BeautifulSoup(h[:120_000], "html.parser").get_text(" ", strip=True)[:6000]
+            except Exception:
+                return ""
+        llm_input = await asyncio.to_thread(_strip_html_txt, effective_html)
+    effective_html = ""
+
+    # 7. Validate LinkedIn via `rw_cache.json` / `smcp_lookup.sqlite3` / batched Railway Sheet
     await _run_linkedin_validation_pass()
 
-    # 8. Optional Serper search for missing/rejected LinkedIn
-    if not result["linkedin"] and session is not None:
+    # 8. Optional Serper search for missing/rejected LinkedIn (skip if already meeting minimum publish bar)
+    already_publishable = bool(
+        result.get("company_name") and (result.get("fy") or result.get("address"))
+    )
+    if not result["linkedin"] and not already_publishable and session is not None:
         serper_li = await _lookup_serper_linkedin(session, dom, result["company_name"])
         if serper_li and not _is_known_mismatched_li(serper_li):
             result["linkedin"] = serper_li
+            await _run_linkedin_validation_pass()
 
-    # 9. Optional CompanyEnrich live API
-    if any(not result[k] for k in ("company_name", "fy", "address", "linkedin", "logo")):
-        ce_live = await _lookup_companyenrich(session, dom)
-        _merge_external(ce_live)
-
-    # 10. Dedicated NVIDIA NIM (NVIDIA_KEY_1..27) LLM fallback on remaining empty fields
-    missing = [k for k, v in result.items() if not v]
-    llm_input = effective_text or ""
-    if not llm_input and effective_html:
-        try:
-            llm_input = BeautifulSoup(effective_html, "html.parser").get_text(" ", strip=True)
-        except Exception:
-            llm_input = ""
-    if missing and llm_input and len(llm_input.strip()) >= 50 and session is not None:
-        prompt = (
-            f"Extract the following Company Data Points for domain `{dom}` ONLY if explicitly present in the website text below.\n"
-            f"Missing fields requested: {', '.join(missing)}.\n"
-            "Rules:\n"
-            "- company_name: Primary brand name. No legal suffixes. English. Title Case. 1-4 words.\n"
-            "- fy: 4-digit founding year (1700..current year). Look for 'founded in', 'established', 'since'. Ignore copyright years.\n"
-            f"- address: {_LOCATION_FORMAT_RULES}\n"
-            "Return strict JSON object with keys from the requested fields (values strings, empty string \"\" if not found).\n"
-            f"Text:\n{llm_input[:6000]}"
-        )
-        llm_raw = await _call_dedicated_nvidia_nim(session, prompt, max_tokens=512)
-        if llm_raw:
-            try:
-                m_json = re.search(r"\{.*\}", llm_raw, re.DOTALL)
-                if m_json:
-                    parsed = json.loads(m_json.group(0))
-                    if isinstance(parsed, dict):
-                        _merge_cdp(result, parsed)
-            except Exception:
-                pass
-
-    # 10b. Validate any newly discovered LinkedIn URL (from Serper / CompanyEnrich / NIM)
-    await _run_linkedin_validation_pass()
-
-    # Final normalization & quality gates (ported from cpt_pipeline_new + Logo/Phone rules)
+    # Final normalization & quality gates BEFORE single combined Extract+QA LLM call
     if result["company_name"]:
         cleaned_cn = rule_clean_company_name(result["company_name"], dom)
         result["company_name"] = cleaned_cn if (cleaned_cn and not _is_garbage_title(cleaned_cn)) else ""
@@ -1966,17 +2315,17 @@ async def extract_company_data_points(
     if result["phone"]:
         result["phone"] = normalize_phone_e164(result["phone"], domain=dom, address=result["address"])
 
-    # 11. Strict LLM Verification & Format Enforcement Gate (NVIDIA_KEY_1..27)
-    has_scraped_context = bool((llm_input and len(llm_input.strip()) >= 50) or (effective_html and len(effective_html.strip()) >= 50))
+    # 9. Single Combined Extract + Strict QA Verification Gate (50% fewer CDP NIM calls)
+    has_scraped_context = bool((llm_input and len(llm_input.strip()) >= 50) or (html_excerpt_for_llm and len(html_excerpt_for_llm.strip()) >= 50))
     nim_qa_ran = False
-    if session is not None and any(result.values()) and has_scraped_context:
+    if session is not None and has_scraped_context:
         nim_qa_ran = True
         result = await _verify_and_correct_cdp_with_nim(
             session,
             dom,
             result,
             llm_input,
-            raw_html=effective_html,
+            raw_html=html_excerpt_for_llm,
         )
 
     # Preserve LinkedIn/DB-verified fields against NIM QA clearing (while keeping NIM's clean address if non-empty)
@@ -2024,10 +2373,10 @@ async def _verify_and_correct_cdp_with_nim(
     html_excerpt = (raw_html or "")[:3500]
     text_excerpt = (website_text or "")[:3500]
     prompt = (
-        f"You are a strict Company Data Points QA Auditor for domain `{domain}`.\n"
-        "Verify the EXTRACTED DATA below against the SCRAPED WEBSITE HTML/CONTENT and strict formatting rules.\n"
-        "If a field is correct and properly formatted, keep it. If it is wrong, belongs to a different company/CMS, "
-        "or is poorly formatted, return the corrected value. If it cannot be verified, return \"\".\n\n"
+        f"You are a strict Company Data Points Extractor & QA Auditor for domain `{domain}`.\n"
+        "For EVERY key: verify any non-empty value in EXTRACTED DATA against the SCRAPED WEBSITE HTML/CONTENT and rules below; "
+        "and for any empty (\"\") key, extract the value ONLY if explicitly present in the website content.\n"
+        "If a field is verified/extracted and properly formatted, return it. If it belongs to another company/CMS or cannot be verified, return \"\".\n\n"
         "STRICT RULES:\n"
         "1. company_name: Primary brand name ONLY. English, Title Case, 1-4 words. NO legal suffixes (Inc, Ltd, LLC, Pvt Ltd, GmbH, Corp), NO taglines, NO CMS names (WordPress, Wix, Shopify).\n"
         "2. fy: 4-digit founding year (1700..current year). NEVER a copyright year or future year.\n"
@@ -2328,10 +2677,10 @@ def _format_tracxn_phone_list(raw_phone: str) -> List[Dict[str, str]]:
         if "-" in t or " " in t:
             pieces = re.split(r"[\-\s]+", t, maxsplit=1)
             if len(pieces) == 2 and pieces[0].strip():
-                cc_digits = re.sub(r"\D", "", pieces[0])
+                cc = "+" + pieces[0].strip().lstrip("+")
                 num = re.sub(r"\D", "", pieces[1])
-                if 1 <= len(cc_digits) <= 4 and len(num) >= 6:
-                    out.append({"countryCode": f"+{cc_digits}", "number": num})
+                if num:
+                    out.append({"countryCode": cc, "number": num})
                     continue
         digits = re.sub(r"\D", "", t)
         if len(digits) < 7:
@@ -2343,7 +2692,8 @@ def _format_tracxn_phone_list(raw_phone: str) -> List[Dict[str, str]]:
                 break
         if matched_cc:
             out.append({"countryCode": f"+{matched_cc}", "number": digits[len(matched_cc):]})
-        # Skip phone numbers without a valid country code (Tracxn rejects bare '+')
+        else:
+            out.append({"countryCode": "+", "number": digits})
     return out
 
 
@@ -2412,10 +2762,20 @@ _S3_COMPLETE_URL = "https://platform.tracxn.com/fm/upload/multi-part/complete"
 
 
 def _get_tracxn_write_tokens(preferred: str = "") -> List[str]:
-    """Collect configured Tracxn tokens for S3/CPT write retries without hardcoding secrets."""
+    """Collect sheet-assigned Tracxn tokens for S3/CPT write retries without cross-sheet collision."""
+    from common.key_manager import get_active_sheet_num, get_sheet_tracxn_tokens
     raw_pool = []
     if preferred:
         raw_pool.append(preferred)
+    active_s = get_active_sheet_num()
+    if active_s is not None:
+        raw_pool.extend(get_sheet_tracxn_tokens(active_s, include_idle_sibling=True))
+        for env_name in ("CPT_WRITE_TOKEN", "TRACXN_WRITE_TOKEN"):
+            v = os.getenv(env_name, "").strip()
+            if v:
+                raw_pool.append(v)
+        return list(dict.fromkeys(raw_pool))
+
     for env_name in ("CPT_WRITE_TOKEN", "TRACXN_WRITE_TOKEN", "TRACXN_API_TOKEN"):
         v = os.getenv(env_name, "").strip()
         if v:
@@ -2441,7 +2801,7 @@ async def _upload_logo_to_tracxn_s3(
     if session is None or not logo_url:
         return ""
     low = logo_url.lower()
-    if "tracxn-data-image/logo/company/" in low or "tracxn.com/" in low:
+    if "amazonaws.com" in low or "tracxn.com" in low or "cloudfront.net" in low:
         return logo_url
 
     tokens = _get_tracxn_write_tokens(token)
@@ -2750,7 +3110,7 @@ async def execute_cpt_write_api(
     elif clean_req_tags and (dry_run or session is None):
         hm["keywords"] = {"value": {"HASHTAGS": clean_req_tags}}
 
-    if current_status == "PUBLISHED" and not is_virtual_domain:
+    if current_status == "PUBLISHED" and publish_eligible and not is_virtual_domain:
         return {"ok": True, "status": "ALREADY_PUBLISHED", "payload": hm}
 
     logo_val = str(cdp_data.get("logo") or "").strip()
@@ -2790,15 +3150,6 @@ async def execute_cpt_write_api(
         async with session.put(WRITE_EP, json=payload_obj, headers=hdrs, timeout=aiohttp.ClientTimeout(total=30), ssl=False) as r:
             return r.status, await r.text()
 
-    def _classify_cpt_http_error(sc: int, body_txt: str) -> str:
-        low_txt = str(body_txt or "").lower()
-        if sc == 400:
-            if "marked same as" in low_txt:
-                return "SAME_AS"
-            if "founded year is after the year of oldest funding round" in low_txt or "400003000" in low_txt:
-                return "Company_FY after oldest funding"
-        return f"HTTP_{sc}"
-
     last_status = 0
     last_txt = ""
     try:
@@ -2812,19 +3163,19 @@ async def execute_cpt_write_api(
                 if publish_eligible:
                     await _write_curation_date(session, domain_profile_id, tok)
                 return {"ok": True, "status": "PUBLISHED" if publish_eligible else "UPDATED", "payload": hm}
-            # Fallback: if Tracxn rejects companyLogo ("Crawled url" or "Folder path is invalid"), retry without companyLogo
-            if status_code == 400 and "companyLogo" in hm and ("Crawled url" in txt or "Folder path is invalid for companyLogo" in txt):
+            # Fallback: if Tracxn rejects companyLogo ("Crawled url does not exists"), retry without companyLogo
+            if status_code == 400 and "companyLogo" in hm and "Crawled url" in txt:
                 hm_retry = {k: v for k, v in hm.items() if k != "companyLogo"}
                 status2, txt2 = await _put_profile(hm_retry, tok)
                 if status2 == 200 or "Successfully updated" in txt2 or "Successfully created" in txt2:
                     if publish_eligible:
                         await _write_curation_date(session, domain_profile_id, tok)
                     return {"ok": True, "status": "PUBLISHED" if publish_eligible else "UPDATED", "payload": hm_retry}
-                return {"ok": False, "status": _classify_cpt_http_error(status2, txt2), "error": txt2[:200], "payload": hm_retry}
-            return {"ok": False, "status": _classify_cpt_http_error(status_code, txt), "error": txt[:200], "payload": hm}
+                return {"ok": False, "status": f"HTTP_{status2}", "error": txt2[:200], "payload": hm_retry}
+            return {"ok": False, "status": f"HTTP_{status_code}", "error": txt[:200], "payload": hm}
         return {
             "ok": False,
-            "status": _classify_cpt_http_error(last_status, last_txt) if last_status else "MISSING_TOKEN",
+            "status": f"HTTP_{last_status}" if last_status else "MISSING_TOKEN",
             "error": last_txt[:200],
             "payload": hm,
         }
