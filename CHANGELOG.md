@@ -1,6 +1,20 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-18] Fix Mixed-Width Sheet Batch Grouping (`E:N` vs `E:AL`), Jagged Range Guard & Circuit Breaker Backlog Column Helper
+Files changed:
+- `common/pipeline_engine.py`
+- `common/gsheet_circuit_breaker.py`
+- `Temp_Test/test_ie_router_escalations.py`
+Reason:
+1. Fixed live `APIError: [400]: Requested writing within range [Console!E...:N...], but tried writing to column [O]` in `sheet_writer_worker` by extracting `group_sheet_write_batches()` to group queued updates by `(start_col, row_width)` (separating 10-col `E:N` Stage 1 slices from 34-col `E:AL` Stage 2/Failed slices) and adding single-row fallback isolation after failed 5-row sub-chunks.
+2. Hardened `write_sheet_data()` to compute `max_width = max(len(r) for r in cleaned_data)` and pad shorter rows before computing the A1 `cell_range`.
+3. Replaced the missing `from common.dashboard_metrics import col_to_letter` import in `common/gsheet_circuit_breaker.py` (`flush_pending_backlog_to_sheet()`) with `from openpyxl.utils import get_column_letter`.
+Related tests:
+- `python3 -m py_compile common/*.py Sheet1/*.py` (all passed)
+- AST internal-import audit across `common/*.py` and `Sheet1/*.py` (0 unguarded missing imports)
+- `python3 -m unittest` across `test_ie_router_escalations.py`, `test_domain_creator.py`, `test_feed_retry_and_cleanup.py`, `test_ie_cell_fill_marker.py`, `test_race_hardening.py`, and 5 `TestSequentialAndStatusFlows` SS/feed/snooze tests in `test_escalated_reject_seq_and_ss_gate.py` (43 passed, 0 failed)
+
 ## [2026-12-18] Exempt `.vdtrxn` from `tdpId` Gate in SS Handoff (Requiring SD/LD/Feed & Discovery Movements)
 Files changed:
 - `common/ss_handoff.py`

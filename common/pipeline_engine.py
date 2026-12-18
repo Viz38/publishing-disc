@@ -1256,6 +1256,55 @@ def _format_sheet_cell(val: Any) -> Any:
     return val
 
 
+def _sanitize_sheet_cell_value(v: Any) -> Any:
+    """Truncate overly long strings so a single cell never violates Google Sheets' 50k char limit."""
+    if isinstance(v, str) and len(v) > 49000:
+        return v[:49000]
+    return v
+
+
+def group_sheet_write_batches(
+    buf: Iterable[Tuple[int, int, Any]],
+    *,
+    sanitize_fn: Any = None,
+    max_group_rows: int = 1000,
+) -> List[Tuple[int, int, List[List[Any]]]]:
+    """
+    Deduplicate queued sheet updates and group contiguous rows by `(start_col, row_width)`.
+    Separating different slice widths (e.g. 10-col E:N vs 34-col E:AL under start_col=5)
+    prevents Google Sheets 400 range mismatches when Stage 1 and Stage 2 flush together.
+    """
+    sfn = sanitize_fn or _sanitize_sheet_cell_value
+    deduped: Dict[Tuple[int, int], Any] = {}
+    for r_num, c_num, val in buf or ():
+        deduped[(int(r_num), int(c_num))] = val
+
+    by_bucket: Dict[Tuple[int, int], List[Tuple[int, List[Any]]]] = {}
+    for (r_num, c_num), val in deduped.items():
+        if isinstance(val, list):
+            row_vals = [sfn(x) for x in val]
+        else:
+            row_vals = [sfn(val)]
+        by_bucket.setdefault((c_num, len(row_vals)), []).append((r_num, row_vals))
+
+    batches: List[Tuple[int, int, List[List[Any]]]] = []
+    for (c_num, _width), items in by_bucket.items():
+        items.sort(key=lambda x: x[0])
+        curr_start = items[0][0]
+        curr_rows: List[List[Any]] = [items[0][1]]
+        prev_r = items[0][0]
+        for r_num, row_vals in items[1:]:
+            if r_num == prev_r + 1 and len(curr_rows) < max_group_rows:
+                curr_rows.append(row_vals)
+            else:
+                batches.append((curr_start, c_num, curr_rows))
+                curr_start = r_num
+                curr_rows = [row_vals]
+            prev_r = r_num
+        batches.append((curr_start, c_num, curr_rows))
+    return batches
+
+
 async def write_sheet_data(
     client,
     SHEET_ID,
@@ -1276,14 +1325,17 @@ async def write_sheet_data(
         return
 
     cleaned_data = [[_format_sheet_cell(val) for val in row] for row in data]
+    max_width = max(len(r) for r in cleaned_data)
+    if any(len(r) != max_width for r in cleaned_data):
+        cleaned_data = [r + [""] * (max_width - len(r)) for r in cleaned_data]
     data = cleaned_data
 
     worksheet, cache_key = await _open_worksheet_with_failover(str(SHEET_ID), str(sheet_name))
+    al_end = start_row + len(data) - 1
     if int(start_col) == 5 and any(
         len(r) >= 34 and str(r[33] or "").strip().lower() == "yes" for r in data
     ):
         try:
-            al_end = start_row + len(data) - 1
             al_rows = await worksheet.get_values(f"AL{start_row}:AL{al_end}")
             live_al = [r[0] if r else "" for r in (al_rows or [])]
             data = preserve_assigned_manual_work_in_batch(data, live_al, start_col=int(start_col))
@@ -1291,7 +1343,7 @@ async def write_sheet_data(
             logging.debug(f"Live Col AL preservation check skipped ({start_row}:{al_end}): {al_err}")
     cell_range = (
         f"{get_column_letter(start_col)}{start_row}:"
-        f"{get_column_letter(start_col + len(data[0]) - 1)}{start_row + len(data) - 1}"
+        f"{get_column_letter(start_col + max_width - 1)}{al_end}"
     )
 
     if len(data) == 1 and buffer_writes:
@@ -6789,11 +6841,6 @@ async def Integrated_Extract_domains(
     FLUSH_FILE = os.path.join(os.path.dirname(__file__), ".flush_requested")
     async with aiohttp.ClientSession(headers=mainheaders, connector=connector) as session:
         # Background non-blocking Google Sheets writer
-        def _sanitize_val(v):
-            if isinstance(v, str) and len(v) > 49000:
-                return v[:49000]
-            return v
-
         def _apply_buf_to_pf_data(buf_items):
             for r_num, c_num, val in buf_items:
                 idx = r_num - start_row_num
@@ -6805,7 +6852,7 @@ async def Integrated_Extract_domains(
                     if len(row_ref) < needed_len:
                         row_ref.extend([""] * (needed_len - len(row_ref)))
                     for offset, cell_val in enumerate(vals_list):
-                        row_ref[c_idx + offset] = _sanitize_val(cell_val)
+                        row_ref[c_idx + offset] = _sanitize_sheet_cell_value(cell_val)
 
         async def _flush_sheet_buffer(buf):
             if not buf:
@@ -6822,59 +6869,46 @@ async def Integrated_Extract_domains(
                     persist_local_sheet_csv(_SHEET_DIR, pf_data)
                 return
 
-            # Deduplicate buffer keeping latest update per (row_number, col_number)
-            deduped = {}
-            for r_num, c_num, val in buf:
-                deduped[(r_num, c_num)] = val
+            batches = group_sheet_write_batches(buf, sanitize_fn=_sanitize_sheet_cell_value, max_group_rows=1000)
 
-            by_col = {}
-            for (r_num, c_num), val in deduped.items():
-                sanitized_val = [_sanitize_val(x) for x in val] if isinstance(val, list) else _sanitize_val(val)
-                by_col.setdefault(c_num, []).append((r_num, sanitized_val))
+            def _record_failed_rows(rows_list, s_r: int, col_n: int) -> None:
+                for off, row_vals in enumerate(rows_list):
+                    GSHEET_CIRCUIT_BREAKER.record_pending_sync(PENDING_SYNC_FILE, "unknown", s_r + off, col_n, row_vals)
+                if _SHEET_DIR and pf_data:
+                    persist_local_sheet_csv(_SHEET_DIR, pf_data)
 
-            for c_num, items in by_col.items():
-                items.sort(key=lambda x: x[0])
-                groups = []
-                curr_grp = [items[0]]
-                for it in items[1:]:
-                    if it[0] == curr_grp[-1][0] + 1 and len(curr_grp) < 1000:
-                        curr_grp.append(it)
-                    else:
-                        groups.append(curr_grp)
-                        curr_grp = [it]
-                groups.append(curr_grp)
+            for start_r, c_num, chunk_rows in batches:
+                try:
+                    await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, chunk_rows, start_r, c_num)
+                    await asyncio.sleep(0.05)
+                except Exception as ex:
+                    if GSHEET_CIRCUIT_BREAKER.handle_error(ex):
+                        _record_failed_rows(chunk_rows, start_r, c_num)
+                        return
 
-                for grp in groups:
-                    start_r = grp[0][0]
-                    chunk_rows = [x[1] for x in grp]
-                    try:
-                        await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, chunk_rows, start_r, c_num)
-                        await asyncio.sleep(0.05)
-                    except Exception as ex:
-                        if GSHEET_CIRCUIT_BREAKER.handle_error(ex):
-                            for r_num, val in grp:
-                                GSHEET_CIRCUIT_BREAKER.record_pending_sync(PENDING_SYNC_FILE, "unknown", r_num, c_num, val)
-                            if _SHEET_DIR and pf_data:
-                                persist_local_sheet_csv(_SHEET_DIR, pf_data)
-                            return
-
-                        logging.warning(f"Batch write failed for rows {start_r}-{start_r + len(chunk_rows)-1} col {c_num}: {ex}. Trying chunked fallback (5 rows)...")
-                        # Chunked fallback in batches of 5 to isolate rogue rows (inspired by publishing-sr)
-                        chunk_size = 5
-                        for ci in range(0, len(chunk_rows), chunk_size):
-                            sub_rows = chunk_rows[ci : ci + chunk_size]
-                            sub_start = start_r + ci
-                            try:
-                                await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, sub_rows, sub_start, c_num)
-                                await asyncio.sleep(0.05)
-                            except Exception as sub_ex:
-                                if GSHEET_CIRCUIT_BREAKER.handle_error(sub_ex):
-                                    for r_num, val in grp:
-                                        GSHEET_CIRCUIT_BREAKER.record_pending_sync(PENDING_SYNC_FILE, "unknown", r_num, c_num, val)
-                                    if _SHEET_DIR and pf_data:
-                                        persist_local_sheet_csv(_SHEET_DIR, pf_data)
-                                    break
-                                logging.error(f"Chunked fallback failed for rows {sub_start}-{sub_start + len(sub_rows)-1} col {c_num}: {sub_ex}")
+                    logging.warning(f"Batch write failed for rows {start_r}-{start_r + len(chunk_rows)-1} col {c_num}: {ex}. Trying chunked fallback (5 rows)...")
+                    chunk_size = 5
+                    for ci in range(0, len(chunk_rows), chunk_size):
+                        sub_rows = chunk_rows[ci : ci + chunk_size]
+                        sub_start = start_r + ci
+                        try:
+                            await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, sub_rows, sub_start, c_num)
+                            await asyncio.sleep(0.05)
+                        except Exception as sub_ex:
+                            if GSHEET_CIRCUIT_BREAKER.handle_error(sub_ex):
+                                _record_failed_rows(chunk_rows[ci:], sub_start, c_num)
+                                return
+                            # Isolate individual rows inside failed 5-row chunk so neighbors still persist
+                            for r_off, single_row in enumerate(sub_rows):
+                                row_idx_1b = sub_start + r_off
+                                try:
+                                    await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [single_row], row_idx_1b, c_num, buffer_writes=False)
+                                    await asyncio.sleep(0.05)
+                                except Exception as row_ex:
+                                    if GSHEET_CIRCUIT_BREAKER.handle_error(row_ex):
+                                        _record_failed_rows(sub_rows[r_off:], row_idx_1b, c_num)
+                                        return
+                                    logging.error(f"Single-row write failed for row {row_idx_1b} col {c_num}: {row_ex}")
 
         async def sheet_writer_worker():
             buffer = []

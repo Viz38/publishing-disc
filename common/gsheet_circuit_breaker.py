@@ -98,7 +98,7 @@ def flush_pending_backlog_to_sheet(sheet_dir: str, sheet_id: str, sheet_name: st
 
     try:
         from common.pipeline_engine import get_service_account_credentials
-        from common.dashboard_metrics import col_to_letter
+        from openpyxl.utils import get_column_letter
         import googleapiclient.discovery
         creds = get_service_account_credentials(["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"])
         service = googleapiclient.discovery.build("sheets", "v4", credentials=creds, cache_discovery=False)
@@ -121,8 +121,8 @@ def flush_pending_backlog_to_sheet(sheet_dir: str, sheet_id: str, sheet_name: st
                         if vals[ad_idx] and vals[ad_idx] != "Raw Data Appended - csv only":
                             vals[ad_idx] = "Raw Data Appended - csv only"
 
-                    start_letter = col_to_letter(start_col)
-                    end_letter = col_to_letter(start_col + len(vals) - 1)
+                    start_letter = get_column_letter(start_col)
+                    end_letter = get_column_letter(start_col + len(vals) - 1)
                     rng = f"{sheet_name}!{start_letter}{row_num}:{end_letter}{row_num}"
                     batch_updates.append({"range": rng, "values": [vals]})
                 except Exception:
