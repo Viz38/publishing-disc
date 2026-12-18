@@ -77,11 +77,9 @@ OP_IDX_FUNNEL_RECHECK = OP_IDX_FEED_VERIFICATION
 OP_IDX_IE_ASSIGNED = OP_IDX_CURATION_SHEET
 OP_IDX_MANUAL_STATUS = OP_IDX_MANUAL_WORK
 
-DEFAULT_SR_PROMPTS_SHEET_ID = os.getenv(
-    "CONSOLIDATED_PROMPTS_SHEET_ID",
-    os.getenv("SR_PROMPTS_SHEET_ID", "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k"),
-)
-CONSOLIDATED_PROMPTS_SHEET_ID = DEFAULT_SR_PROMPTS_SHEET_ID
+from common.sheet_registry import get_sheet_id
+
+CONFIG_SHEET_ID = get_sheet_id("CONFIG_SHEET_ID")
 
 _FALLBACK_SD_LD_PROMPT = (
     "You are a professional company profile writer for a business intelligence database.\n"
@@ -406,7 +404,7 @@ def load_consolidated_prompts(gc: Any = None, sheet_id: Optional[str] = None) ->
     if _CACHED_CONSOLIDATED_PROMPTS is not None:
         return _CACHED_CONSOLIDATED_PROMPTS
 
-    sid = sheet_id or CONSOLIDATED_PROMPTS_SHEET_ID
+    sid = (sheet_id or get_sheet_id("CONFIG_SHEET_ID") or CONFIG_SHEET_ID).strip()
     if gc is None or not sid:
         return {"discovery": {"summarization": "", "industry_prediction": "", "if_validation": "", "feed_by_industry": {}}, "sr": {}}
 

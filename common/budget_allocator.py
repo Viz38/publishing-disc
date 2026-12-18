@@ -12,25 +12,22 @@ import logging
 import os
 from typing import Dict, List, Optional, Tuple
 
+from common.sheet_registry import get_main_sheet_ids, get_sheet_id, get_sheet_int, get_sheet_str
+
 logger = logging.getLogger(__name__)
 
 
 def get_master_budget_sheet_id() -> str:
-    return os.getenv(
-        "PAYLOAD_BUDGET_SHEET_ID", "1lbxBXDeqhMzJDmJ7sDFDdKKiEz5YnH_22t21Seu3xhE"
-    ).strip()
+    return get_sheet_id("PAYLOAD_BUDGET_SHEET_ID")
 
 
 def get_master_budget_gid() -> Optional[int]:
-    raw = os.getenv("PAYLOAD_BUDGET_GID", "2007978385").strip()
-    try:
-        return int(raw) if raw else None
-    except ValueError:
-        return None
+    gid = get_sheet_int("PAYLOAD_BUDGET_GID", 0)
+    return gid if get_sheet_str("PAYLOAD_BUDGET_GID") else None
 
 
 def get_prod_budget_tab_name() -> str:
-    return os.getenv("PAYLOAD_BUDGET_TAB_NAME", "FWD").strip() or "FWD"
+    return get_sheet_str("PAYLOAD_BUDGET_TAB_NAME", "FWD")
 
 
 MASTER_BUDGET_SPREADSHEET_ID = get_master_budget_sheet_id()
@@ -38,29 +35,15 @@ PROD_BUDGET_WORKSHEET_NAME = get_prod_budget_tab_name()
 TEST_BUDGET_WORKSHEET_NAME = "Test Fleet Budget Allocation"
 MASTER_BUDGET_WORKSHEET_NAME = PROD_BUDGET_WORKSHEET_NAME
 
-# Default canonical FWD Engine 1..4 sheet IDs (overridden dynamically by SHEET1_ID..SHEET4_ID in .env)
-DEFAULT_MAIN_FLEET_SHEETS: Dict[int, str] = {
-    1: "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg",
-    2: "1PxCnjnDPBhgwSz53hs3mXMXdSkHB3LqDM_oZe00Cy00",
-    3: "1rjLjNxnwwAkU5u2pH42bCOXRN-aSoIpac7c-Ffdd2dg",
-    4: "1rAtY-yHOv2by40hHlqybf3RiMOxuizukoIpAeXyYsls",
-}
-
 
 def get_main_fleet_sheet_map() -> Dict[str, int]:
-    sheet_map: Dict[str, int] = {}
-    for num, default_id in DEFAULT_MAIN_FLEET_SHEETS.items():
-        env_id = os.getenv(f"SHEET{num}_ID", "").strip()
-        if env_id:
-            sheet_map[env_id] = num
-        sheet_map.setdefault(default_id, num)
-    return sheet_map
+    return {sid: num for num, sid in get_main_sheet_ids().items() if sid}
 
 
 MAIN_FLEET_SHEET_MAP: Dict[str, int] = get_main_fleet_sheet_map()
-TEST_FLEET_SHEET_MAP: Dict[str, int] = {
-    os.getenv("TEST_SHEET1_ID", "1XT_GlvBf2BGO4cEiskpUsK2Fzc5PzB-tcRHFMubDXbk").strip(): 1,
-}
+TEST_FLEET_SHEET_MAP: Dict[str, int] = (
+    {get_sheet_id("TEST_SHEET1_ID"): 1} if get_sheet_id("TEST_SHEET1_ID") else {}
+)
 
 
 def calculate_4way_budget(overall_budget: int) -> Tuple[int, int, int, int]:
@@ -100,7 +83,8 @@ def resolve_fleet_and_sheet(
 ) -> Tuple[str, str, int]:
     s_name_lower = (sheet_name or "").lower()
     if (
-        sheet_id in TEST_FLEET_SHEET_MAP
+        (get_sheet_id("TEST_SHEET1_ID") and sheet_id == get_sheet_id("TEST_SHEET1_ID"))
+        or sheet_id in TEST_FLEET_SHEET_MAP
         or sheet_num == 5
         or "nim" in s_name_lower
         or "test" in s_name_lower

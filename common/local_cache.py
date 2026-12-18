@@ -102,20 +102,6 @@ def safe_str(val: Any) -> str:
         return ""
     return str(val).strip()
 
-LEGACY_SHEET_IDS = {
-    "1Sil5fw0l0rc0aMoydtnn7ZHdDbY5hwl7D9rda7bETkc",
-    "1xphjNDv0hHEr8ZXv4PEVDmnEeVrsw_XAUMGaDf8ySUY",
-    "10pacDW-6EqAdWslv9DTJBrRZDsybMczwMSpmKJebWFc",
-    "14kC-RUMrpJB1Ur4CGpXMh1Te-yv7qBjsINJgM7NqySY"
-}
-
-def is_57_col_schema(row: Optional[list] = None, sheet_id: Optional[str] = None) -> bool:
-    """
-    Returns True. All active production sheets strictly follow the 57-column master schema.
-    Legacy 70/93-column schema is eliminated.
-    """
-    return True
-
 class LocalSheetCache:
     """
     Local CSV cache for Discovery Engine pipelines.

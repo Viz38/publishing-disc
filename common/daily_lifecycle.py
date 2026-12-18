@@ -302,9 +302,9 @@ async def coordinate_daily_eligible_export(
     local_gemini_ran: Optional[int] = None,
 ) -> bool:
     """
-    Coordinates consolidated 4-sheet export to Discovery Daily Processing (1DCKv...)
+    Coordinates consolidated 4-sheet export to Discovery Daily Processing (`DAILY_PROCESSING_SHEET_ID`)
     AND updates the daily summary counts (Col F Accepted + Col G Processing/Gemini) on
-    Processed Counts (1GMojL6BkqqTZv3rkcQ19b20y4JYT9gkucPRE7h6vYmo) for the completed run date.
+    Processed Counts (`PROCESSED_COUNTS_SHEET_ID`) for the completed run date.
     Sheet 1 is primary coordinator; Sheet 3 is HA fallback after 00:01:30 if B1 wasn't updated yet.
     """
     if os.getenv("DISABLE_DAILY_ELIGIBLE_EXPORT", "").strip().lower() in ("1", "true", "yes"):
@@ -471,15 +471,7 @@ def append_carryover_backlog_sync(
     )
 
 
-LEGACY_SHEET_IDS_BY_NUM: Dict[int, str] = {
-    1: "1IWXqnR52IzpFewE0QS0tlJFT65nJE_fmIoJs8ps9nZo",
-    2: "1QGraMZOJjc-EIZlt_CieOVpr1jxw6tLa_QnWgWHou5I",
-    3: "1MHdkFCsoAY0V7ix_pJ5SpWFq3EFpJEug2ntJk1FkEl8",
-    4: "1z3wH--c2qHGlNqW0e-6Mc8IVqh_kN5_fbWjILM4FxQM",
-}
-
 WATERFALL_ONLY_DATE_FILE = ".waterfall_only_date"
-LEGACY_TODAY_MIGRATED_FILE = ".legacy_today_migrated"
 
 
 def set_waterfall_only_today(
@@ -526,139 +518,5 @@ def is_waterfall_only_today(
     except Exception:
         return False
 
-
-def carryover_legacy_today_rows_if_empty(
-    sheet_num: int,
-    base_dir: str,
-    target_sheet_id: str,
-    tab_name: str = "CF_IF_Engine_Database",
-    sync_gc: Any = None,
-    chunk_size: int = 500,
-) -> int:
-    """
-    One-time transition helper:
-      - If `<base_dir>/.legacy_today_migrated` already exists -> no-op (returns 0).
-      - If the new FWD Engine sheet (`target_sheet_id`) already has domain rows (Row 3+) ->
-        writes `.legacy_today_migrated` and returns 0 without overwriting.
-      - Otherwise reads Row 3+ from the corresponding legacy sheet (`LEGACY_SHEET_IDS_BY_NUM`),
-        converts all rows to canonical 62-col (`A..BJ`), writes them into `target_sheet_id`,
-        activates date-scoped Waterfall-Only mode for today ONLY (`.waterfall_only_date`),
-        writes `.legacy_today_migrated`, and returns the carried-over domain count.
-    """
-    if not base_dir or not target_sheet_id:
-        return 0
-
-    marker_path = os.path.join(base_dir, LEGACY_TODAY_MIGRATED_FILE)
-    if os.path.exists(marker_path):
-        return 0
-
-    legacy_sid = LEGACY_SHEET_IDS_BY_NUM.get(int(sheet_num), "")
-    if not legacy_sid or legacy_sid == target_sheet_id:
-        return 0
-
-    import time as _time
-
-    def _call_with_429_backoff(fn, label: str = "gsheet"):
-        for attempt in range(1, 6):
-            try:
-                return fn()
-            except Exception as err:
-                if "429" in str(err) or "Quota exceeded" in str(err):
-                    wait_s = min(65.0, 12.0 * attempt)
-                    logger.warning(f"⏳ [Legacy Carryover] 429 quota hit during {label} (attempt {attempt}/5); sleeping {wait_s:.0f}s...")
-                    _time.sleep(wait_s)
-                    continue
-                raise
-        return fn()
-
-    if sync_gc is None:
-        from common.pipeline_engine import get_gspread_client_General, get_gspread_client_General_Backup
-        sync_gc = get_gspread_client_General_Backup() or get_gspread_client_General()
-
-    def _open_with_failover(sid: str):
-        try:
-            return _call_with_429_backoff(lambda: sync_gc.open_by_key(sid), f"open({sid[:8]})")
-        except Exception as err:
-            from common.pipeline_engine import get_gspread_client_General
-            fallback_gc = get_gspread_client_General()
-            if fallback_gc and fallback_gc is not sync_gc:
-                logger.warning(f"[Legacy Carryover] Switching SA client for {sid[:8]} after: {err}")
-                return _call_with_429_backoff(lambda: fallback_gc.open_by_key(sid), f"open_fb({sid[:8]})")
-            raise
-
-    target_ss = _open_with_failover(target_sheet_id)
-    try:
-        target_ws = _call_with_429_backoff(lambda: target_ss.worksheet(tab_name), "target.worksheet")
-    except Exception:
-        target_ws = _call_with_429_backoff(lambda: target_ss.get_worksheet(0), "target.ws0")
-
-    existing_vals = _call_with_429_backoff(lambda: target_ws.get_all_values(), "target.get_all_values")
-    has_existing_domains = any(
-        r and str(r[0] or "").strip() for r in (existing_vals[2:] if len(existing_vals) > 2 else [])
-    )
-    if has_existing_domains:
-        with open(marker_path, "w", encoding="utf-8") as mf:
-            mf.write(f"skipped_non_empty:{get_cycle_date_ist(get_now_ist())}\n")
-        return 0
-
-    legacy_ss = _open_with_failover(legacy_sid)
-    try:
-        legacy_ws = _call_with_429_backoff(lambda: legacy_ss.worksheet(tab_name), "legacy.worksheet")
-    except Exception:
-        legacy_ws = _call_with_429_backoff(lambda: legacy_ss.get_worksheet(0), "legacy.ws0")
-
-    legacy_vals = _call_with_429_backoff(lambda: legacy_ws.get_all_values(), "legacy.get_all_values")
-    raw_legacy_rows = [
-        r for r in (legacy_vals[2:] if len(legacy_vals) > 2 else [])
-        if r and str(r[0] or "").strip()
-    ]
-    if not raw_legacy_rows:
-        logger.info(f"ℹ️ [Legacy Carryover] Legacy sheet {legacy_sid} has 0 domain rows; nothing to carry over.")
-        return 0
-
-    cache_map = load_cache_map(base_dir=base_dir)
-    converted_rows: List[List[str]] = []
-    for r in raw_legacy_rows:
-        dom_k = str(r[0] or "").strip().lower()
-        converted_rows.append(convert_legacy_row_to_62col(r, cache_rec=cache_map.get(dom_k)))
-
-    needed_rows = 2 + len(converted_rows)
-    if getattr(target_ws, "row_count", 0) < needed_rows:
-        try:
-            _call_with_429_backoff(lambda: target_ws.add_rows(needed_rows - target_ws.row_count + 100), "target.add_rows")
-        except Exception as add_err:
-            logger.warning(f"Could not pre-expand {target_sheet_id} rows: {add_err}")
-
-    for i in range(0, len(converted_rows), chunk_size):
-        chunk = converted_rows[i : i + chunk_size]
-        r_start = 3 + i
-        r_end = 2 + i + len(chunk)
-        _call_with_429_backoff(
-            lambda rs=r_start, re_=r_end, ch=chunk: target_ws.update(
-                range_name=f"A{rs}:BJ{re_}", values=ch, value_input_option="USER_ENTERED"
-            ),
-            f"target.update(A{r_start}:BJ{r_end})",
-        )
-        if i + chunk_size < len(converted_rows):
-            _time.sleep(1.2)
-
-    try:
-        from common.schema_constants import apply_section_left_borders_sync
-        _call_with_429_backoff(
-            lambda: apply_section_left_borders_sync(target_ws, end_row=max(needed_rows, getattr(target_ws, "row_count", 0) or 0)),
-            "target.apply_section_left_borders",
-        )
-    except Exception as b_err:
-        logger.warning(f"Could not apply section left borders after carryover on {target_sheet_id}: {b_err}")
-
-    cycle_date = set_waterfall_only_today(base_dir)
-    with open(marker_path, "w", encoding="utf-8") as mf:
-        mf.write(f"migrated:{len(converted_rows)}:{cycle_date}\n")
-
-    logger.info(
-        f"✅ [Legacy Carryover] Copied {len(converted_rows)} legacy rows ({legacy_sid} -> {target_sheet_id}) "
-        f"in 62-col format and enabled Waterfall-Only mode for today ({cycle_date}) only."
-    )
-    return len(converted_rows)
 
 

@@ -82,14 +82,16 @@ from common.sr_integration import (
 
 logger = logging.getLogger("ManualRouter")
 
-SOURCE_SHEET_ID = os.getenv("SHEET1_ID", "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg").strip()
-SOURCE_TAB_NAME = os.getenv("CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database").strip()
-CONFIG_SHEET_ID = os.getenv("MANUAL_ROSTER_SHEET_ID", "1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU").strip()
+from common.sheet_registry import get_sheet_id, get_sheet_int, get_sheet_str
+
+SOURCE_SHEET_ID = get_sheet_id("SHEET1_ID")
+SOURCE_TAB_NAME = get_sheet_str("CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
+CONFIG_SHEET_ID = get_sheet_id("MANUAL_ROSTER_SHEET_ID")
 CONFIG_TAB_NAME = "IE - Assignment Schedule"
-BULK_TAB_GID = int(os.getenv("MANUAL_BULK_GID", "241524115").strip() or "241524115")
-HISTORY_TAB_GID = int(os.getenv("MANUAL_HISTORY_GID", "94668863").strip() or "94668863")
-MIS_SHEET_ID = os.getenv("MIS_SHEET_ID", "1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0").strip()
-MANUAL_MIS_GID = int(os.getenv("MANUAL_MIS_GID", "317958520").strip() or "317958520")
+BULK_TAB_GID = get_sheet_int("MANUAL_BULK_GID", 241524115)
+HISTORY_TAB_GID = get_sheet_int("MANUAL_HISTORY_GID", 94668863)
+MIS_SHEET_ID = get_sheet_id("MIS_SHEET_ID")
+MANUAL_MIS_GID = get_sheet_int("MANUAL_MIS_GID", 317958520)
 
 DEFAULT_IE_BATCH_CAP = 20
 STATUS_TO_BE_PICKED = "To be picked"

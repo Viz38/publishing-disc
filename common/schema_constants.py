@@ -1,7 +1,7 @@
 """
 Official 62-Column Operations Schema Constants (Columns A through BJ / 0-indexed as 0 to 61).
 
-Matches `FWD Engine 1..4 - Processing Team` (`1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg`,
+Matches `FWD Engine 1..4 - Processing Team` (`SHEET1_ID`..`SHEET4_ID`,
 tab `CF_IF_Engine_Database`, `gid=0`):
   - Cols A..Q   (0..16):  INPUT (Domain .. Tracxn Platform Descriptions + Titles + Headings)
   - Cols R..S   (17..18): Engine Status (Engine Pick Time, Engine Clear Time)
@@ -191,10 +191,9 @@ OP_IDX_MANUAL_REASON: Final[int] = COL_ERROR_REASON
 OP_IDX_TDP_ID: Final[int] = COL_PUBLISHED_STATUS  # Stored in cache/SS; not a main sheet col
 OP_IDX_SS_HANDOFF: Final[int] = COL_PUBLISHED_STATUS
 
-OPS_TEMPLATE_SHEET_ID: str = _os.getenv(
-    "OPS_TEMPLATE_SHEET_ID",
-    _os.getenv("SHEET1_ID", "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg"),
-).strip()
+from common.sheet_registry import get_sheet_id as _get_sheet_id
+
+OPS_TEMPLATE_SHEET_ID: str = _get_sheet_id("SHEET1_ID")
 
 _r1 = [""] * TOTAL_SCHEMA_COLUMNS
 _r1[0] = "INPUT"

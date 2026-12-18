@@ -1,5 +1,5 @@
 """
-SS Department Handoff Writer (`Console`, gid=0 on `1aUrcsS_xU4sImK8Alpw4lbToqApMyjEsQfHMCRsF_kY`).
+SS Department Handoff Writer (`Console`, gid=0 on `SS_HANDOFF_SHEET_ID`).
 
 When a domain reaches `Published` status on Tracxn (either automatically in
 `pipeline_engine.py` or after manual IE completion), appends a deduplicated
@@ -49,19 +49,15 @@ from common.sr_integration import (
 
 logger = logging.getLogger(__name__)
 
-SS_HANDOFF_SHEET_ID = os.getenv(
-    "SS_HANDOFF_SHEET_ID", "1aUrcsS_xU4sImK8Alpw4lbToqApMyjEsQfHMCRsF_kY"
-).strip()
-SS_HANDOFF_GID = int(os.getenv("SS_HANDOFF_GID", "0"))
-SS_HANDOFF_TAB_NAME = os.getenv("SS_HANDOFF_TAB_NAME", "Console").strip()
+from common.sheet_registry import get_sheet_id, get_sheet_int, get_sheet_str
 
-TS1_SHEET_ID = os.getenv(
-    "TS1_SHEET_ID", "1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo"
-).strip()
-TS2_SHEET_ID = os.getenv(
-    "TS2_SHEET_ID", "1N_eEkkNPaKSdNn_gQXVoILAza6uF9rm897eqT4svRMM"
-).strip()
-TS2_GID = int(os.getenv("TS2_GID", "1281303344"))
+SS_HANDOFF_SHEET_ID = get_sheet_id("SS_HANDOFF_SHEET_ID")
+SS_HANDOFF_GID = get_sheet_int("SS_HANDOFF_GID", 0)
+SS_HANDOFF_TAB_NAME = get_sheet_str("SS_HANDOFF_TAB_NAME", "Console")
+
+TS1_SHEET_ID = get_sheet_id("TS1_SHEET_ID")
+TS2_SHEET_ID = get_sheet_id("TS2_SHEET_ID")
+TS2_GID = get_sheet_int("TS2_GID", 1281303344)
 
 TRACXN_DOMAINS_API_URL = "https://platform.tracxn.com/api/2.2/domains"
 
@@ -224,7 +220,7 @@ async def load_ticket_metadata_maps(agc: Any = None, force_refresh: bool = False
             if val and not cur[fld]:
                 cur[fld] = val
 
-    # 1. Read TS2 (`1N_eEkkNPaKSdNn_gQXVoILAza6uF9rm897eqT4svRMM`, gid=1281303344):
+    # 1. Read TS2 (`TS2_SHEET_ID`, gid=TS2_GID):
     # Col A=Ticket ID, Col B=Assigned at, Col C=Domain, Col E=Request Type, Col G=Client Comments, Col H=OD Comments
     if TS2_SHEET_ID:
         try:
@@ -246,7 +242,7 @@ async def load_ticket_metadata_maps(agc: Any = None, force_refresh: bool = False
         except Exception as exc:
             logger.warning(f"SS Handoff: failed reading TS2 ({TS2_SHEET_ID}): {exc}")
 
-    # 2. Read TS1 (`1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo`, Tracking Sheet):
+    # 2. Read TS1 (`TS1_SHEET_ID`, Tracking Sheet):
     # Col A=Ticket ID, Col B=Assigned Time Stamp, Col C=Domain
     if TS1_SHEET_ID:
         try:

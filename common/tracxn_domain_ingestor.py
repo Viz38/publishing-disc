@@ -32,27 +32,15 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive"
 ]
 
+from common.sheet_registry import get_main_sheet_id
+
 TARGET_SHEETS = [
     {
-        "sheet_num": 1,
-        "sheet_id": (os.getenv("SHEET1_ID") or "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg").strip(),
-        "name": "FWD Engine 1 - Processing Team",
-    },
-    {
-        "sheet_num": 2,
-        "sheet_id": (os.getenv("SHEET2_ID") or "1PxCnjnDPBhgwSz53hs3mXMXdSkHB3LqDM_oZe00Cy00").strip(),
-        "name": "FWD Engine 2 - Processing Team",
-    },
-    {
-        "sheet_num": 3,
-        "sheet_id": (os.getenv("SHEET3_ID") or "1rjLjNxnwwAkU5u2pH42bCOXRN-aSoIpac7c-Ffdd2dg").strip(),
-        "name": "FWD Engine 3 - Processing Team",
-    },
-    {
-        "sheet_num": 4,
-        "sheet_id": (os.getenv("SHEET4_ID") or "1rAtY-yHOv2by40hHlqybf3RiMOxuizukoIpAeXyYsls").strip(),
-        "name": "FWD Engine 4 - Processing Team",
-    },
+        "sheet_num": n,
+        "sheet_id": get_main_sheet_id(n),
+        "name": f"FWD Engine {n} - Processing Team",
+    }
+    for n in (1, 2, 3, 4)
 ]
 
 FUNNELS = [
@@ -488,10 +476,9 @@ class TracxnDomainIngestor:
 
         cross_sheet_seen = set()
         main_sheets = [
-            {"id": os.getenv("SHEET1_ID", "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg").strip(), "name": "Main Sheet 1 (FWD Engine 1)"},
-            {"id": os.getenv("SHEET2_ID", "1PxCnjnDPBhgwSz53hs3mXMXdSkHB3LqDM_oZe00Cy00").strip(), "name": "Main Sheet 2 (FWD Engine 2)"},
-            {"id": os.getenv("SHEET3_ID", "1rjLjNxnwwAkU5u2pH42bCOXRN-aSoIpac7c-Ffdd2dg").strip(), "name": "Main Sheet 3 (FWD Engine 3)"},
-            {"id": os.getenv("SHEET4_ID", "1rAtY-yHOv2by40hHlqybf3RiMOxuizukoIpAeXyYsls").strip(), "name": "Main Sheet 4 (FWD Engine 4)"},
+            {"id": get_main_sheet_id(n), "name": f"Main Sheet {n} (FWD Engine {n})"}
+            for n in (1, 2, 3, 4)
+            if get_main_sheet_id(n)
         ]
         seen_sids = {s_id}
         all_other_sheets = []

@@ -1,6 +1,6 @@
 /**
  * TITLE: Discovery Engine Pipeline - Operations (Single Sheet)
- * SPREADSHEET ID: 1UX93IIAloSeGB-pIedxQnHZgR-aCQRtGLqCmq-QsXiA
+ * SPREADSHEET ID: Managed via .env (SHEET1_ID) & Script Properties
  * REFERENCE: Tracxn SR Publishing Architecture
  */
 

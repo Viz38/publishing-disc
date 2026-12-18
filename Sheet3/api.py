@@ -259,27 +259,26 @@ async def _daily_5am_ist_watchdog():
                         logger.error(f"Error during daily cache rotation: {re}")
 
             # 4. Autonomous Daily Guardian (Self-healing daily restart & rollover)
-            if _startup_carryover_done.is_set():
-                saved_exec_state = EXEC_TRACKER.get_state()
-                should_start_today, start_reason = should_trigger_daily_guardian(saved_exec_state, state, current_dt=now_ist)
-                if should_start_today:
-                    now_ts = time.time()
-                    if now_ts - last_auto_start_attempt_ts >= 60:
-                        last_auto_start_attempt_ts = now_ts
-                        if start_reason == "today_run_retry_interrupted":
-                            logger.info(
-                                f"🌟 [Autonomous Daily Guardian] Resuming interrupted run from Row 3: reason={start_reason} "
-                                f"for date {current_date_str} at {now_ist.strftime('%H:%M:%S')} IST..."
-                            )
-                            asyncio.create_task(
-                                run_pipeline_task(RunRequest(start_row=3, mode="full", sheet_id=settings.CF_SHEET_ID))
-                            )
-                        else:
-                            logger.info(
-                                f"🌟 [Autonomous Daily Guardian] Triggering daily batch start: reason={start_reason} "
-                                f"for date {current_date_str} at {now_ist.strftime('%H:%M:%S')} IST..."
-                            )
-                            asyncio.create_task(run_clear_and_fetch_task(settings.CF_SHEET_ID))
+            saved_exec_state = EXEC_TRACKER.get_state()
+            should_start_today, start_reason = should_trigger_daily_guardian(saved_exec_state, state, current_dt=now_ist)
+            if should_start_today:
+                now_ts = time.time()
+                if now_ts - last_auto_start_attempt_ts >= 60:
+                    last_auto_start_attempt_ts = now_ts
+                    if start_reason == "today_run_retry_interrupted":
+                        logger.info(
+                            f"🌟 [Autonomous Daily Guardian] Resuming interrupted run from Row 3: reason={start_reason} "
+                            f"for date {current_date_str} at {now_ist.strftime('%H:%M:%S')} IST..."
+                        )
+                        asyncio.create_task(
+                            run_pipeline_task(RunRequest(start_row=3, mode="full", sheet_id=settings.CF_SHEET_ID))
+                        )
+                    else:
+                        logger.info(
+                            f"🌟 [Autonomous Daily Guardian] Triggering daily batch start: reason={start_reason} "
+                            f"for date {current_date_str} at {now_ist.strftime('%H:%M:%S')} IST..."
+                        )
+                        asyncio.create_task(run_clear_and_fetch_task(settings.CF_SHEET_ID))
 
             # 5. Autonomous Self-Healing Pipeline Launcher (Runs outside maintenance cutoff)
             if not is_pre_cutoff_window(now_ist) and not is_5am_ist_cutoff(now_ist):
@@ -378,41 +377,9 @@ async def _startup_precrawl_check() -> None:
         logger.warning(f"Startup pre-crawl upgrade/resume check skipped: {pc_err}")
 
 
-_startup_carryover_done = asyncio.Event()
-
-
-async def _startup_legacy_today_carryover() -> None:
-    """One-time transition: carries over today's legacy sheet rows into empty FWD sheet (Waterfall-Only today)."""
-    await asyncio.sleep(28)
-    try:
-        from common.daily_lifecycle import carryover_legacy_today_rows_if_empty
-        folder_name = os.path.basename(BASE_DIR)
-        sheet_num = int(folder_name.replace("Sheet", "")) if folder_name.startswith("Sheet") and folder_name[5:].isdigit() else 3
-        tab_name = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
-        carried = await asyncio.to_thread(
-            carryover_legacy_today_rows_if_empty,
-            sheet_num,
-            BASE_DIR,
-            settings.CF_SHEET_ID,
-            tab_name,
-        )
-        if carried > 0 and not is_5am_ist_cutoff() and state.get("status") not in ("running", "stopping"):
-            logger.info(
-                f"🚀 [Legacy Carryover] Carried over {carried} legacy rows into {settings.CF_SHEET_ID} "
-                "(Waterfall-Only today). Starting pipeline from Row 3..."
-            )
-            EXEC_TRACKER.reset_retry_count()
-            await run_pipeline_task(RunRequest(start_row=3, mode="full", sheet_id=settings.CF_SHEET_ID))
-    except Exception as lc_err:
-        logger.warning(f"Startup legacy today carryover check skipped: {lc_err}")
-    finally:
-        _startup_carryover_done.set()
-
-
 @app.on_event("startup")
 async def startup_event():
     asyncio.create_task(_auto_migrate_ops_49col_on_startup())
-    asyncio.create_task(_startup_legacy_today_carryover())
     asyncio.create_task(_daily_5am_ist_watchdog())
     asyncio.create_task(_startup_precrawl_check())
 

@@ -1,9 +1,7 @@
 """Daily MIS Longlist reporter for Discovery-Engine.
 
-Reads the previous day's processed rows from the operations sheet
-(1UX93IIAloSeGB-pIedxQnHZgR-aCQRtGLqCmq-QsXiA, tab CF_IF_Engine_Database)
-and appends/updates the daily summary row in the MIS Longlist sheet
-(1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0, tab Longlist).
+Reads the previous day's processed rows from `SHEET1_ID` (`CF_EXTRACTING_SHEET_NAME`)
+and appends/updates the daily summary row in `MIS_SHEET_ID` (`MIS_LONGLIST_TAB`).
 """
 
 import os
@@ -11,11 +9,12 @@ from datetime import datetime, timedelta
 from typing import List
 import requests
 from common.pipeline_engine import get_gspread_client_General
+from common.sheet_registry import get_sheet_id, get_sheet_int, get_sheet_str
 
-OPERATIONS_SHEET_ID = os.getenv("SHEET1_ID", "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg").strip()
-OPERATIONS_TAB = os.getenv("CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database").strip() or "CF_IF_Engine_Database"
-MIS_SHEET_ID = os.getenv("MIS_SHEET_ID", "1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0").strip()
-LONGLIST_TAB = os.getenv("MIS_LONGLIST_TAB", "Longlist").strip() or "Longlist"
+OPERATIONS_SHEET_ID = get_sheet_id("SHEET1_ID")
+OPERATIONS_TAB = get_sheet_str("CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
+MIS_SHEET_ID = get_sheet_id("MIS_SHEET_ID")
+LONGLIST_TAB = get_sheet_str("MIS_LONGLIST_TAB", "Longlist")
 
 
 def _col(row: List[str], idx: int) -> str:
@@ -297,9 +296,9 @@ def sync_data_points_mis(date_str: str | None = None) -> dict:
         if any(ch.isdigit() for ch in _col(r, COL_PHONE)):
             auto_counts[8] += 1
 
-    # 2. Manual counts from IE - Assignment History (gid=94668863) for target_dmy
-    cfg_ss = gc.open_by_key(os.getenv("MANUAL_ROSTER_SHEET_ID", "1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU").strip())
-    hist_ws = cfg_ss.get_worksheet_by_id(int(os.getenv("MANUAL_HISTORY_GID", "94668863").strip() or "94668863"))
+    # 2. Manual counts from IE - Assignment History (MANUAL_ROSTER_SHEET_ID) for target_dmy
+    cfg_ss = gc.open_by_key(get_sheet_id("MANUAL_ROSTER_SHEET_ID"))
+    hist_ws = cfg_ss.get_worksheet_by_id(get_sheet_int("MANUAL_HISTORY_GID", 94668863))
     man_counts = [0] * 9
     if hist_ws:
         for hr in hist_ws.get_all_values()[1:]:

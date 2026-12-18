@@ -55,11 +55,13 @@ logger = logging.getLogger("AdvancePreCrawl")
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
 
+from common.sheet_registry import get_main_sheet_id
+
 TARGET_SHEETS = [
-    {"num": 1, "id": (os.getenv("SHEET1_ID") or "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg").strip(), "name": "Sheet 1 (FWD-1)", "folder": "Sheet1"},
-    {"num": 2, "id": (os.getenv("SHEET2_ID") or "1PxCnjnDPBhgwSz53hs3mXMXdSkHB3LqDM_oZe00Cy00").strip(), "name": "Sheet 2 (FWD-2)", "folder": "Sheet2"},
-    {"num": 3, "id": (os.getenv("SHEET3_ID") or "1rjLjNxnwwAkU5u2pH42bCOXRN-aSoIpac7c-Ffdd2dg").strip(), "name": "Sheet 3 (FWD-3)", "folder": "Sheet3"},
-    {"num": 4, "id": (os.getenv("SHEET4_ID") or "1rAtY-yHOv2by40hHlqybf3RiMOxuizukoIpAeXyYsls").strip(), "name": "Sheet 4 (FWD-4)", "folder": "Sheet4"},
+    {"num": 1, "id": get_main_sheet_id(1), "name": "Sheet 1 (FWD-1)", "folder": "Sheet1"},
+    {"num": 2, "id": get_main_sheet_id(2), "name": "Sheet 2 (FWD-2)", "folder": "Sheet2"},
+    {"num": 3, "id": get_main_sheet_id(3), "name": "Sheet 3 (FWD-3)", "folder": "Sheet3"},
+    {"num": 4, "id": get_main_sheet_id(4), "name": "Sheet 4 (FWD-4)", "folder": "Sheet4"},
 ]
 
 FUNNELS = [

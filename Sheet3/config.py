@@ -9,6 +9,7 @@ ROOT_DIR = os.path.dirname(BASE_DIR)
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 from common.key_manager import get_combined_nim_keys_from_env
+from common.sheet_registry import get_main_sheet_id, get_sheet_id
 # Priority: root .env, then local folder .env
 load_dotenv(os.path.join(ROOT_DIR, ".env"))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
@@ -21,11 +22,11 @@ class Settings:
     DISCOVERY_PORT: int = int(os.getenv("SHEET3_PORT", os.getenv("DISCOVERY_PORT", "8771")))
 
     # Google Sheets Configuration
-    CF_SHEET_ID: str = (os.getenv("SHEET3_ID") or os.getenv("CF_SHEET_ID") or "1rjLjNxnwwAkU5u2pH42bCOXRN-aSoIpac7c-Ffdd2dg").strip()
+    CF_SHEET_ID: str = get_main_sheet_id(3)
     CF_EXTRACTING_SHEET_NAME: str = os.getenv("CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
-    IF_SHEET_ID: str = os.getenv("IF_SHEET_ID", "")
+    IF_SHEET_ID: str = get_sheet_id("IF_SHEET_ID")
     IF_EXTRACTING_SHEET_NAME: str = os.getenv("IF_EXTRACTING_SHEET_NAME", "IF_Engine_Database")
-    Config_Sheet_ID: str = os.getenv("CONFIG_SHEET_ID", "")
+    Config_Sheet_ID: str = get_sheet_id("CONFIG_SHEET_ID")
 
     # Credentials File
     CREDENTIALS_FILE: str = os.getenv("CREDENTIALS_FILE", "")

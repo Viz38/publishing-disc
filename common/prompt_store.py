@@ -2,9 +2,8 @@
 CSV-backed centralized prompt store with 15-minute live Google Sheet sync.
 
 Reads 'Discovery - Prompts', 'SR - Prompts', and 'Companies Data - Prompts'
-from 1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k, persists them to
-prompts_cache.csv, and refreshes both in-memory caches and CSV whenever
-the sheet changes.
+from `CONFIG_SHEET_ID`, persists them to prompts_cache.csv, and refreshes
+both in-memory caches and CSV whenever the sheet changes.
 """
 
 import asyncio
@@ -16,10 +15,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("PromptStore")
 
-CONSOLIDATED_PROMPTS_SHEET_ID = os.getenv(
-    "CONSOLIDATED_PROMPTS_SHEET_ID",
-    "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k",
-)
+from common.sheet_registry import get_sheet_id
+
+CONFIG_SHEET_ID = get_sheet_id("CONFIG_SHEET_ID")
 PROMPTS_CSV_PATH = os.getenv(
     "PROMPTS_CACHE_CSV",
     str(Path(__file__).resolve().parent / "prompts_cache.csv"),
@@ -58,7 +56,7 @@ def sync_prompts_from_sheet(
     Fetches prompts from Google Sheets and updates prompts_cache.csv if changed.
     Returns (rows, changed_bool). Falls back to CSV if sheet fetch fails.
     """
-    sid = (sheet_id or CONSOLIDATED_PROMPTS_SHEET_ID).strip()
+    sid = (sheet_id or get_sheet_id("CONFIG_SHEET_ID") or CONFIG_SHEET_ID).strip()
     if gc is None or not sid:
         return load_prompts_from_csv(csv_path), False
 

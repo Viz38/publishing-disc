@@ -121,14 +121,10 @@ DEFAULT_SMCP_DB_PATH = os.getenv(
     "SMCP_LOOKUP_DB",
     str(Path(__file__).resolve().parent.parent / "Temp_Test" / "cpt_pipeline_new" / "smcp_lookup.sqlite3"),
 )
-RAILWAY_SPREADSHEET_ID = os.getenv(
-    "RAILWAY_SPREADSHEET_ID",
-    "1JjUuskO6JUDAPace0-58azoGLrMltP1424fEVrAE-zY",
-)
-CONSOLIDATED_PROMPTS_SHEET_ID = os.getenv(
-    "CONSOLIDATED_PROMPTS_SHEET_ID",
-    "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k",
-)
+from common.sheet_registry import get_sheet_id
+
+RAILWAY_SPREADSHEET_ID = get_sheet_id("RAILWAY_SPREADSHEET_ID")
+CONFIG_SHEET_ID = get_sheet_id("CONFIG_SHEET_ID")
 _CACHED_CDP_PROMPTS: Optional[Dict[str, str]] = None
 
 
@@ -2051,7 +2047,7 @@ async def fetch_railway_linkedin_data_async(
     through the shared process-wide RailwayBatchCoordinator, coalescing
     reads and batched append_rows writes to prevent Google Sheets 429 storms.
     """
-    sheet_id = (railway_sheet_id or os.getenv("RAILWAY_SPREADSHEET_ID") or RAILWAY_SPREADSHEET_ID).strip()
+    sheet_id = (railway_sheet_id or get_sheet_id("RAILWAY_SPREADSHEET_ID") or RAILWAY_SPREADSHEET_ID).strip()
     clean_dom = extract_registrable_domain(domain)
     if not clean_dom or not linkedin_url or gc is None or not sheet_id:
         return {}

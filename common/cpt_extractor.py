@@ -51,8 +51,10 @@ TC_DB_PATH = BASE_DIR / "tc_content.db"
 TC_CACHE_JSON_PATH = BASE_DIR / "tc_content_cache.json"
 
 SMCP_API_URL = "https://platform.tracxn.com/api/4.0/socialmediainternal"
-RAILWAY_SPREADSHEET_ID = os.getenv("RAILWAY_SPREADSHEET_ID", "1JjUuskO6JUDAPace0-58azoGLrMltP1424fEVrAE-zY").strip()
-RAILWAY_SHEET_NAME = os.getenv("RAILWAY_SHEET_NAME", "DataBase").strip()
+from common.sheet_registry import get_sheet_id, get_sheet_str
+
+RAILWAY_SPREADSHEET_ID = get_sheet_id("RAILWAY_SPREADSHEET_ID")
+RAILWAY_SHEET_NAME = get_sheet_str("RAILWAY_SHEET_NAME", "DataBase")
 _RAILWAY_POLL_INTERVAL_SEC = float(os.getenv("RAILWAY_POLL_INTERVAL_SEC", "120.0"))
 _CDP_NIM_COOLDOWNS: Dict[str, float] = {}
 _CDP_NIM_SEMAPHORES: Dict[int, Tuple[int, asyncio.Semaphore]] = {}
@@ -1531,8 +1533,8 @@ async def _default_open_railway_worksheet():
     import gspread_asyncio
     from google.oauth2.service_account import Credentials
 
-    sheet_id = (os.getenv("RAILWAY_SPREADSHEET_ID", "").strip() or RAILWAY_SPREADSHEET_ID)
-    tab_name = (os.getenv("RAILWAY_SHEET_NAME", "").strip() or RAILWAY_SHEET_NAME or "DataBase")
+    sheet_id = (get_sheet_id("RAILWAY_SPREADSHEET_ID") or RAILWAY_SPREADSHEET_ID).strip()
+    tab_name = (get_sheet_str("RAILWAY_SHEET_NAME", RAILWAY_SHEET_NAME) or "DataBase").strip()
     if not sheet_id:
         return None
 

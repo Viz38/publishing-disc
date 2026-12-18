@@ -3,7 +3,7 @@ Batch exporter for external-redirecting domains detected pre-TC.
 
 Writes deduplicated rows (`Filter Group Name`, `Sub Filter Name`, `Primary Domain`,
 `Primary Domain Profile ID`, `Redirecting Domain`, `Redirecting Domain Profile ID`)
-to `REDIRECTING_SHEET_ID` (`1oEkrld6mwUbJFl6ZBkFry-2WBh3t2ZBnFIdAsqUhDPY`, `gid=0`)
+to `REDIRECTING_SHEET_ID` (`gid=0`)
 in batches of 10 rows, resolving Primary Domain Profile IDs in batches of 25 via
 Tracxn `POST https://platform.tracxn.com/api/2.2/domains/`.
 """
@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 
 import requests
 
+from common.sheet_registry import get_sheet_id, get_sheet_int
 from common.tracxn_domain_ingestor import get_gspread_client, retry_call
 
 logger = logging.getLogger("RedirectingExporter")
@@ -28,16 +29,11 @@ TRACXN_REQUEST_SOURCE = (
 
 
 def get_redirecting_sheet_id() -> str:
-    return os.getenv(
-        "REDIRECTING_SHEET_ID", "1oEkrld6mwUbJFl6ZBkFry-2WBh3t2ZBnFIdAsqUhDPY"
-    ).strip()
+    return get_sheet_id("REDIRECTING_SHEET_ID")
 
 
 def get_redirecting_sheet_gid() -> int:
-    try:
-        return int(os.getenv("REDIRECTING_SHEET_GID", "0").strip() or "0")
-    except ValueError:
-        return 0
+    return get_sheet_int("REDIRECTING_SHEET_GID", 0)
 
 
 def normalize_host(url_or_domain: str) -> str:

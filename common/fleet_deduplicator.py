@@ -27,30 +27,22 @@ if BASE_DIR not in sys.path:
 
 logger = logging.getLogger("FleetDeduplicator")
 
+from common.sheet_registry import get_main_sheet_id, get_sheet_id, get_sheet_str
+
 def build_target_sheets() -> List[Dict[str, Any]]:
     from common.key_manager import get_fleet_sheet_count
     fleet_count = get_fleet_sheet_count()
-    defaults = [
-        {"num": 1, "id": os.getenv("SHEET1_ID", "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg").strip(), "name": "Sheet 1 (FWD Engine 1)"},
-        {"num": 2, "id": os.getenv("SHEET2_ID", "1PxCnjnDPBhgwSz53hs3mXMXdSkHB3LqDM_oZe00Cy00").strip(), "name": "Sheet 2 (FWD Engine 2)"},
-        {"num": 3, "id": os.getenv("SHEET3_ID", "1rjLjNxnwwAkU5u2pH42bCOXRN-aSoIpac7c-Ffdd2dg").strip(), "name": "Sheet 3 (FWD Engine 3)"},
-        {"num": 4, "id": os.getenv("SHEET4_ID", "1rAtY-yHOv2by40hHlqybf3RiMOxuizukoIpAeXyYsls").strip(), "name": "Sheet 4 (FWD Engine 4)"},
+    return [
+        {"num": num, "id": get_main_sheet_id(num), "name": f"Sheet {num} (FWD Engine {num})"}
+        for num in range(1, min(fleet_count, 4) + 1)
     ]
-    out: List[Dict[str, Any]] = []
-    for item in defaults[:fleet_count]:
-        num = item["num"]
-        env_id = os.getenv(f"SHEET{num}_ID", "").strip()
-        out.append({"num": num, "id": env_id or item["id"], "name": item["name"]})
-    return out
 
 
 TARGET_SHEETS = build_target_sheets()
 
-CUMULATIVE_DEDUP_SHEET_ID = os.getenv(
-    "CUMULATIVE_DEDUP_SHEET_ID", "1p4wg5rlfpn8xPwVCWuDnyWdSCwha9pjXSIMISjF84Sg"
-).strip()
-OR_SHEET_ID = os.getenv("OR_SHEET_ID", "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA").strip()
-OR_SHEET_TAB_NAME = os.getenv("OR_SHEET_TAB_NAME", "Console").strip()
+CUMULATIVE_DEDUP_SHEET_ID = get_sheet_id("CUMULATIVE_DEDUP_SHEET_ID")
+OR_SHEET_ID = get_sheet_id("OR_SHEET_ID")
+OR_SHEET_TAB_NAME = get_sheet_str("OR_SHEET_TAB_NAME", "Console")
 
 
 def load_or_sheet_domains(
@@ -59,12 +51,12 @@ def load_or_sheet_domains(
     tab_name: Optional[str] = None,
 ) -> Set[str]:
     """
-    Reads active domains picked up by the OR Engine from the OR sheet
-    (`1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA`, tab `Console`, Col B Row 3+).
+    Reads active domains picked up by the OR Engine from `OR_SHEET_ID`
+    (tab `OR_SHEET_TAB_NAME`, Col B Row 3+).
     Returns a lowercased set of domains.
     """
-    sid = (or_sheet_id or os.getenv("OR_SHEET_ID", OR_SHEET_ID) or "").strip()
-    tname = (tab_name or os.getenv("OR_SHEET_TAB_NAME", OR_SHEET_TAB_NAME) or "Console").strip()
+    sid = (or_sheet_id or get_sheet_id("OR_SHEET_ID") or OR_SHEET_ID or "").strip()
+    tname = (tab_name or get_sheet_str("OR_SHEET_TAB_NAME", OR_SHEET_TAB_NAME) or "Console").strip()
     if not sid:
         return set()
 
@@ -279,7 +271,7 @@ class DailyProcessedRegistry:
         """
         Retrieves all domains processed within a rolling window of `days` up to target_date (inclusive).
         Aggregates local daily registry files, bootstraps missing days, merges peer fleet domains,
-        and pulls from the 7-day cumulative master sheet (1p4wg5rlfpn8xPwVCWuDnyWdSCwha9pjXSIMISjF84Sg).
+        and pulls from the 7-day cumulative master sheet (`CUMULATIVE_DEDUP_SHEET_ID`).
         """
         if target_date is None:
             now_utc = datetime.datetime.now(datetime.timezone.utc)
@@ -405,7 +397,7 @@ def fetch_cumulative_sheet_domains(
 ) -> Set[str]:
     """
     Fetches processed domains from the master 7-day cumulative Google Sheet
-    (1p4wg5rlfpn8xPwVCWuDnyWdSCwha9pjXSIMISjF84Sg).
+    (`CUMULATIVE_DEDUP_SHEET_ID`).
     Parses rolling date tabs (e.g. '27Nov2026', '26Nov2026') up to `days` days back.
     Maintains a local disk cache in Logs/daily_registry/cumulative_7day_cache.json
     with TTL to prevent excessive Google Sheets API calls across fleet nodes.

@@ -1,6 +1,21 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-18] Enforce 1-to-1 `.env` Sheet Registry & Remove Legacy Code/Fallbacks
+Files changed:
+- `common/sheet_registry.py` (new single source of truth for `.env` Sheet ID / tab / GID lookups)
+- `common/advance_precrawl.py`, `common/budget_allocator.py`, `common/cdp_integration.py`, `common/cpt_extractor.py`, `common/daily_eligible_exporter.py`, `common/daily_lifecycle.py`, `common/fleet_deduplicator.py`, `common/fleet_orchestrator.py`, `common/ie_router.py`, `common/local_cache.py`, `common/manual_router.py`, `common/mis_reporter.py`, `common/pipeline_engine.py`, `common/prompt_store.py`, `common/redirecting_exporter.py`, `common/schema_constants.py`, `common/sr_integration.py`, `common/ss_handoff.py`, `common/tracxn_domain_ingestor.py`, `common/__init__.py`
+- `Sheet1/config.py`, `Sheet2/config.py`, `Sheet3/config.py`, `Sheet4/config.py`
+- `Sheet1/api.py`, `Sheet2/api.py`, `Sheet3/api.py`, `Sheet4/api.py`, `Sheet1/apps_script.gs`
+- `control.sh`, `.env.example`
+- Deleted unused legacy files: `common/upload_local_csv_to_sheet.py`, `scripts/bulk_push_cache_to_sheet.py`, `scripts/migrate_main_to_operations.py`, `Sheet1/ie_assignments.gs`, `Sheet1/manual_return.gs`
+- `.env`, `Temp_Test/.env.5321` (local/desktop env only, gitignored)
+Reason:
+Enforced strict 1-to-1 canonical `.env` Google Sheet mapping (20 unique Sheet IDs across 20 unique env keys, removing duplicate alias `CONSOLIDATED_PROMPTS_SHEET_ID` and adding `TS1_SHEET_ID`/`TS2_SHEET_ID`), eliminated all hardcoded fallback Sheet IDs across Python modules and `control.sh`, removed dead legacy sheet carryover (`LEGACY_SHEET_IDS_BY_NUM`, `carryover_legacy_today_rows_if_empty`, `is_57_col_schema`), and deleted unreferenced legacy scripts/GAS files.
+Related tests:
+- `py_compile` across `common/*.py`, `Sheet1..4/*.py`, `scripts/*.py`, and full import check (`Sheet1..4.config`, `Sheet1..4.api`)
+- `pytest Temp_Test/test_audit_fixes_redirection_and_gating.py Temp_Test/test_operations_62col_e2e.py::TestOperations62ColEndToEnd::test_budget_allocator_uses_env_only_no_legacy_fallback Temp_Test/test_openrequest_or_snooze_p0.py Temp_Test/test_railway_api_and_cdp_speedup.py -v` (21/21 passed)
+
 ## [2026-12-18] Centralize All Remaining Google Sheet IDs to `.env` Variables
 Files changed:
 - `common/daily_eligible_exporter.py`

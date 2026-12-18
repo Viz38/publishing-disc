@@ -257,10 +257,10 @@ ALL_PORTS=(${SHEET1_PORT:-8769} ${SHEET2_PORT:-8770} ${SHEET3_PORT:-8771} ${SHEE
 ALL_NAMES=("discovery-cf1" "discovery-cf2" "discovery-cf3" "discovery-filterv2")
 ALL_TITLES=("FWD-1" "FWD-2" "FWD-3" "FWD-4")
 ALL_SHEET_IDS=(
-    "${SHEET1_ID:-${CF_SHEET_ID:-1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg}}"
-    "${SHEET2_ID:-1PxCnjnDPBhgwSz53hs3mXMXdSkHB3LqDM_oZe00Cy00}"
-    "${SHEET3_ID:-1rjLjNxnwwAkU5u2pH42bCOXRN-aSoIpac7c-Ffdd2dg}"
-    "${SHEET4_ID:-1rAtY-yHOv2by40hHlqybf3RiMOxuizukoIpAeXyYsls}"
+    "${SHEET1_ID:-}"
+    "${SHEET2_ID:-}"
+    "${SHEET3_ID:-}"
+    "${SHEET4_ID:-}"
 )
 FOLDERS=("${ALL_FOLDERS[@]}")
 PORTS=("${ALL_PORTS[@]}")

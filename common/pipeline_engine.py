@@ -48,7 +48,6 @@ from common import (
     is_csv_only_mode,
     set_csv_only_mode,
     is_nim_dead_domain,
-    is_57_col_schema,
     is_valid_s3_url,
     extract_tc_error_details,
     bulk_sync_cache_to_sheet,
@@ -58,6 +57,7 @@ from common.website_classifier import classify_website, TERMINAL_SKIP_STATUSES
 from common.cdp_integration import classify_manual_team_with_reason, is_cdp_ready_for_publish, publish_cdp_to_tracxn_async, run_cdp_for_domain_async
 from common.cpt_extractor import compute_cdp_needs_manual, execute_cpt_write_api, extract_company_data_points
 from common.daily_lifecycle import is_waterfall_only_today
+from common.sheet_registry import get_main_sheet_ids, get_sheet_id
 from common.redirecting_exporter import push_redirecting_domains_to_sheet, resolve_or_create_primary_domain
 from common.ss_handoff import push_published_domains_to_ss
 from common.schema_constants import (
@@ -901,11 +901,8 @@ def is_pipeline_sheet(sheet_id: str) -> bool:
     pipeline_ids = {
         getattr(settings, "CF_SHEET_ID", ""),
         getattr(settings, "IF_SHEET_ID", ""),
-        os.getenv("SHEET1_ID", ""),
-        os.getenv("SHEET2_ID", ""),
-        os.getenv("SHEET3_ID", ""),
-        os.getenv("SHEET4_ID", ""),
-        os.getenv("LEGACY_CF_SHEET_ID", "12nhpp7eIkVktYuTMyQ-zMbaP_-CfRRClg1_v0vAlUDQ"),
+        *get_main_sheet_ids().values(),
+        get_sheet_id("TEST_SHEET1_ID"),
     }
     return sheet_id.strip() in {s.strip() for s in pipeline_ids if s}
 
@@ -1990,11 +1987,8 @@ def ensure_valid_gemini_cache(
     # Persist to Config Sheet Row 3
     cfg_id = (
         Config_Sheet_ID
-        or os.getenv("CONFIG_SHEET_ID", "")
-        or getattr(settings, "CF_CONFIG_SHEET_ID", "")
+        or get_sheet_id("CONFIG_SHEET_ID")
         or getattr(settings, "Config_Sheet_ID", "")
-        or os.getenv("Config_Sheet_ID", "")
-        or "1JU-R-u4nV9azw43a4MqRM6OODsGwQmtcMu8OkB3dtlI"
     )
     if gc and cfg_id:
         try:
@@ -2230,12 +2224,7 @@ def load_centralised_prompts(gc, cfg_id: Optional[str] = None, force_refresh: bo
       - 'SR - Prompts': Gemini Prompt SD LD & Feed Mappings
       - 'Feed Check - Prompts': Row 2 (AllFeeds general prompt), Rows 3+ (specific Feed Name -> Prompt)
     """
-    cfg_id = (
-        cfg_id
-        or os.getenv("CONSOLIDATED_PROMPTS_SHEET_ID", "")
-        or os.getenv("CONFIG_SHEET_ID", "")
-        or "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k"
-    ).strip()
+    cfg_id = (cfg_id or get_sheet_id("CONFIG_SHEET_ID")).strip()
     global _RUN_CACHE
     if not force_refresh and isinstance(_RUN_CACHE, dict):
         cached_cp = _RUN_CACHE.get("centralised_prompts")
@@ -2600,10 +2589,7 @@ def Return_Base_Prompt_FunnelWise(client, funnel_id="", funnel_name=""):
     try:
         cp = load_centralised_prompts(
             gc,
-            Config_Sheet_ID
-            or os.getenv("CONSOLIDATED_PROMPTS_SHEET_ID", "")
-            or os.getenv("CONFIG_SHEET_ID", "")
-            or "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k",
+            Config_Sheet_ID or get_sheet_id("CONFIG_SHEET_ID"),
         )
         cp_id_map, cp_name_map = _build_funnel_prompt_maps_from_centralised(cp)
         for k_n, stub_r in cp_name_map.items():

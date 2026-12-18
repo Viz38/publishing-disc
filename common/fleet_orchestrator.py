@@ -34,14 +34,15 @@ logger = logging.getLogger("FleetOrchestrator")
 
 def build_fleet_nodes() -> Dict[int, Dict[str, Any]]:
     from common.key_manager import get_fleet_sheet_count
+    from common.sheet_registry import get_main_sheet_id, get_sheet_id
     fleet_count = get_fleet_sheet_count()
     fleet_domain = os.getenv("FLEET_DOMAIN", "rajath.world").strip() or "rajath.world"
     defaults = {
-        1: {"name": "Sheet 1 (FWD Engine 1)", "port": 8769, "host": f"5080-sheet1.{fleet_domain}", "folder": "Sheet1", "id": os.getenv("SHEET1_ID", "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg").strip()},
-        2: {"name": "Sheet 2 (FWD Engine 2)", "port": 8770, "host": f"5080-sheet2.{fleet_domain}", "folder": "Sheet2", "id": os.getenv("SHEET2_ID", "1PxCnjnDPBhgwSz53hs3mXMXdSkHB3LqDM_oZe00Cy00").strip()},
-        3: {"name": "Sheet 3 (FWD Engine 3)", "port": 8771, "host": f"5321-sheet3.{fleet_domain}", "folder": "Sheet3", "id": os.getenv("SHEET3_ID", "1rjLjNxnwwAkU5u2pH42bCOXRN-aSoIpac7c-Ffdd2dg").strip()},
-        4: {"name": "Sheet 4 (FWD Engine 4)", "port": 8772, "host": f"5321-sheet4.{fleet_domain}", "folder": "Sheet4", "id": os.getenv("SHEET4_ID", "1rAtY-yHOv2by40hHlqybf3RiMOxuizukoIpAeXyYsls").strip()},
-        5: {"name": "Testing Fleet Sheet 1", "port": 8769, "host": f"9048-sheet1.{fleet_domain}", "folder": "Sheet1", "id": os.getenv("TEST_SHEET1_ID", "1XT_GlvBf2BGO4cEiskpUsK2Fzc5PzB-tcRHFMubDXbk").strip()},
+        1: {"name": "Sheet 1 (FWD Engine 1)", "port": 8769, "host": f"5080-sheet1.{fleet_domain}", "folder": "Sheet1", "id": get_main_sheet_id(1)},
+        2: {"name": "Sheet 2 (FWD Engine 2)", "port": 8770, "host": f"5080-sheet2.{fleet_domain}", "folder": "Sheet2", "id": get_main_sheet_id(2)},
+        3: {"name": "Sheet 3 (FWD Engine 3)", "port": 8771, "host": f"5321-sheet3.{fleet_domain}", "folder": "Sheet3", "id": get_main_sheet_id(3)},
+        4: {"name": "Sheet 4 (FWD Engine 4)", "port": 8772, "host": f"5321-sheet4.{fleet_domain}", "folder": "Sheet4", "id": get_main_sheet_id(4)},
+        5: {"name": "Testing Fleet Sheet 1", "port": 8769, "host": f"9048-sheet1.{fleet_domain}", "folder": "Sheet1", "id": get_sheet_id("TEST_SHEET1_ID")},
     }
     nodes: Dict[int, Dict[str, Any]] = {}
     for num in range(1, max(fleet_count, 4) + 1):
