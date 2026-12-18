@@ -1,6 +1,16 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-18] Read Payload Sheet Strictly From `.env` (`PAYLOAD_SHEET_ID` / `PAYLOAD_SHEET_GID` / `PAYLOAD_TAB_NAME`)
+Files changed:
+- `common/budget_allocator.py`
+- `Temp_Test/test_ie_router_escalations.py`
+Reason:
+Removed the hardcoded `DEFAULT_OR_PAYLOAD_SHEET_ID` / link from `common/budget_allocator.py` so `load_payload_rows_for_sheet()` reads `PAYLOAD_SHEET_ID`, `PAYLOAD_SHEET_GID`, and `PAYLOAD_TAB_NAME` strictly from `.env` (falling back to the sheet's local `'Source Mapping'` tab if `PAYLOAD_SHEET_ID` is unset or unreachable), and synced the `PAYLOAD_*` env keys onto Desktop `9493` `.env`.
+Related tests:
+- `python3 -m py_compile common/budget_allocator.py`
+- `python3 -m unittest Temp_Test/test_ie_router_escalations.py -v` (11 passed, 0 failed)
+
 ## [2026-12-18] Switch OR Payload Loading to Centralized `Processing - Payload Distribution'` (`OR` Tab)
 Files changed:
 - `common/budget_allocator.py`

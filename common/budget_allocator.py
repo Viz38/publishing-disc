@@ -18,9 +18,6 @@ logger = logging.getLogger(__name__)
 MASTER_BUDGET_SPREADSHEET_ID = "1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA"
 PROD_BUDGET_WORKSHEET_NAME = "Production Budget Allocation"
 TEST_BUDGET_WORKSHEET_NAME = "Test Fleet Budget Allocation"
-DEFAULT_OR_PAYLOAD_SHEET_ID = "1lbxBXDeqhMzJDmJ7sDFDdKKiEz5YnH_22t21Seu3xhE"
-DEFAULT_OR_PAYLOAD_GID = 322599307
-DEFAULT_OR_PAYLOAD_TAB = "OR"
 OR_CONSOLE_SHEET_ID = "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA"
 
 # Backward compatibility alias
@@ -190,9 +187,9 @@ def load_payload_rows_for_sheet(
 ) -> Tuple[List[List[str]], str]:
     """
     Loads payload rows for the specified sheet.
-    - For OR Engine (`SHEET1_ID` / `OR_CONSOLE_SHEET_ID`): prefers `PAYLOAD_SHEET_ID`
-      (`1lbxBXDeqhMzJDmJ7sDFDdKKiEz5YnH_22t21Seu3xhE`, tab `'OR'` / `gid=322599307`) and
-      falls back to the sheet's local `'Source Mapping'` tab if unavailable.
+    - When `PAYLOAD_SHEET_ID` is set in `.env`, reads from that sheet/tab
+      (`PAYLOAD_SHEET_GID` / `PAYLOAD_TAB_NAME`) and falls back to the local
+      `'Source Mapping'` tab if unavailable.
     - If Main Fleet (Sheets 1-4): reads from 'Production Budget Allocation' in Operations Dashboard.
     - If Testing / NIM Fleet (Sheet 1): reads from 'Test Fleet Budget Allocation' in Operations Dashboard.
     - Fallback: reads the sheet's local 'CF_IF Engine - Input Payload' tab if master is unavailable.
@@ -203,37 +200,33 @@ def load_payload_rows_for_sheet(
     env_payload_sid = os.getenv("PAYLOAD_SHEET_ID", "").strip()
     env_payload_gid_raw = os.getenv("PAYLOAD_SHEET_GID", "").strip()
     env_payload_tab = os.getenv("PAYLOAD_TAB_NAME", "").strip()
-    is_or_sheet = (
-        sheet_id == OR_CONSOLE_SHEET_ID
-        or bool(env_payload_sid)
-        or sheet_id == os.getenv("SHEET1_ID", "").strip()
-    )
 
-    # 0a. Centralized Processing - Payload Distribution sheet ('OR' tab, gid=322599307)
-    if is_or_sheet:
-        payload_sid = env_payload_sid or DEFAULT_OR_PAYLOAD_SHEET_ID
-        payload_gid = int(env_payload_gid_raw) if env_payload_gid_raw.isdigit() else DEFAULT_OR_PAYLOAD_GID
-        payload_tab = env_payload_tab or DEFAULT_OR_PAYLOAD_TAB
+    # 0a. Env-configured central payload sheet (no hardcoded sheet ID/URL)
+    if env_payload_sid:
+        payload_gid = int(env_payload_gid_raw) if env_payload_gid_raw.isdigit() else None
+        payload_tab = env_payload_tab or "OR"
         try:
             logger.info(
-                f"[{sheet_name}] Loading payloads from {payload_sid} (tab='{payload_tab}', gid={payload_gid})..."
+                f"[{sheet_name}] Loading payloads from env PAYLOAD_SHEET_ID={env_payload_sid} "
+                f"(tab='{payload_tab}', gid={payload_gid})..."
             )
-            p_sh = _open_sheet_with_primary_fallback(gc, payload_sid)
+            p_sh = _open_sheet_with_primary_fallback(gc, env_payload_sid)
             p_ws = None
-            try:
-                p_ws = next((w for w in p_sh.worksheets() if str(getattr(w, "id", "")) == str(payload_gid)), None)
-            except Exception:
-                p_ws = None
+            if payload_gid is not None:
+                try:
+                    p_ws = next((w for w in p_sh.worksheets() if str(getattr(w, "id", "")) == str(payload_gid)), None)
+                except Exception:
+                    p_ws = None
             if p_ws is None:
                 p_ws = p_sh.worksheet(payload_tab)
             raw_rows = p_ws.get_all_values()
             transformed_rows = _transform_compact_payload_rows(raw_rows)
             if len(transformed_rows) >= 3:
                 tab_title = getattr(p_ws, "title", payload_tab)
-                logger.info(f"[{sheet_name}] Loaded {len(transformed_rows)-2} payloads from '{tab_title}' ({payload_sid}).")
-                return transformed_rows, f"Payload Sheet ({payload_sid}) -> '{tab_title}' (gid={payload_gid})"
+                logger.info(f"[{sheet_name}] Loaded {len(transformed_rows)-2} payloads from '{tab_title}' ({env_payload_sid}).")
+                return transformed_rows, f"Env PAYLOAD_SHEET_ID ({env_payload_sid}) -> '{tab_title}'"
         except Exception as e:
-            logger.warning(f"[{sheet_name}] Failed to load payloads from {payload_sid} ({e}). Falling back to local 'Source Mapping'.")
+            logger.warning(f"[{sheet_name}] Failed to load payloads from env PAYLOAD_SHEET_ID={env_payload_sid} ({e}). Falling back to local 'Source Mapping'.")
 
     # 0b. Dedicated single-sheet fallback: local 'Source Mapping' tab on OR Console
     if sheet_id == OR_CONSOLE_SHEET_ID:
