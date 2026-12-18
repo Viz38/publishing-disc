@@ -76,6 +76,34 @@ def _norm_domain(domain: str) -> str:
     return re.sub(r"^www\.", "", _clean(domain).lower()).rstrip("/")
 
 
+def _is_vdtrxn_domain(domain: Any) -> bool:
+    """Return True if normalized domain is a `.vdtrxn` virtual domain."""
+    return _norm_domain(domain).endswith(".vdtrxn")
+
+
+def _has_vdtrxn_ss_prereqs(rec: Dict[str, Any], *, movements_synced: bool = False) -> bool:
+    """
+    Verify `.vdtrxn` exemption prerequisites before SS handoff:
+    SD, LD, Feed/Feed ID, and discovery movements must be complete.
+    """
+    has_cur_fields = bool(
+        _clean(rec.get("sd"))
+        and _clean(rec.get("ld"))
+        and (_clean(rec.get("feed")) or _clean(rec.get("feed_id")))
+    )
+    if not has_cur_fields:
+        return False
+    if "curation_handoff_ready" in rec and not (bool(rec.get("curation_handoff_ready")) or movements_synced):
+        return False
+    if "movements_complete" in rec and not (bool(rec.get("movements_complete")) or movements_synced):
+        return False
+    if "cf_if_done" in rec and not (bool(rec.get("cf_if_done")) or movements_synced):
+        return False
+    if "if_pf_done" in rec and not (bool(rec.get("if_pf_done")) or movements_synced):
+        return False
+    return True
+
+
 def is_feed_type_c(feed_id: str = "", feed_name: str = "") -> bool:
     """Return True if the feed maps deterministically to 'Type C' (no SS BM/SF required)."""
     ftype = _FEED_TYPE_BY_ID.get(_clean(feed_id), "") or _FEED_TYPE_BY_NAME.get(_clean(feed_name).lower(), "")
@@ -425,7 +453,7 @@ def build_ss_handoff_row(
       P: SS Status (skip)
     """
     norm_ctype = _normalize_curation_type(curation_type)
-    is_type_c = norm_ctype.lower() == "type c"
+    is_type_c = norm_ctype.lower() == "type c" and not bool(rec.get("force_ss_pending"))
     return [
         shared_ts,                                    # A: Shared to SS Timestamp
         _clean(rec.get("ticket_id")),                 # B: Ticket ID
@@ -484,8 +512,14 @@ def extract_published_records_from_main_rows(main_rows: Iterable[List[Any]]) -> 
         dom = _clean(row[1])
         if not dom or status == "rejected":
             continue
-        if status not in ("ready to pub", "published") and not _is_curation_handoff_ready(row):
+        curation_ready = _is_curation_handoff_ready(row)
+        if _is_vdtrxn_domain(dom):
+            if not curation_ready:
+                continue
+        elif status not in ("ready to pub", "published") and not curation_ready:
             continue
+        cf_done = len(row) > 23 and _clean(row[23]).lower() in ("yes", "done")
+        pf_done = len(row) > 24 and _clean(row[24]).lower() in ("yes", "done")
         records.append({
             "ticket_id": _clean(row[0]),
             "domain": dom,
@@ -494,6 +528,8 @@ def extract_published_records_from_main_rows(main_rows: Iterable[List[Any]]) -> 
             "ld": _clean(row[13]) if len(row) > 13 else "",
             "feed": _clean(row[18]) if len(row) > 18 else "",
             "feed_id": _clean(row[19]) if len(row) > 19 else "",
+            "curation_handoff_ready": curation_ready,
+            "movements_complete": bool(cf_done and pf_done),
         })
     return records
 
@@ -553,6 +589,7 @@ async def push_published_domains_to_ss(
             close_session = True
         tdp_ids_by_domain: Dict[str, str] = {}
         curation_types: Dict[str, str] = {}
+        vdtrxn_movements_synced: set = set()
         try:
             dom_feeds = [(_clean(r.get("domain")), _clean(r.get("feed_id")), _clean(r.get("feed"))) for r in pending]
             curation_types = await fetch_tracxn_curation_types(session, dom_feeds, token=token, tdp_out=tdp_ids_by_domain)
@@ -562,7 +599,9 @@ async def push_published_domains_to_ss(
                 missing_dom_feeds = [
                     (_clean(r.get("domain")), _clean(r.get("feed_id")), _clean(r.get("feed")))
                     for r in pending
-                    if not _clean(r.get("tdp_id")) and not tdp_ids_by_domain.get(_norm_domain(r.get("domain", "")))
+                    if not _clean(r.get("tdp_id"))
+                    and not tdp_ids_by_domain.get(_norm_domain(r.get("domain", "")))
+                    and not (_is_vdtrxn_domain(r.get("domain", "")) and not _has_vdtrxn_ss_prereqs(r))
                 ]
                 if not missing_dom_feeds:
                     break
@@ -577,7 +616,9 @@ async def push_published_domains_to_ss(
             # If tdpId is still missing after 3 retries, re-add SD/LD + Feed (using canonical Theme ID) + movements + hashtags
             still_missing = [
                 r for r in pending
-                if not _clean(r.get("tdp_id")) and not tdp_ids_by_domain.get(_norm_domain(r.get("domain", "")))
+                if not _clean(r.get("tdp_id"))
+                and not tdp_ids_by_domain.get(_norm_domain(r.get("domain", "")))
+                and not (_is_vdtrxn_domain(r.get("domain", "")) and not (_clean(r.get("sd")) and _clean(r.get("ld")) and (_clean(r.get("feed")) or _clean(r.get("feed_id")))))
             ]
             if still_missing:
                 from common.pipeline_engine import Return_Funnel_FeedWise, TRACXN_KEY_MANAGER, ensure_domain_hashtags_with_retry
@@ -619,21 +660,31 @@ async def push_published_domains_to_ss(
                             if isinstance(frow, (list, tuple)) and len(frow) > 6:
                                 _, if_fid = resolve_industry_funnel(_clean(frow[0]))
                                 pf_fid = _clean(frow[6])
+                                mv_cf_ok = False
+                                mv_pf_ok = False
                                 if if_fid:
-                                    await _tr_client.move_domain_funnel(
+                                    mv_cf_res = await _tr_client.move_domain_funnel(
                                         session, dp_id, cf_fid, None, None, if_fid, "SS Handoff retry CF->IF", token=token or None
                                     )
+                                    mv_cf_ok = str(mv_cf_res or "").strip().upper() in ("TRUE", "DONE", "YES", "MOVED", "MOVED_OUT")
                                 if if_fid and pf_fid:
-                                    await _tr_client.move_domain_funnel(
+                                    mv_pf_res = await _tr_client.move_domain_funnel(
                                         session, dp_id, if_fid, None, None, pf_fid, "SS Handoff retry IF->PF", token=token or None
                                     )
-                            await ensure_domain_hashtags_with_retry(
+                                    mv_pf_ok = str(mv_pf_res or "").strip().upper() in ("TRUE", "DONE", "YES", "MOVED", "MOVED_OUT")
+                            else:
+                                mv_cf_ok = False
+                                mv_pf_ok = False
+                            tag_res = await ensure_domain_hashtags_with_retry(
                                 dom_norm,
                                 ["bu_llm_industry_prediction", "bu_llm_feed_prediction", "bu_llm_discovery_processing"],
                                 token=token,
                                 session=session,
                                 domain_profile_id=dp_id,
                             )
+                            tag_ok = str(tag_res or "").strip().upper() in ("YES", "TRUE", "DONE")
+                            if mv_cf_ok and mv_pf_ok and tag_ok:
+                                vdtrxn_movements_synced.add(dom_norm)
                         except Exception as mv_exc:
                             logger.warning(f"SS Handoff: Movement/hashtag sync warning for '{dom_norm}': {mv_exc}")
                 # One final /api/2.2/domains fetch for any re-associated domains that didn't return tdpId inline
@@ -667,9 +718,15 @@ async def push_published_domains_to_ss(
             rec_with_tdp = dict(rec)
             if not _clean(rec_with_tdp.get("tdp_id")) and tdp_ids_by_domain.get(dom_norm):
                 rec_with_tdp["tdp_id"] = tdp_ids_by_domain[dom_norm]
-            if not _clean(rec_with_tdp.get("tdp_id")):
-                logger.warning(f"SS Handoff: Skipping '{dom}' because tdpId is still empty after retries.")
+            is_vd = _is_vdtrxn_domain(dom)
+            if is_vd and not _has_vdtrxn_ss_prereqs(rec_with_tdp, movements_synced=(dom_norm in vdtrxn_movements_synced)):
+                logger.warning(f"SS Handoff: Skipping '{dom}' (.vdtrxn) because SD/LD/Feed or discovery movements are incomplete.")
                 continue
+            if not _clean(rec_with_tdp.get("tdp_id")):
+                if not is_vd:
+                    logger.warning(f"SS Handoff: Skipping '{dom}' because tdpId is still empty after retries.")
+                    continue
+                rec_with_tdp["force_ss_pending"] = True
             rows_to_append.append(build_ss_handoff_row(rec_with_tdp, t_meta, ctype, shared_ts))
 
         if rows_to_append:

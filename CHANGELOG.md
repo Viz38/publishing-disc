@@ -1,6 +1,16 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-18] Exempt `.vdtrxn` from `tdpId` Gate in SS Handoff (Requiring SD/LD/Feed & Discovery Movements)
+Files changed:
+- `common/ss_handoff.py`
+- `Temp_Test/test_escalated_reject_seq_and_ss_gate.py`
+Reason:
+Exempted `.vdtrxn` virtual domains from the mandatory `tdpId` requirement in `push_published_domains_to_ss()` so they still reach the SS `OR` tab for BM and SF addition (`Col S` / `Col J` left blank when `tdpId` is absent), while strictly requiring `SD`, `LD`, `Feed`/`Feed ID`, and discovery movements (`CF->IF`, `IF->PF`, hashtags, `Eligible`) to be completed in both `extract_published_records_from_main_rows()` and `push_published_domains_to_ss()`.
+Related tests:
+- `python3 -m py_compile common/ss_handoff.py`
+- `python3 -m unittest Temp_Test.test_escalated_reject_seq_and_ss_gate.TestSequentialAndStatusFlows.test_vdtrxn_exempt_from_tdp_id_only_when_sd_ld_feed_and_movements_complete Temp_Test.test_escalated_reject_seq_and_ss_gate.TestSequentialAndStatusFlows.test_append_ss_handoff_retries_until_tdp_id_found_and_skips_missing Temp_Test.test_escalated_reject_seq_and_ss_gate.TestSequentialAndStatusFlows.test_push_published_domains_reassociates_feed_after_3_retries Temp_Test/test_ie_router_escalations.py -v` (10 passed, 0 failed)
+
 ## [2026-12-18] Reconcile `OR-Engine` `common/cpt_extractor.py` with Commit `1981344`
 Files changed:
 - `common/cpt_extractor.py`
