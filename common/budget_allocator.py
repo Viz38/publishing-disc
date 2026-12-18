@@ -3,7 +3,9 @@ Production Fleet Budget Allocation & Multi-Fleet Partitioning Engine.
 
 Reads master payloads and per-sheet budgets exclusively from the spreadsheet
 configured in `.env` (`PAYLOAD_BUDGET_SHEET_ID`, `PAYLOAD_BUDGET_GID`,
-`PAYLOAD_BUDGET_TAB_NAME` -> default `Production Budget Allocation`, gid=141654944).
+`PAYLOAD_BUDGET_TAB_NAME` -> default `FWD`, gid=2007978385).
+Supports both the 1-header-row `FWD` layout (Row 1 headers, data Row 2+)
+and legacy 2-header-row `Production Budget Allocation` / `Test Fleet` layouts.
 """
 
 import logging
@@ -15,12 +17,12 @@ logger = logging.getLogger(__name__)
 
 def get_master_budget_sheet_id() -> str:
     return os.getenv(
-        "PAYLOAD_BUDGET_SHEET_ID", "1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA"
+        "PAYLOAD_BUDGET_SHEET_ID", "1lbxBXDeqhMzJDmJ7sDFDdKKiEz5YnH_22t21Seu3xhE"
     ).strip()
 
 
 def get_master_budget_gid() -> Optional[int]:
-    raw = os.getenv("PAYLOAD_BUDGET_GID", "141654944").strip()
+    raw = os.getenv("PAYLOAD_BUDGET_GID", "2007978385").strip()
     try:
         return int(raw) if raw else None
     except ValueError:
@@ -28,7 +30,7 @@ def get_master_budget_gid() -> Optional[int]:
 
 
 def get_prod_budget_tab_name() -> str:
-    return os.getenv("PAYLOAD_BUDGET_TAB_NAME", "Production Budget Allocation").strip() or "Production Budget Allocation"
+    return os.getenv("PAYLOAD_BUDGET_TAB_NAME", "FWD").strip() or "FWD"
 
 
 MASTER_BUDGET_SPREADSHEET_ID = get_master_budget_sheet_id()
@@ -147,56 +149,125 @@ def load_payload_rows_for_sheet(
             master_ws = master_sh.worksheet(target_ws_name)
 
         raw_rows = master_ws.get_all_values()
-        if len(raw_rows) < 3:
+        if len(raw_rows) < 2:
             return [], f"Master sheet '{target_ws_name}' has no payload rows"
 
-        transformed_rows = [raw_rows[0], raw_rows[1]]
-        header_col_count = len(raw_rows[1])
-        is_single_sheet_schema = (target_ws_name == TEST_BUDGET_WORKSHEET_NAME) or (header_col_count <= 12)
-
-        if is_single_sheet_schema:
-            sheet_col_idx = 8
-            payload_col_idx = 9
-            platform_payload_col_idx = 10
-            platform_link_col_idx = 11
+        row0_norm = {c.strip().lower() for c in raw_rows[0] if c and c.strip()}
+        is_row0_header = ("filter group name" in row0_norm) and (
+            "payload" in row0_norm or "overall fleet budget" in row0_norm or "sub filter payload" in row0_norm
+        )
+        if is_row0_header:
+            header_row = raw_rows[0]
+            data_start_idx = 1
+            transformed_rows = [
+                ["MASTER PAYLOADS — " + target_ws_name],
+                [
+                    "Filter Group Name",
+                    "Sub Filter Name",
+                    "Filter ID",
+                    "Sub Filter Payload",
+                    "FunnelGroupID",
+                    f"Sheet {resolved_num} Budget",
+                    "funnelId",
+                    "FilterGroup Wise Funnel Selection >>",
+                    "",
+                    "",
+                    "Payload",
+                    "Platform Payload",
+                    "Platform Link",
+                ],
+            ]
         else:
-            sheet_col_idx = 7 + resolved_num
-            payload_col_idx = 12
-            platform_payload_col_idx = 13
-            platform_link_col_idx = 14
+            if len(raw_rows) < 3:
+                return [], f"Master sheet '{target_ws_name}' has no payload rows"
+            header_row = raw_rows[1]
+            data_start_idx = 2
+            transformed_rows = [raw_rows[0], raw_rows[1]]
 
-        for idx in range(2, len(raw_rows)):
+        hdr_map: Dict[str, int] = {
+            c.strip().lower(): i for i, c in enumerate(header_row) if c and str(c).strip()
+        }
+        has_named_headers = "filter group name" in hdr_map
+
+        def _col(name: str, default_idx: Optional[int] = None) -> Optional[int]:
+            return hdr_map.get(name.strip().lower(), default_idx)
+
+        def _get(r_vals: List[str], col_idx: Optional[int], default: str = "") -> str:
+            if col_idx is None or col_idx < 0 or col_idx >= len(r_vals):
+                return default
+            return str(r_vals[col_idx] or "")
+
+        header_col_count = len(header_row)
+        is_single_sheet_schema = (target_ws_name == TEST_BUDGET_WORKSHEET_NAME) or (
+            not has_named_headers and header_col_count <= 12
+        )
+
+        if has_named_headers:
+            fg_name_idx = _col("filter group name", 0)
+            sf_name_idx = _col("sub filter name")
+            fid_idx = _col("filter id")
+            fgid_idx = _col("funnelgroupid")
+            overall_idx = _col("overall fleet budget")
+            fnid_idx = _col("funnelid")
+            sel_idx = next((i for k, i in hdr_map.items() if "funnel selection" in k), None)
+            sheet_col_idx = _col(f"sheet {resolved_num} budget")
+            payload_col_idx = _col("new updated payload")
+            sub_payload_idx = _col("payload", _col("sub filter payload"))
+            platform_payload_col_idx = _col("platform payload")
+            platform_link_col_idx = _col("platform link")
+        else:
+            fg_name_idx = 0
+            sf_name_idx = 1
+            fid_idx = 2
+            sub_payload_idx = 3
+            fgid_idx = 4
+            overall_idx = 5
+            fnid_idx = 6
+            sel_idx = 7
+            sheet_col_idx = 8 if is_single_sheet_schema else (7 + resolved_num)
+            payload_col_idx = 9 if is_single_sheet_schema else 12
+            platform_payload_col_idx = 10 if is_single_sheet_schema else 13
+            platform_link_col_idx = 11 if is_single_sheet_schema else 14
+
+        for idx in range(data_start_idx, len(raw_rows)):
             r = raw_rows[idx]
             if not r or not any(c.strip() for c in r[:4]):
                 continue
-            b_str = r[5].replace(",", "").strip() if len(r) > 5 else "0"
+            b_str = _get(r, overall_idx, "0").replace(",", "").strip()
             try:
                 overall_b = int(b_str)
             except ValueError:
                 overall_b = 0
 
             sheet_b_val = None
-            if len(r) > sheet_col_idx:
-                s_str = r[sheet_col_idx].replace(",", "").strip()
+            if sheet_col_idx is not None:
+                s_str = _get(r, sheet_col_idx, "").replace(",", "").strip()
                 if s_str.isdigit():
                     sheet_b_val = int(s_str)
             if sheet_b_val is None:
                 sheet_b_val = overall_b if is_single_sheet_schema else get_sheet_budget_slice(overall_b, resolved_num)
 
+            primary_payload = _get(r, payload_col_idx).strip() or _get(r, sub_payload_idx).strip()
+            platform_link = _get(r, platform_link_col_idx).strip()
+            filter_id_val = _get(r, fid_idx).strip()
+            if not filter_id_val and platform_link:
+                filter_id_val = platform_link.rstrip("/").split("/")[-1]
+            funnel_id_val = _get(r, fnid_idx).strip() or "5dc559138787070a80be21ba"
+
             transformed_rows.append([
-                r[0] if len(r) > 0 else "",
-                r[1] if len(r) > 1 else "",
-                r[2] if len(r) > 2 else "",
-                r[3] if len(r) > 3 else "",
-                r[4] if len(r) > 4 else "",
+                _get(r, fg_name_idx).strip(),
+                _get(r, sf_name_idx).strip(),
+                filter_id_val,
+                primary_payload,
+                _get(r, fgid_idx).strip(),
                 str(sheet_b_val),
-                r[6] if len(r) > 6 else "",
-                r[7] if len(r) > 7 else "All",
+                funnel_id_val,
+                _get(r, sel_idx, "All").strip() or "All",
                 "",
                 "",
-                r[payload_col_idx] if len(r) > payload_col_idx else "",
-                r[platform_payload_col_idx] if len(r) > platform_payload_col_idx else "",
-                r[platform_link_col_idx] if len(r) > platform_link_col_idx else "",
+                primary_payload,
+                _get(r, platform_payload_col_idx).strip() or primary_payload,
+                platform_link,
             ])
 
         logger.info(

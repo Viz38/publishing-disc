@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-18] Switch Master Payload & Budget Source to New Sheet (`FWD` gid=2007978385)
+Files changed:
+- `common/budget_allocator.py`
+- `.env`, `Temp_Test/.env.5321` (local/desktop env only, gitignored)
+- Google Sheet `1lbxBXDeqhMzJDmJ7sDFDdKKiEz5YnH_22t21Seu3xhE` (`FWD` tab `gid=2007978385`)
+Reason:
+1. Expanded `FWD` tab (`Cols E..L`) with `Sub Filter Name`, `Filter ID`, `FunnelGroupID`, `funnelId` (joined from `All` tab across all 321 rows) and dynamic 4-way budget split formulas (`Sheet 1 Budget` .. `Sheet 4 Budget` totaling 60,000: `15,029 + 15,005 + 14,988 + 14,978`).
+2. Updated `common/budget_allocator.py` to support both Row-1 header schemas (`FWD`, 12 cols) and legacy Row-2 header schemas (`Production Budget Allocation`), mapping columns dynamically by header name and updating defaults to `PAYLOAD_BUDGET_SHEET_ID=1lbxBXDeqhMzJDmJ7sDFDdKKiEz5YnH_22t21Seu3xhE`, `PAYLOAD_BUDGET_GID=2007978385`, `PAYLOAD_BUDGET_TAB_NAME=FWD`.
+Related tests:
+- Live `load_payload_rows_for_sheet` across Sheets 1–4 (`321` rows each, `missing_meta=0`, sums `15,029/15,005/14,988/14,978 = 60,000`)
+- `Temp_Test/test_audit_fixes_redirection_and_gating.py`, `test_budget_allocator_uses_env_only_no_legacy_fallback`, `Temp_Test/test_openrequest_or_snooze_p0.py` (18/18 passed)
+
 ## [2026-12-18] Audit Fixes: Redirecting domainProfileId, Tracxn Primary Creation, Row Switch Propagation & Industry->Feed->FeedCheck Gating
 Files changed:
 - `common/redirecting_exporter.py`
