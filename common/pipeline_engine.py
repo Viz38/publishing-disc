@@ -581,6 +581,13 @@ def is_row_fully_completed(row: list) -> bool:
             return True
         return False
 
+    # If SD and LD are present and Industry prediction is missing/failed, reattempt in the next pass until Industry is generated.
+    sr_sd_chk = str(row[COL_SD] or "").strip() if len(row) > COL_SD else ""
+    sr_ld_chk = str(row[COL_LD] or "").strip() if len(row) > COL_LD else ""
+    if_num_chk = str(row[COL_IF_NUM] or "").strip().upper() if len(row) > COL_IF_NUM else ""
+    if is_valid_sd_ld(sr_sd_chk, sr_ld_chk) and if_num_chk in ("", "FAILED", "ERROR", "NONE"):
+        return False
+
     pub_st = str(row[COL_PUBLISHED_STATUS]).strip().upper() if len(row) > COL_PUBLISHED_STATUS else ""
     if pub_st in ("PUBLISHED", "ALREADY_PUBLISHED", "REJECTED", "SNOOZED"):
         return True
@@ -4911,7 +4918,7 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
     if len(row) > OP_IDX_FEED_NUM and safe_str(row[OP_IDX_FEED_NUM]).strip():
         output_data_feed = safe_str(row[OP_IDX_FEED_NUM]).strip()
         logging.info(f"Smart resume: reusing existing Feed prediction for {domain}: {output_data_feed}")
-    elif output_data_if_validation and ((EXTRACTING_SHEET_NAME == CF_EXTRACTING_SHEET_NAME and "Yes" in output_data_if_validation) or (EXTRACTING_SHEET_NAME == IF_EXTRACTING_SHEET_NAME and "Yes" in output_data_if_validation)): # and "Different IF Found" in output_data_if_validation  #outputData_IF_Validation.indexOf("Yes") >= 0
+    elif (output_data_if_id or output_data_if_name) and not classify_terminal_if_action(output_data_if_id or output_data_if_name) and output_data_if_validation and ((EXTRACTING_SHEET_NAME == CF_EXTRACTING_SHEET_NAME and "Yes" in output_data_if_validation) or (EXTRACTING_SHEET_NAME == IF_EXTRACTING_SHEET_NAME and "Yes" in output_data_if_validation)): # and "Different IF Found" in output_data_if_validation  #outputData_IF_Validation.indexOf("Yes") >= 0
 
 
         _feed_fp_src = config_funnel_name_prompt
@@ -5104,7 +5111,7 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
     if feed_check_result:
         feed_check_result = parse_feed_check_verdict(feed_check_result)
     feed_check_input = (input_data_summery or final_raw_data or ld_for_predictions or "").strip()
-    if final_feed_name and feed_check_input and not feed_check_result and mode not in ("phase1", "phase2", "phase3"):
+    if industry_funnel_id and final_feed_name and feed_check_input and not feed_check_result and mode not in ("phase1", "phase2", "phase3"):
         try:
             cp_fc = _RUN_CACHE.get("centralised_prompts") if isinstance(_RUN_CACHE, dict) else None
             if not cp_fc and client is not None and Config_Sheet_ID:
@@ -5136,7 +5143,7 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
         and bool(publish_funnel_id)
         and is_valid_sd_ld(sr_sd, sr_ld)
         and not is_feed_rejected
-        and (not feed_check_result or feed_check_result.strip().lower().startswith("yes"))
+        and feed_check_result.strip().lower().startswith("yes")
     )
 
     #********************************************* Write API - Industry Funnel ************************************************
