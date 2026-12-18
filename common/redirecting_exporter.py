@@ -12,7 +12,7 @@ import logging
 import os
 import re
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 import requests
@@ -90,13 +90,17 @@ def lookup_primary_domain_profile_ids(
                         "Content-Type": "application/json",
                         "X-Request-Source": TRACXN_REQUEST_SOURCE,
                     },
-                    json={"dataset": "tracxn", "filter": {"domain": batch}, "size": len(batch)},
+                    json={"dataset": "internal", "filter": {"domain": batch}, "size": len(batch)},
                     timeout=30,
                 )
                 if resp.status_code == 200:
                     for item in resp.json().get("result", []):
                         d = normalize_host(item.get("domain", ""))
-                        pid = str(item.get("domainProfileId") or item.get("id") or "").strip()
+                        pid = (
+                            str(item.get("domainProfileId") or "").strip()
+                            if "domainProfileId" in item
+                            else str(item.get("id") or "").strip()
+                        )
                         if d and pid:
                             out[d] = pid
                     break
@@ -117,7 +121,7 @@ def resolve_or_create_primary_domain(
 ) -> Tuple[str, str, bool]:
     """
     Resolve `domainProfileId` for `primary_domain` on Tracxn.
-    If not present on Tracxn yet, creates it via `common.domain_creator.resolve_or_create_domain_ids`.
+    If not present on Tracxn yet, creates it via `common.domain_creator.ensure_domains_on_tracxn`.
     Returns `(normalized_host, domain_profile_id, was_created)`.
     """
     host = normalize_host(primary_domain)
@@ -127,9 +131,9 @@ def resolve_or_create_primary_domain(
     if existing.get(host):
         return host, existing[host], False
     try:
-        from common.domain_creator import resolve_or_create_domain_ids
+        from common.domain_creator import ensure_domains_on_tracxn
 
-        res = resolve_or_create_domain_ids([host]) or {}
+        res = ensure_domains_on_tracxn([host]) or {}
         info = res.get(host) or {}
         dp_id = str(info.get("domain_profile_id") or "").strip()
         status = str(info.get("status") or "").strip().lower()

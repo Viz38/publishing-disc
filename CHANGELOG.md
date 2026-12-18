@@ -1,6 +1,22 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-18] Audit Fixes: Redirecting domainProfileId, Tracxn Primary Creation, Row Switch Propagation & Industry->Feed->FeedCheck Gating
+Files changed:
+- `common/redirecting_exporter.py`
+- `common/pipeline_engine.py`
+- `common/domain_creator.py`
+- `Sheet1/api.py`, `Sheet2/api.py`, `Sheet3/api.py`, `Sheet4/api.py`
+Reason:
+1. **Fixed `NameError` & `ImportError` in `common/redirecting_exporter.py`**: Imported missing `Tuple` from `typing`; fixed `resolve_or_create_primary_domain()` to call `ensure_domains_on_tracxn` in `common/domain_creator.py` (instead of nonexistent `resolve_or_create_domain_ids`); queried `"dataset": "internal"` in `lookup_primary_domain_profile_ids()` and read `domainProfileId` strictly when present (fixing `privateId` writeback bug).
+2. **Fixed Redirection In-Place Switch & Streaming Persistence (`common/pipeline_engine.py`)**: Extracted `_handle_redirection_with_create()` shared by both `classify_website` and `probe_homepage_for_tc`; corrected Central Funnel ID from `60e553655972226e0c21b002` to `5dc559138787070a80be21ba` (`CENTRAL FUNNEL`, Payload `REDICRECTED_NEW_DOMAIN`); fixed Block 1 fall-through that previously still returned `SKIPPED`; reset stale `tc_*`/`row_is_p0` state, re-probed URLs in Block 2, and propagated `input_write_data` + switched `domain` into `sheet_write_queue` for streaming (`write_to_sheet=False`) mode.
+3. **Fixed `is_row_fully_completed()` & Smart-Resume Placeholder Reuse**: Moved the missing-Industry (`SD`/`LD` present) retry check after terminal `PUBLISHED`/`SNOOZED`/`SKIPPED_UNASSIGNABLE` checks, and prevented `Extract_AI_Engine_Output()` from reusing `"FAILED"`/`"ERROR"`/`"NONE"` in `OP_IDX_IF_NUM`/`OP_IDX_FEED_NUM` while enforcing `Industry -> Feed -> Feed Check == Yes -> Discovery` gating.
+4. **Autonomous Daily Guardian (`Sheet1..4/api.py`)**: Resumes from Row 3 instead of clearing the sheet on mid-day `today_run_retry_interrupted`.
+Related tests:
+- `Temp_Test/test_audit_fixes_redirection_and_gating.py` (5/5 passed)
+- `Temp_Test/test_openrequest_or_snooze_p0.py` (12/12 passed)
+- `Temp_Test/test_railway_api_and_cdp_speedup.py` (3/3 passed)
+
 ## [2026-12-18] Sheetless Railway FastAPI Batch Client, Serper Publish-Bar Gate & Sheet NIM Overflow
 Files changed:
 - `common/cpt_extractor.py`

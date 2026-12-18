@@ -581,16 +581,24 @@ def is_row_fully_completed(row: list) -> bool:
             return True
         return False
 
-    # If SD and LD are present and Industry prediction is missing/failed, reattempt in the next pass until Industry is generated.
-    sr_sd_chk = str(row[COL_SD] or "").strip() if len(row) > COL_SD else ""
-    sr_ld_chk = str(row[COL_LD] or "").strip() if len(row) > COL_LD else ""
-    if_num_chk = str(row[COL_IF_NUM] or "").strip().upper() if len(row) > COL_IF_NUM else ""
-    if is_valid_sd_ld(sr_sd_chk, sr_ld_chk) and if_num_chk in ("", "FAILED", "ERROR", "NONE"):
-        return False
-
     pub_st = str(row[COL_PUBLISHED_STATUS]).strip().upper() if len(row) > COL_PUBLISHED_STATUS else ""
     if pub_st in ("PUBLISHED", "ALREADY_PUBLISHED", "REJECTED", "SNOOZED"):
         return True
+
+    cf_st_chk = str(row[OP_IDX_CF_IF_STATUS] or "").strip().upper() if len(row) > OP_IDX_CF_IF_STATUS else ""
+    if cf_st_chk == "SKIPPED_UNASSIGNABLE":
+        return True
+
+    # If SD and LD are present and Industry prediction is missing/failed on a non-terminal row, reattempt until Industry is generated.
+    sr_sd_chk = str(row[COL_SD] or "").strip() if len(row) > COL_SD else ""
+    sr_ld_chk = str(row[COL_LD] or "").strip() if len(row) > COL_LD else ""
+    if_num_chk = str(row[COL_IF_NUM] or "").strip().upper() if len(row) > COL_IF_NUM else ""
+    if (
+        cf_st_chk not in ("MARKED_IRRELEVANT", "ESCALATED", "SNOOZED", "MARKED_FOR_LATER")
+        and is_valid_sd_ld(sr_sd_chk, sr_ld_chk)
+        and if_num_chk in ("", "FAILED", "ERROR", "NONE", "NAN", "NULL")
+    ):
+        return False
 
     # If movements are DONE but domain is not yet published AND now qualifies under CDP rules
     # (Company Name + >=1 of FY/Address/LinkedIn), reopen it so the engine publishes & hands off to SS.
@@ -4648,25 +4656,27 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
         output_data_if_name = ""
         output_data_if_id = ""
 
-        if len(row) > OP_IDX_IF_NUM and safe_str(row[OP_IDX_IF_NUM]).strip():
-            output_data_if = safe_str(row[OP_IDX_IF_NUM]).strip()
-            if len(row) > OP_IDX_IF_NAME and safe_str(row[OP_IDX_IF_NAME]).strip():
-                output_data_if_name = safe_str(row[OP_IDX_IF_NAME]).strip()
-            if len(row) > OP_IDX_IF_ID and safe_str(row[OP_IDX_IF_ID]).strip():
-                output_data_if_id = safe_str(row[OP_IDX_IF_ID]).strip()
-            if not output_data_if_name or not output_data_if_id:
+        _existing_if_raw = safe_str(row[OP_IDX_IF_NUM]).strip() if len(row) > OP_IDX_IF_NUM else ""
+        if _existing_if_raw and _existing_if_raw.upper() not in ("FAILED", "ERROR", "NONE", "NAN", "NULL"):
+            _cand_if_name = safe_str(row[OP_IDX_IF_NAME]).strip() if len(row) > OP_IDX_IF_NAME else ""
+            _cand_if_id = safe_str(row[OP_IDX_IF_ID]).strip() if len(row) > OP_IDX_IF_ID else ""
+            if not _cand_if_name or not _cand_if_id:
                 res_name, res_id = _resolve_if_output_dynamically(
-                    output_data_if,
+                    _existing_if_raw,
                     config_funnel_prompt=config_funnel_prompt,
                     config_funnel_name_prompt=config_funnel_name_prompt,
                     config_funnel_id_prompt=config_funnel_id_prompt,
                     if_prompt_text=if_pred_base_prompt,
                 )
                 if res_name and res_id:
-                    output_data_if_name = output_data_if_name or res_name
-                    output_data_if_id = output_data_if_id or res_id
-            logging.info(f"Smart resume: reusing existing IF prediction for {domain}: {output_data_if}")
-        elif ld_for_predictions:
+                    _cand_if_name = _cand_if_name or res_name
+                    _cand_if_id = _cand_if_id or res_id
+            if _cand_if_id or _cand_if_name or classify_terminal_if_action(_existing_if_raw):
+                output_data_if = _existing_if_raw
+                output_data_if_name = _cand_if_name
+                output_data_if_id = _cand_if_id
+                logging.info(f"Smart resume: reusing existing IF prediction for {domain}: {output_data_if}")
+        if not output_data_if and ld_for_predictions:
             cp_if = _RUN_CACHE.get("centralised_prompts") if isinstance(_RUN_CACHE, dict) else {}
             base_prompt_for_if = (cp_if or {}).get("industry_prompt") or if_pred_base_prompt
             input_data_for_if = Utility_Replace_Response(
@@ -4915,8 +4925,9 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
     date_prompt_for_feed_cache_id = ""
     output_data_feed = ""
 
-    if len(row) > OP_IDX_FEED_NUM and safe_str(row[OP_IDX_FEED_NUM]).strip():
-        output_data_feed = safe_str(row[OP_IDX_FEED_NUM]).strip()
+    _existing_feed_raw = safe_str(row[OP_IDX_FEED_NUM]).strip() if len(row) > OP_IDX_FEED_NUM else ""
+    if _existing_feed_raw and _existing_feed_raw.upper() not in ("FAILED", "ERROR", "NONE", "NAN", "NULL"):
+        output_data_feed = _existing_feed_raw
         logging.info(f"Smart resume: reusing existing Feed prediction for {domain}: {output_data_feed}")
     elif (output_data_if_id or output_data_if_name) and not classify_terminal_if_action(output_data_if_id or output_data_if_name) and output_data_if_validation and ((EXTRACTING_SHEET_NAME == CF_EXTRACTING_SHEET_NAME and "Yes" in output_data_if_validation) or (EXTRACTING_SHEET_NAME == IF_EXTRACTING_SHEET_NAME and "Yes" in output_data_if_validation)): # and "Different IF Found" in output_data_if_validation  #outputData_IF_Validation.indexOf("Yes") >= 0
 
@@ -5364,6 +5375,72 @@ def is_permanent_tc_dns_error(error_code: str, error_reason: str) -> bool:
     return any(marker in combined for marker in _PERMANENT_TC_DNS_MARKERS)
 
 
+async def _handle_redirection_with_create(
+    row_data: list,
+    old_domain: str,
+    dest_url: str,
+    row_num: int,
+    client: Any,
+    sheet_id: str,
+    sheet_name: str,
+    write_to_sheet: bool,
+) -> Optional[Tuple[str, List[str]]]:
+    """
+    Export redirecting record to Redirecting Sheet, check if primary domain exists on Tracxn,
+    and if missing create it on Tracxn and rewrite Cols A..Q (`row_data[:17]`) in-place.
+    Returns `(new_domain, row_data[:17])` when created & switched, else `None`.
+    """
+    fg_name = safe_str(row_data[3]).strip() if len(row_data) > 3 else ""
+    sf_name = safe_str(row_data[5]).strip() if len(row_data) > 5 else ""
+    dpid_r = safe_str(row_data[10]).strip() if len(row_data) > 10 else ""
+
+    new_dom, new_dp_id, was_created = "", "", False
+    try:
+        new_dom, new_dp_id, was_created = await asyncio.to_thread(
+            resolve_or_create_primary_domain, dest_url
+        )
+    except Exception as cre_err:
+        logging.warning(f"Primary domain create check warning for {dest_url}: {cre_err}")
+
+    try:
+        await asyncio.to_thread(
+            push_redirecting_domains_to_sheet,
+            [{
+                "filter_group_name": fg_name,
+                "sub_filter_name": sf_name,
+                "primary_domain": dest_url,
+                "primary_profile_id": new_dp_id,
+                "redirecting_domain": old_domain,
+                "redirecting_profile_id": dpid_r,
+            }],
+        )
+    except Exception as red_err:
+        logging.warning(f"Redirecting sheet export warning for {old_domain}: {red_err}")
+
+    if not (was_created and new_dom and new_dp_id):
+        return None
+
+    cf_fid = (
+        getattr(TRACXN_CLIENT, "CENTRAL_FUNNEL_ID", "5dc559138787070a80be21ba")
+        if ("TRACXN_CLIENT" in globals() and TRACXN_CLIENT is not None)
+        else "5dc559138787070a80be21ba"
+    )
+    while len(row_data) < TOTAL_SCHEMA_COLUMNS:
+        row_data.append("")
+    for idx_clr in range(len(row_data)):
+        row_data[idx_clr] = ""
+    row_data[0] = new_dom
+    row_data[1] = "CENTRAL FUNNEL"
+    row_data[2] = cf_fid
+    row_data[7] = "REDICRECTED_NEW_DOMAIN"
+    row_data[10] = new_dp_id
+    input_17 = list(row_data[:17])
+    if write_to_sheet:
+        await write_sheet_data(client, sheet_id, sheet_name, [input_17], row_num, 1)
+    logging.info(f"🆕 Created primary domain {new_dom} ({new_dp_id}) on Tracxn; switching row {row_num} from {old_domain} to process it.")
+    return new_dom, input_17
+
+
 def should_fallback_to_waterfall_after_tc(
     home_body: str,
     tc_status: str,
@@ -5458,6 +5535,7 @@ async def Integrated_Process_domain(
                 created_timestamp = time.time()
             home_body = ""
             wf_raw_html = ""
+            redirected_input_row_17: Optional[List[str]] = None
             row_is_p0 = is_p0_payload(rowData)
 
             async def _apply_non_p0_snooze_if_needed(days: str, reason_msg: str) -> str:
@@ -5514,74 +5592,51 @@ async def Integrated_Process_domain(
                 cls_status, cls_reason, cls_final_url = await classify_website(domain, session=session)
                 engineClearedStatus = cls_status
                 if cls_status in TERMINAL_SKIP_STATUSES:
-                    logging.info(f"Pre-scrape classification for {domain}: {cls_status} ({cls_reason}). Skipping TC/Waterfall and downstream processing.")
-                    snooze_st = ""
+                    switched_res = None
                     if cls_status == "REDIRECTION" and cls_final_url:
-                        try:
-                            fg_name = safe_str(rowData[3]).strip() if len(rowData) > 3 else ""
-                            sf_name = safe_str(rowData[5]).strip() if len(rowData) > 5 else ""
-                            dpid_r = safe_str(rowData[10]).strip() if len(rowData) > 10 else ""
-                            await asyncio.to_thread(
-                                push_redirecting_domains_to_sheet,
-                                [{
-                                    "filter_group_name": fg_name,
-                                    "sub_filter_name": sf_name,
-                                    "primary_domain": cls_final_url,
-                                    "redirecting_domain": domain,
-                                    "redirecting_profile_id": dpid_r,
-                                }],
-                            )
-                        except Exception as red_err:
-                            logging.warning(f"Redirecting sheet export warning for {domain}: {red_err}")
-                        try:
-                            new_dom, new_dp_id, was_created = await asyncio.to_thread(
-                                resolve_or_create_primary_domain, cls_final_url
-                            )
-                            if was_created and new_dom and new_dp_id:
-                                cf_fid = os.getenv("CF_FUNNEL_ID", "60e553655972226e0c21b002").strip()
-                                while len(rowData) < 17:
-                                    rowData.append("")
-                                for idx_clr in range(17):
-                                    rowData[idx_clr] = ""
-                                rowData[0] = new_dom
-                                rowData[2] = cf_fid
-                                rowData[7] = "REDICRECTED_NEW_DOMAIN"
-                                rowData[10] = new_dp_id
-                                domain = new_dom
-                                engineClearedStatus = ""
-                                if write_to_sheet:
-                                    await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [rowData[:17]], row, 1)
-                                logging.info(f"🆕 Created primary domain {new_dom} ({new_dp_id}) on Tracxn; switching row {row} to process it.")
-                        except Exception as cre_err:
-                            logging.warning(f"Primary domain create check warning for {cls_final_url}: {cre_err}")
-                    if cls_status == "PARKED":
-                        snooze_st = await _apply_non_p0_snooze_if_needed("90", f"Domain is parked ({cls_reason}) - snoozed for 90 days")
-                    elif cls_status == "NOT WORKING":
-                        snooze_st = await _apply_non_p0_snooze_if_needed("90", f"Website is not working ({cls_reason}) - snoozed for 90 days")
-                    man_team_pre = "Discovery - Manual" if (row_is_p0 and cls_status in ("PARKED", "NOT WORKING")) else ""
-                    LOCAL_CACHE.save_record(domain, {
-                        "engineClearedStatus": cls_status,
-                        "tc_final_url": cls_final_url,
-                        "cf_if_status": snooze_st,
-                        "manual_team": man_team_pre,
-                        "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
-                    })
-                    if write_to_sheet:
-                        await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [[cls_status]], row, COL_CRAWLING_STATUS + 1)
-                        if snooze_st:
-                            await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [[snooze_st, datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")]], row, COL_WRITE_API_STATUS + 1)
-                        if man_team_pre:
-                            await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [[man_team_pre]], row, COL_MANUAL_WORK + 1)
-                    return {
-                        "tc_status": "SKIPPED",
-                        "domain": domain,
-                        "row": row,
-                        "summary_status": "",
-                        "summary": "",
-                        "rowData": rowData,
-                        "write_data": [cls_status],
-                        "start_col": COL_CRAWLING_STATUS + 1,
-                    }
+                        switched_res = await _handle_redirection_with_create(
+                            rowData, domain, cls_final_url, row, client, SHEET_ID, EXTRACTING_SHEET_NAME, write_to_sheet
+                        )
+                    if switched_res:
+                        domain, redirected_input_row_17 = switched_res
+                        row_is_p0 = False
+                        engineClearedStatus = ""
+                        tc_job_id = tc_job_gen_time = tc_status = tc_final_url = ""
+                        tc_s3_html = tc_s3_markdown = tc_http_status = tc_signals = ""
+                        tc_done_ts_val = tc_done_url_val = tc_error_code = tc_error_reason = ""
+                        home_body = wf_raw_html = scrappingBeautySoup = tc_raw_html = ""
+                        created_timestamp = time.time()
+                    else:
+                        logging.info(f"Pre-scrape classification for {domain}: {cls_status} ({cls_reason}). Skipping TC/Waterfall and downstream processing.")
+                        snooze_st = ""
+                        if cls_status == "PARKED":
+                            snooze_st = await _apply_non_p0_snooze_if_needed("90", f"Domain is parked ({cls_reason}) - snoozed for 90 days")
+                        elif cls_status == "NOT WORKING":
+                            snooze_st = await _apply_non_p0_snooze_if_needed("90", f"Website is not working ({cls_reason}) - snoozed for 90 days")
+                        man_team_pre = "Discovery - Manual" if (row_is_p0 and cls_status in ("PARKED", "NOT WORKING")) else ""
+                        LOCAL_CACHE.save_record(domain, {
+                            "engineClearedStatus": cls_status,
+                            "tc_final_url": cls_final_url,
+                            "cf_if_status": snooze_st,
+                            "manual_team": man_team_pre,
+                            "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
+                        })
+                        if write_to_sheet:
+                            await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [[cls_status]], row, COL_CRAWLING_STATUS + 1)
+                            if snooze_st:
+                                await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [[snooze_st, datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")]], row, COL_WRITE_API_STATUS + 1)
+                            if man_team_pre:
+                                await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [[man_team_pre]], row, COL_MANUAL_WORK + 1)
+                        return {
+                            "tc_status": "SKIPPED",
+                            "domain": domain,
+                            "row": row,
+                            "summary_status": "",
+                            "summary": "",
+                            "rowData": rowData,
+                            "write_data": [cls_status],
+                            "start_col": COL_CRAWLING_STATUS + 1,
+                        }
             wf_only_mode = is_waterfall_only_today(_SHEET_DIR)
             just_generated_tc = False
             if not home_body and engineClearedStatus.strip().upper() not in TERMINAL_SKIP_STATUSES:
@@ -5659,43 +5714,20 @@ async def Integrated_Process_domain(
                         probe_st = str(probe.get("status") or "").strip().upper()
                         probe_dest = str(probe.get("primary_domain") or probe.get("final_url") or "").strip()
                         if probe_st in ("REDIRECTING", "REDIRECTION") and probe_dest:
-                            try:
-                                await asyncio.to_thread(
-                                    push_redirecting_domains_to_sheet,
-                                    [{
-                                        "filter_group_name": safe_str(rowData[3]).strip() if len(rowData) > 3 else "",
-                                        "sub_filter_name": safe_str(rowData[5]).strip() if len(rowData) > 5 else "",
-                                        "primary_domain": probe_dest,
-                                        "redirecting_domain": domain,
-                                        "redirecting_profile_id": safe_str(rowData[10]).strip() if len(rowData) > 10 else "",
-                                    }],
-                                )
-                            except Exception as red_err:
-                                logging.warning(f"Redirecting sheet export warning for {domain}: {red_err}")
-                            switched_to_new = False
-                            try:
-                                new_dom, new_dp_id, was_created = await asyncio.to_thread(
-                                    resolve_or_create_primary_domain, probe_dest
-                                )
-                                if was_created and new_dom and new_dp_id:
-                                    cf_fid = os.getenv("CF_FUNNEL_ID", "60e553655972226e0c21b002").strip()
-                                    while len(rowData) < 17:
-                                        rowData.append("")
-                                    for idx_clr in range(17):
-                                        rowData[idx_clr] = ""
-                                    rowData[0] = new_dom
-                                    rowData[2] = cf_fid
-                                    rowData[7] = "REDICRECTED_NEW_DOMAIN"
-                                    rowData[10] = new_dp_id
-                                    domain = new_dom
-                                    engineClearedStatus = ""
-                                    switched_to_new = True
-                                    if write_to_sheet:
-                                        await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [rowData[:17]], row, 1)
-                                    logging.info(f"🆕 Created primary domain {new_dom} ({new_dp_id}) on Tracxn; switching row {row} to process it.")
-                            except Exception as cre_err:
-                                logging.warning(f"Primary domain create check warning for {probe_dest}: {cre_err}")
-                            if not switched_to_new:
+                            switched_res2 = await _handle_redirection_with_create(
+                                rowData, domain, probe_dest, row, client, SHEET_ID, EXTRACTING_SHEET_NAME, write_to_sheet
+                            )
+                            if switched_res2:
+                                domain, redirected_input_row_17 = switched_res2
+                                row_is_p0 = False
+                                engineClearedStatus = ""
+                                tc_job_id = tc_job_gen_time = tc_status = tc_final_url = ""
+                                tc_s3_html = tc_s3_markdown = tc_http_status = tc_signals = ""
+                                tc_done_ts_val = tc_done_url_val = tc_error_code = tc_error_reason = ""
+                                home_body = wf_raw_html = scrappingBeautySoup = tc_raw_html = ""
+                                created_timestamp = time.time()
+                                probe = await wf_probe.probe_homepage_for_tc(session, domain, max_internal_pages=max_internal)
+                            else:
                                 engineClearedStatus = "REDIRECTION"
                                 LOCAL_CACHE.save_record(domain, {
                                     "engineClearedStatus": "REDIRECTION",
@@ -5796,6 +5828,7 @@ async def Integrated_Process_domain(
                         "summary_status": "",
                         "summary": "",
                         "rowData": rowData,
+                        "input_write_data": redirected_input_row_17,
                     }
 
                 logging.info(
@@ -5854,6 +5887,7 @@ async def Integrated_Process_domain(
                     "rowData": rowData,
                     "write_data": [tc_status or "FAILED"],
                     "start_col": COL_TC_STATUS + 1,
+                    "input_write_data": redirected_input_row_17,
                 }
 
             body_results = home_body if home_body else ""
@@ -5910,7 +5944,8 @@ async def Integrated_Process_domain(
                     "rowData": new_row_data,
                     "body": body_results,
                     "write_data": phase1_data,
-                    "start_col": write_start_p1
+                    "start_col": write_start_p1,
+                    "input_write_data": redirected_input_row_17,
                 }
 
             AI_Engine_Result_Array = []
@@ -6097,7 +6132,8 @@ async def Integrated_Process_domain(
                     "ld": sr_ld_p2,
                     "rowData": new_row_data,
                     "write_data": phase2_data,
-                    "start_col": write_start_p2
+                    "start_col": write_start_p2,
+                    "input_write_data": redirected_input_row_17,
                 }
 
             base_prompt_for_if = ""  # Col AP write back skipped per requirement
@@ -6459,7 +6495,8 @@ async def Integrated_Process_domain(
                 "rowData": list(rowData[:COL_ENGINE_PICKED_TIME]) + list(full_write_row),
                 "body": body_results,
                 "write_data": full_write_row,
-                "start_col": write_start_col
+                "start_col": write_start_col,
+                "input_write_data": redirected_input_row_17,
             }
 
         except Exception as e:
@@ -7446,6 +7483,9 @@ async def Integrated_Extract_domains(
                         had_tc_at_start = (len(row) > COL_SCRAPING_STATUS and safe_str(row[COL_SCRAPING_STATUS]).strip().upper() in ("SUCCESS", "FAILED")) or bool(safe_str(c_rec_ff.get("scrappingBeautySoup")).strip())
                         if not had_tc_at_start:
                             tc_completed_count = min(total_domains, tc_completed_count + 1)
+                    # Persist switched input cols (A..Q) if primary domain was created & replaced in-place
+                    if isinstance(stage1_res, dict) and stage1_res.get("input_write_data"):
+                        await sheet_write_queue.put((row_number, 1, stage1_res["input_write_data"]))
                     # Persist NIM summary or crawler status to sheet immediately if newly generated
                     if not had_nim_at_start and isinstance(stage1_res, dict) and stage1_res.get("write_data") and stage1_res.get("start_col"):
                         await sheet_write_queue.put((row_number, stage1_res["start_col"], stage1_res["write_data"]))
@@ -7496,7 +7536,8 @@ async def Integrated_Extract_domains(
                         continue
 
                     await SYSTEM_HEALTH.wait_for_resources()
-                    domain = row[0]
+                    _s1_row = (stage1_res.get("rowData") if isinstance(stage1_res, dict) else None) or row
+                    domain = safe_str(_s1_row[0]).strip() if _s1_row and len(_s1_row) > 0 and _s1_row[0] else (row[0] if row else "")
 
                     if isinstance(stage1_res, Exception) or stage1_res is None:
                         fail_count += 1
@@ -7631,8 +7672,12 @@ async def Integrated_Extract_domains(
                                     logging.warning(f"Domain real-time review warning for {domain}: {rev_err}")
 
                             if final_write_data and len(final_write_data) == expected_cols:
+                                if isinstance(full_res, dict) and full_res.get("input_write_data"):
+                                    await sheet_write_queue.put((row_number, 1, full_res["input_write_data"]))
                                 await sheet_write_queue.put((row_number, actual_start_col, final_write_data))
                             elif final_write_data:
+                                if isinstance(full_res, dict) and full_res.get("input_write_data"):
+                                    await sheet_write_queue.put((row_number, 1, full_res["input_write_data"]))
                                 if len(final_write_data) < expected_cols:
                                     final_write_data = final_write_data + [""] * (expected_cols - len(final_write_data))
                                 else:
@@ -7657,7 +7702,7 @@ async def Integrated_Extract_domains(
                                         gemini_completed_count = min(nim_completed_count, gemini_completed_count + 1)
 
                                 # Option B: Verify if all required Tracxn movements are 100% completed end-to-end
-                                updated_row = list(row)
+                                updated_row = list(downstream_row)
                                 s_idx = actual_start_col - 1
                                 updated_row[s_idx : s_idx + len(final_write_data)] = final_write_data
                                 if is_row_eligible_for_next_dept(updated_row) and not is_row_eligible_for_next_dept(row):
