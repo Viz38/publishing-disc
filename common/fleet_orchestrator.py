@@ -87,6 +87,7 @@ def get_auth_headers() -> Dict[str, str]:
     return headers
 
 def is_node_local(sheet_num: int) -> bool:
+    from common.key_manager import get_local_fleet_sheets, resolve_host_identity
     hostname = socket.gethostname().lower()
     fleet_host_id = os.getenv("FLEET_HOST_ID", "").strip().lower()
     fleet_role = os.getenv("FLEET_ROLE", "").strip().lower()
@@ -97,6 +98,9 @@ def is_node_local(sheet_num: int) -> bool:
             return True
         if "048" in hostname or "9048" in hostname:
             return True
+    ident = resolve_host_identity()
+    if ident in ("Desktop-5080", "Desktop-5321"):
+        return sheet_num in get_local_fleet_sheets()
     return ("508" in hostname and sheet_num in (1, 2)) or ("532" in hostname and sheet_num in (3, 4))
 
 def get_node_url(sheet_num: int) -> str:

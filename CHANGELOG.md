@@ -1,6 +1,22 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-18] Single Shared `.env` Across Desktop-5080 & Desktop-5321
+Files changed:
+- `.env.example`, `.env`, `Temp_Test/.env.5321` (`FLEET_SHEETS=auto`, `FLEET_SHEETS_5080=1,2`, `FLEET_SHEETS_5321=3,4`, `FLEET_SHEETS_VISHNU=1,2,3,4`)
+- `control.sh` (host identity detection via `508`/`532`/`vishnu`, per-host `FLEET_SHEETS` & `TUNNEL_TOKEN` selection, full `ALL_NAMES` cleanup in `stop_all`, exports `WORKER_IDENTITY`/`FLEET_HOST_ID`/`ACTIVE_SHEET_NUM` into `runner.sh`)
+- `run_daily_precrawl.sh` (matches `WORKER_IDENTITY`/`FLEET_HOST_ID`/hostname/user uniformly)
+- `common/key_manager.py` (`resolve_host_identity()`, `get_local_fleet_sheets()`, hardware-pair-scoped `get_idle_sibling_sheets()`)
+- `common/fleet_orchestrator.py` (`is_node_local()` uses `resolve_host_identity()` + `get_local_fleet_sheets()`)
+- `common/pipeline_engine.py` (`_resolve_health_threshold()` resolves `_5080`/`_5321` thresholds strictly for the matching host)
+- `Temp_Test/test_sheet_config_loading.py` (added `test_unified_env_auto_routes_sheets_per_desktop`)
+Reason:
+Enabled a single identical `.env` file to be deployed unchanged on both `Desktop-5080` and `Desktop-5321`, automatically selecting only Sheets 1–2 (`8769–8770`, `TUNNEL_TOKEN_5080`) on `5080` and only Sheets 3–4 (`8771–8772`, `TUNNEL_TOKEN_5321`) on `5321` while keeping cross-sheet sibling borrowing strictly isolated within `(1<->2)` and `(3<->4)`.
+Related tests:
+- `FLEET_HOST_ID=5080 bash control.sh status` / `FLEET_HOST_ID=5321 bash control.sh status`
+- `bash -n control.sh run_daily_precrawl.sh`, `py_compile` across `common/*.py`, `Sheet1..4/*.py`, `scripts/*.py`
+- `pytest` across config loading, redirection/gating, OR/snooze, Railway/CDP, crash recovery, API status, and selected 62-col E2E tests (see final run output)
+
 ## [2026-12-18] Remove All Remaining Hardcoded Tab/GID Fallbacks & Dead Sheet IDs
 Files changed:
 - `common/sheet_registry.py` (`get_sheet_str` / `get_sheet_int` now read `.env` strictly with zero hardcoded fallback args)

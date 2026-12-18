@@ -272,12 +272,48 @@ PYTHON_CMD=$(get_python)
 CURRENT_USER=$(whoami)
 HOSTNAME_LOWER=$(hostname 2>/dev/null | tr '[:upper:]' '[:lower:]')
 USER_LOWER=$(echo "$CURRENT_USER" | tr '[:upper:]' '[:lower:]')
+OVERRIDE_IDENTITY_LOWER=$(echo "${WORKER_IDENTITY:-}" | tr '[:upper:]' '[:lower:]')
+OVERRIDE_HOST_LOWER=$(echo "${FLEET_HOST_ID:-}" | tr '[:upper:]' '[:lower:]')
+HOST_MATCH_KEY="${OVERRIDE_IDENTITY_LOWER} ${OVERRIDE_HOST_LOWER} ${HOSTNAME_LOWER} ${USER_LOWER}"
 
-# Respect FLEET_SHEETS from .env (e.g., "1", "1,2", "3,4", "1,2,3,4", "4")
-FLEET_SHEETS_RAW="${FLEET_SHEETS:-1,2,3,4}"
-if [[ "$FLEET_SHEETS_RAW" == "4" ]]; then
+if [[ "$HOST_MATCH_KEY" == *"532"* ]]; then
+    IDENTITY="Desktop-5321"
+    HOST_SHORT_ID="5321"
+    [ -z "$TUNNEL_TOKEN" ] && TUNNEL_TOKEN="$TUNNEL_TOKEN_5321"
+elif [[ "$HOST_MATCH_KEY" == *"508"* ]]; then
+    IDENTITY="Desktop-5080"
+    HOST_SHORT_ID="5080"
+    [ -z "$TUNNEL_TOKEN" ] && TUNNEL_TOKEN="$TUNNEL_TOKEN_5080"
+elif [[ "$HOST_MATCH_KEY" == *"vishnu"* ]]; then
+    IDENTITY="Device-Vishnu"
+    HOST_SHORT_ID="VISHNU"
+    [ -z "$TUNNEL_TOKEN" ] && TUNNEL_TOKEN="$TUNNEL_TOKEN_VISHNU"
+else
+    IDENTITY="${WORKER_IDENTITY:-Desktop-Local}"
+    HOST_SHORT_ID="${FLEET_HOST_ID:-LOCAL}"
+fi
+TUNNEL_TOKEN="${TUNNEL_TOKEN#\'}"
+TUNNEL_TOKEN="${TUNNEL_TOKEN%\'}"
+TUNNEL_TOKEN="${TUNNEL_TOKEN#\"}"
+TUNNEL_TOKEN="${TUNNEL_TOKEN%\"}"
+export WORKER_IDENTITY="$IDENTITY"
+export FLEET_HOST_ID="$HOST_SHORT_ID"
+
+# Resolve active sheets for this host ("auto" reads FLEET_SHEETS_5080 / FLEET_SHEETS_5321 from shared .env)
+FLEET_SHEETS_RAW="${FLEET_SHEETS:-auto}"
+FLEET_SHEETS_LOWER=$(echo "$FLEET_SHEETS_RAW" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+if [[ "$FLEET_SHEETS_LOWER" == "auto" || -z "$FLEET_SHEETS_LOWER" ]]; then
+    case "$IDENTITY" in
+        Desktop-5080) FLEET_SHEETS_RAW="${FLEET_SHEETS_5080:-1,2}" ;;
+        Desktop-5321) FLEET_SHEETS_RAW="${FLEET_SHEETS_5321:-3,4}" ;;
+        Device-Vishnu) FLEET_SHEETS_RAW="${FLEET_SHEETS_VISHNU:-1,2,3,4}" ;;
+        *) FLEET_SHEETS_RAW="1,2,3,4" ;;
+    esac
+elif [[ "$FLEET_SHEETS_RAW" == "4" ]]; then
     FLEET_SHEETS_RAW="1,2,3,4"
 fi
+export RESOLVED_FLEET_SHEETS="$FLEET_SHEETS_RAW"
+
 FOLDERS=()
 PORTS=()
 NAMES=()
@@ -295,21 +331,7 @@ for s_num in "${SELECTED_SHEETS[@]}"; do
         SHEET_IDS+=("${ALL_SHEET_IDS[$idx]}")
     fi
 done
-
-if [[ "$HOSTNAME_LOWER" == *"5321"* || "$USER_LOWER" == *"5321"* ]]; then
-    IDENTITY="Desktop-5321"
-    [ -z "$TUNNEL_TOKEN" ] && TUNNEL_TOKEN="$TUNNEL_TOKEN_5321"
-elif [[ "$HOSTNAME_LOWER" == *"5080"* || "$USER_LOWER" == *"5080"* ]]; then
-    IDENTITY="Desktop-5080"
-    [ -z "$TUNNEL_TOKEN" ] && TUNNEL_TOKEN="$TUNNEL_TOKEN_5080"
-elif [[ "$USER_LOWER" == *"vishnu"* ]]; then
-    IDENTITY="Device-Vishnu"
-    [ -z "$TUNNEL_TOKEN" ] && TUNNEL_TOKEN="$TUNNEL_TOKEN_VISHNU"
-else
-    IDENTITY="${WORKER_IDENTITY:-Desktop-Local}"
-fi
-export WORKER_IDENTITY="$IDENTITY"
-log "INFO" "Session started for $IDENTITY (User: $CURRENT_USER)"
+log "INFO" "Session started for $IDENTITY (User: $CURRENT_USER, Sheets: $FLEET_SHEETS_RAW)"
 
 check_port() {
     local port=$1
@@ -488,12 +510,12 @@ stop_all() {
         done
         for n in "${NAMES[@]}"; do screen -X -S "${n}_Engine" quit 2>/dev/null; done
     else
-        for n in "${NAMES[@]}"; do
+        for n in "${ALL_NAMES[@]}"; do
             sudo systemctl disable --now $n 2>/dev/null
             sudo rm -f "/etc/systemd/system/$n.service" 2>/dev/null
         done
         sudo systemctl daemon-reload 2>/dev/null
-        for n in "${NAMES[@]}"; do screen -X -S "${n}_Engine" quit 2>/dev/null; done
+        for n in "${ALL_NAMES[@]}"; do screen -X -S "${n}_Engine" quit 2>/dev/null; done
     fi
 
     # Keep cloudflared running so remote SSH/tunnel sessions are not dropped during updates or restarts
@@ -687,11 +709,15 @@ create_runner() {
         uvicorn_cmd="python3 -m uvicorn"
     fi
 
+    local f_sheet_num="${f_path##*Sheet}"
     cat <<EOF > "$runner"
 #!/bin/bash
 cd "$f_path"
 export PYTHONPATH="$BASE_DIR:$f_path:\$PYTHONPATH"
 export PYTHONUNBUFFERED=1
+export WORKER_IDENTITY="$IDENTITY"
+export FLEET_HOST_ID="$HOST_SHORT_ID"
+export ACTIVE_SHEET_NUM="$f_sheet_num"
 $uvicorn_cmd api:app --host 0.0.0.0 --port $f_port --workers 1 --log-level info >> "$f_path/Logs/api.logs" 2>&1
 EOF
     chmod +x "$runner"

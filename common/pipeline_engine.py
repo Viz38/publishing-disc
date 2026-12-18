@@ -258,9 +258,20 @@ EXEC_TRACKER = ExecutionTracker(EXEC_STATE_FILE)
 LOCAL_CACHE = LocalSheetCache(os.path.join(BASE_DIR, "discovery_cache.csv"))
 GSHEET_CIRCUIT_BREAKER = GSheetCircuitBreaker(name="Sheet1")
 PENDING_SYNC_FILE = os.path.join(BASE_DIR, "pending_gsheet_sync.csv")
+def _resolve_health_threshold(kind: str, fallback: str) -> float:
+    from common.key_manager import resolve_host_identity
+    ident = resolve_host_identity()
+    host_suffix = "5321" if ident == "Desktop-5321" else ("5080" if ident == "Desktop-5080" else "")
+    if host_suffix:
+        host_val = os.getenv(f"SYSTEM_HEALTH_{kind}_THRESHOLD_{host_suffix}", "").strip()
+        if host_val:
+            return float(host_val)
+    return float(os.getenv(f"SYSTEM_HEALTH_{kind}_THRESHOLD", fallback))
+
+
 SYSTEM_HEALTH = SystemHealthMonitor(
-    cpu_threshold=float(os.getenv("SYSTEM_HEALTH_CPU_THRESHOLD_5321", os.getenv("SYSTEM_HEALTH_CPU_THRESHOLD", "95.0"))),
-    mem_threshold=float(os.getenv("SYSTEM_HEALTH_MEM_THRESHOLD_5321", os.getenv("SYSTEM_HEALTH_MEM_THRESHOLD", "88.0"))),
+    cpu_threshold=_resolve_health_threshold("CPU", "95.0"),
+    mem_threshold=_resolve_health_threshold("MEM", "88.0"),
     cache_ttl=1.0
 )
 

@@ -90,14 +90,21 @@ def is_sheet_active_on_host(sheet_num: int, root_dir: Optional[str] = None) -> b
 
 
 def get_idle_sibling_sheets(sheet_num: int, root_dir: Optional[str] = None) -> List[int]:
-    """Return same-device sibling sheet numbers that are currently idle or stopped."""
+    """Return same-device sibling sheet numbers (1<->2 on 5080, 3<->4 on 5321) that are currently idle or stopped."""
     try:
         s_num = int(sheet_num)
     except Exception:
         return []
+    hw_siblings = _DEVICE_SIBLING_MAP.get(s_num, [])
+    ident = resolve_host_identity()
+    if ident in ("Desktop-5080", "Desktop-5321"):
+        local_sheets = set(get_local_fleet_sheets())
+        candidates = [s for s in hw_siblings if s in local_sheets]
+    else:
+        candidates = list(hw_siblings)
     return [
         sib
-        for sib in _DEVICE_SIBLING_MAP.get(s_num, [])
+        for sib in candidates
         if not is_sheet_active_on_host(sib, root_dir=root_dir)
     ]
 
@@ -1034,8 +1041,60 @@ def get_combined_nim_keys_from_env() -> List[str]:
     ))
 
 
+def resolve_host_identity() -> str:
+    """Resolve current desktop identity ('Desktop-5080', 'Desktop-5321', 'Device-Vishnu', or 'Desktop-Local')."""
+    try:
+        node = os.uname().nodename
+    except Exception:
+        node = ""
+    combined = " ".join([
+        os.getenv("WORKER_IDENTITY", ""),
+        os.getenv("FLEET_HOST_ID", ""),
+        node,
+        os.getenv("USER", ""),
+        os.getenv("USERNAME", ""),
+    ]).lower()
+    if "532" in combined:
+        return "Desktop-5321"
+    if "508" in combined:
+        return "Desktop-5080"
+    if "vishnu" in combined:
+        return "Device-Vishnu"
+    return os.getenv("WORKER_IDENTITY", "").strip() or "Desktop-Local"
+
+
+def get_local_fleet_sheets() -> List[int]:
+    """
+    Resolve which sheet numbers (1..4) this host should run from a shared `.env`.
+    - When `FLEET_SHEETS=auto` (or blank): uses `FLEET_SHEETS_5080` ('1,2'), `FLEET_SHEETS_5321` ('3,4'),
+      or `FLEET_SHEETS_VISHNU` ('1,2,3,4') according to `resolve_host_identity()`.
+    - When `FLEET_SHEETS` explicitly lists sheet numbers (e.g. '1,2' or '3'), parses them directly.
+    """
+    from common.sheet_registry import ensure_env_loaded
+    ensure_env_loaded()
+    raw = os.getenv("FLEET_SHEETS", "").strip().lower()
+    if not raw or raw == "auto":
+        ident = resolve_host_identity()
+        if ident == "Desktop-5080":
+            raw = os.getenv("FLEET_SHEETS_5080", "1,2")
+        elif ident == "Desktop-5321":
+            raw = os.getenv("FLEET_SHEETS_5321", "3,4")
+        elif ident == "Device-Vishnu":
+            raw = os.getenv("FLEET_SHEETS_VISHNU", "1,2,3,4")
+        else:
+            raw = "1,2,3,4"
+    elif raw == "4":
+        return [1, 2, 3, 4]
+    out: List[int] = []
+    for part in str(raw).split(","):
+        p = part.strip()
+        if p.isdigit() and 1 <= int(p) <= 4 and int(p) not in out:
+            out.append(int(p))
+    return out or [1, 2, 3, 4]
+
+
 def get_fleet_sheet_count() -> int:
-    """Returns configured number of active fleet sheets from FLEET_SHEETS env (default 4, clamped 1..4)."""
+    """Returns cluster-wide active fleet sheet count (4 when FLEET_SHEETS is 'auto' or comma-separated)."""
     raw = os.getenv("FLEET_SHEETS", "").strip()
     if raw.isdigit():
         return max(1, min(4, int(raw)))
