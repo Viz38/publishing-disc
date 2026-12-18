@@ -11,6 +11,7 @@ import logging
 import asyncio
 from typing import List, Dict, Any, Optional, Callable, Tuple
 from common.local_cache import LocalSheetCache
+from common.sheet_registry import get_sheet_str
 
 class BulkSheetPusher:
     """
@@ -21,7 +22,7 @@ class BulkSheetPusher:
         self,
         csv_path: str,
         sheet_id: str,
-        sheet_name: str = "CF_IF_Engine_Database",
+        sheet_name: Optional[str] = None,
         batch_size: int = 50,
         start_row: int = 3,
         max_cell_len: int = 49000,
@@ -30,7 +31,7 @@ class BulkSheetPusher:
     ):
         self.csv_path = csv_path
         self.sheet_id = sheet_id
-        self.sheet_name = sheet_name
+        self.sheet_name = sheet_name or get_sheet_str("CF_EXTRACTING_SHEET_NAME")
         self.batch_size = max(1, batch_size)
         self.start_row = start_row
         self.max_cell_len = max_cell_len

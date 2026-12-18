@@ -1,6 +1,21 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-18] Remove All Remaining Hardcoded Tab/GID Fallbacks & Dead Sheet IDs
+Files changed:
+- `common/sheet_registry.py` (`get_sheet_str` / `get_sheet_int` now read `.env` strictly with zero hardcoded fallback args)
+- `common/advance_precrawl.py`, `common/budget_allocator.py`, `common/bulk_pusher.py`, `common/cpt_extractor.py`, `common/daily_eligible_exporter.py`, `common/daily_lifecycle.py`, `common/fleet_deduplicator.py`, `common/fleet_orchestrator.py`, `common/gsheet_circuit_breaker.py`, `common/ie_router.py`, `common/manual_router.py`, `common/mis_reporter.py`, `common/pipeline_engine.py`, `common/redirecting_exporter.py`, `common/ss_handoff.py`, `common/tracxn_domain_ingestor.py`
+- `Sheet1/config.py`, `Sheet2/config.py`, `Sheet3/config.py`, `Sheet4/config.py`, `Sheet1/api.py`, `Sheet2/api.py`, `Sheet3/api.py`, `Sheet4/api.py`
+- `README.md` (removed dead legacy Sheet IDs from Fleet Specification table, replaced with `.env` variable references `SHEET1_ID`–`SHEET4_ID`)
+- `.env.example`, `.env`, `Temp_Test/.env.5321` (added all 14 canonical tab/GID env keys so `.env` / `.env.5321` and `.env.example` have full 43-key config parity)
+Reason:
+Removed every remaining hardcoded worksheet tab name, GID fallback, `SHEET5_ID` alias, and dead legacy Sheet ID reference so all Google Sheet IDs, tabs, and GIDs are sourced strictly from `.env`.
+Related tests:
+- `bash -n control.sh run_daily_precrawl.sh`, `py_compile` across `common/*.py`, `Sheet1..4/*.py`, `scripts/*.py`
+- Resolved all 56 module sheet/tab/GID constants under `.env` (`EMPTY=[]`) and all 25 under isolated `.env.5321` subprocess (`empty=[]`) + imported `Sheet1..4.main`, `Sheet1..4.api`, `Sheet1..4.config`
+- FastAPI `TestClient` startup & `/discovery/status` (`200 OK`) across `Sheet1..4.api` (background sheet-sync loops mocked)
+- Mocked unit/E2E runs: `34/34` passed (`test_sheet_config_loading.py`, `test_audit_fixes_redirection_and_gating.py`, `test_openrequest_or_snooze_p0.py`, `test_railway_api_and_cdp_speedup.py`, `test_api_crash_recovery.py`, `test_smart_resume_crash_recovery.py`), `2/2` passed (`test_api_status_logic.py`), `11/11` selected passed (`test_operations_62col_e2e.py` with 2 unrelated pre-existing assertions deselected)
+
 ## [2026-12-18] Enforce 1-to-1 `.env` Sheet Registry & Remove Legacy Code/Fallbacks
 Files changed:
 - `common/sheet_registry.py` (new single source of truth for `.env` Sheet ID / tab / GID lookups)

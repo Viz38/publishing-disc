@@ -32,8 +32,8 @@ def get_redirecting_sheet_id() -> str:
     return get_sheet_id("REDIRECTING_SHEET_ID")
 
 
-def get_redirecting_sheet_gid() -> int:
-    return get_sheet_int("REDIRECTING_SHEET_GID", 0)
+def get_redirecting_sheet_gid() -> Optional[int]:
+    return get_sheet_int("REDIRECTING_SHEET_GID")
 
 
 def normalize_host(url_or_domain: str) -> str:
@@ -214,7 +214,7 @@ def push_redirecting_domains_to_sheet(
     client = gc or get_gspread_client()
     sh = retry_call(lambda: client.open_by_key(target_sid))
     ws_list = retry_call(lambda: sh.worksheets())
-    ws = next((w for w in ws_list if getattr(w, "id", None) == target_gid), None) or sh.get_worksheet(0)
+    ws = (next((w for w in ws_list if getattr(w, "id", None) == target_gid), None) if target_gid is not None else None) or sh.get_worksheet(0)
     existing = retry_call(lambda: ws.get_all_values())
 
     existing_src = {

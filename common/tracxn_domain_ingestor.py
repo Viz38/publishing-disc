@@ -32,7 +32,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive"
 ]
 
-from common.sheet_registry import get_main_sheet_id
+from common.sheet_registry import get_main_sheet_id, get_sheet_str
 
 TARGET_SHEETS = [
     {
@@ -419,7 +419,7 @@ class TracxnDomainIngestor:
 
         # Get Database Worksheet
         try:
-            db_ws = sh.worksheet("CF_IF_Engine_Database")
+            db_ws = sh.worksheet(get_sheet_str("CF_EXTRACTING_SHEET_NAME"))
         except Exception:
             db_ws = sh.get_worksheet(0)
 
@@ -492,7 +492,7 @@ class TracxnDomainIngestor:
             try:
                 other_sh = retry_call(lambda: self.gc.open_by_key(other_s["id"]))
                 try:
-                    other_ws = other_sh.worksheet("CF_IF_Engine_Database")
+                    other_ws = other_sh.worksheet(get_sheet_str("CF_EXTRACTING_SHEET_NAME"))
                 except Exception:
                     other_ws = other_sh.get_worksheet(0)
                 col_a = other_ws.col_values(1)

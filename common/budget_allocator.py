@@ -22,17 +22,16 @@ def get_master_budget_sheet_id() -> str:
 
 
 def get_master_budget_gid() -> Optional[int]:
-    gid = get_sheet_int("PAYLOAD_BUDGET_GID", 0)
-    return gid if get_sheet_str("PAYLOAD_BUDGET_GID") else None
+    return get_sheet_int("PAYLOAD_BUDGET_GID")
 
 
 def get_prod_budget_tab_name() -> str:
-    return get_sheet_str("PAYLOAD_BUDGET_TAB_NAME", "FWD")
+    return get_sheet_str("PAYLOAD_BUDGET_TAB_NAME")
 
 
 MASTER_BUDGET_SPREADSHEET_ID = get_master_budget_sheet_id()
 PROD_BUDGET_WORKSHEET_NAME = get_prod_budget_tab_name()
-TEST_BUDGET_WORKSHEET_NAME = "Test Fleet Budget Allocation"
+TEST_BUDGET_WORKSHEET_NAME = get_sheet_str("TEST_BUDGET_TAB_NAME")
 MASTER_BUDGET_WORKSHEET_NAME = PROD_BUDGET_WORKSHEET_NAME
 
 

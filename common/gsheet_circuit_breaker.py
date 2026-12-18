@@ -20,6 +20,7 @@ import logging
 import threading
 from datetime import datetime
 from typing import Any, List, Optional, Callable
+from common.sheet_registry import get_sheet_str
 
 DOC_TOO_LARGE_KEYWORDS = [
     "this document is too large to continue editing",
@@ -65,10 +66,11 @@ def set_csv_only_mode(sheet_dir: str, enabled: bool = True) -> None:
     except Exception as e:
         logging.warning(f"Could not update {marker}: {e}")
 
-def check_sheet_responsiveness(sheet_id: str, sheet_name: str = "CF_IF_Engine_Database") -> bool:
+def check_sheet_responsiveness(sheet_id: str, sheet_name: Optional[str] = None) -> bool:
     """
     Performs a lightweight read probe on the sheet to verify connectivity and responsiveness.
     """
+    target_tab = sheet_name or get_sheet_str("CF_EXTRACTING_SHEET_NAME")
     if not sheet_id:
         return False
     try:
@@ -78,18 +80,19 @@ def check_sheet_responsiveness(sheet_id: str, sheet_name: str = "CF_IF_Engine_Da
         service = googleapiclient.discovery.build("sheets", "v4", credentials=creds, cache_discovery=False)
         res = service.spreadsheets().values().get(
             spreadsheetId=sheet_id,
-            range=f"{sheet_name}!A1:B2"
+            range=f"{target_tab}!A1:B2"
         ).execute()
         return True
     except Exception as e:
-        logging.warning(f"[GSheetCircuitBreaker] Probe failed for sheet {sheet_id} [{sheet_name}]: {e}")
+        logging.warning(f"[GSheetCircuitBreaker] Probe failed for sheet {sheet_id} [{target_tab}]: {e}")
         return False
 
-def flush_pending_backlog_to_sheet(sheet_dir: str, sheet_id: str, sheet_name: str = "CF_IF_Engine_Database") -> int:
+def flush_pending_backlog_to_sheet(sheet_dir: str, sheet_id: str, sheet_name: Optional[str] = None) -> int:
     """
     Flushes pending rows from pending_gsheet_sync.csv to the Google Sheet,
     safely masking Col AD, and rotating pending_gsheet_sync.csv to .bak.
     """
+    target_tab = sheet_name or get_sheet_str("CF_EXTRACTING_SHEET_NAME")
     if not sheet_dir or not sheet_id:
         return 0
     sync_file = os.path.join(sheet_dir, "pending_gsheet_sync.csv")
@@ -123,7 +126,7 @@ def flush_pending_backlog_to_sheet(sheet_dir: str, sheet_id: str, sheet_name: st
 
                     start_letter = col_to_letter(start_col)
                     end_letter = col_to_letter(start_col + len(vals) - 1)
-                    rng = f"{sheet_name}!{start_letter}{row_num}:{end_letter}{row_num}"
+                    rng = f"{target_tab}!{start_letter}{row_num}:{end_letter}{row_num}"
                     batch_updates.append({"range": rng, "values": [vals]})
                 except Exception:
                     continue
@@ -164,14 +167,14 @@ class GSheetCircuitBreaker:
         sheet_dir: Optional[str] = None,
         failure_threshold: int = 3,
         sheet_id: Optional[str] = None,
-        sheet_name: str = "CF_IF_Engine_Database",
+        sheet_name: Optional[str] = None,
         recovery_interval: int = 3600
     ):
         self.name = name
         self.sheet_dir = sheet_dir
         self.failure_threshold = max(1, failure_threshold)
         self.sheet_id = sheet_id
-        self.sheet_name = sheet_name
+        self.sheet_name = sheet_name or get_sheet_str("CF_EXTRACTING_SHEET_NAME")
         self.recovery_interval = max(10, recovery_interval)
         self._consecutive_write_failures = 0
         self._tripped = False

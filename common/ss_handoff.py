@@ -52,12 +52,13 @@ logger = logging.getLogger(__name__)
 from common.sheet_registry import get_sheet_id, get_sheet_int, get_sheet_str
 
 SS_HANDOFF_SHEET_ID = get_sheet_id("SS_HANDOFF_SHEET_ID")
-SS_HANDOFF_GID = get_sheet_int("SS_HANDOFF_GID", 0)
-SS_HANDOFF_TAB_NAME = get_sheet_str("SS_HANDOFF_TAB_NAME", "Console")
+SS_HANDOFF_GID = get_sheet_int("SS_HANDOFF_GID")
+SS_HANDOFF_TAB_NAME = get_sheet_str("SS_HANDOFF_TAB_NAME")
 
 TS1_SHEET_ID = get_sheet_id("TS1_SHEET_ID")
 TS2_SHEET_ID = get_sheet_id("TS2_SHEET_ID")
-TS2_GID = get_sheet_int("TS2_GID", 1281303344)
+TS2_GID = get_sheet_int("TS2_GID")
+TS2_TAB_NAME = get_sheet_str("TS2_TAB_NAME")
 
 TRACXN_DOMAINS_API_URL = "https://platform.tracxn.com/api/2.2/domains"
 
@@ -225,7 +226,7 @@ async def load_ticket_metadata_maps(agc: Any = None, force_refresh: bool = False
     if TS2_SHEET_ID:
         try:
             sh2 = await _open_sheet_with_failover(agc, TS2_SHEET_ID)
-            ws2 = await _get_ws_by_gid_or_name(sh2, TS2_GID, "DB")
+            ws2 = await _get_ws_by_gid_or_name(sh2, TS2_GID, TS2_TAB_NAME)
             rows2 = await _ws_get_all_values(ws2)
             for r in rows2[2:]:
                 tid = _clean(r[0]) if len(r) > 0 else ""

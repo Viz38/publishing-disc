@@ -57,7 +57,7 @@ from common.website_classifier import classify_website, TERMINAL_SKIP_STATUSES
 from common.cdp_integration import classify_manual_team_with_reason, is_cdp_ready_for_publish, publish_cdp_to_tracxn_async, run_cdp_for_domain_async
 from common.cpt_extractor import compute_cdp_needs_manual, execute_cpt_write_api, extract_company_data_points
 from common.daily_lifecycle import is_waterfall_only_today
-from common.sheet_registry import get_main_sheet_ids, get_sheet_id
+from common.sheet_registry import get_main_sheet_ids, get_sheet_id, get_sheet_str
 from common.redirecting_exporter import push_redirecting_domains_to_sheet, resolve_or_create_primary_domain
 from common.ss_handoff import push_published_domains_to_ss
 from common.schema_constants import (
@@ -699,9 +699,9 @@ if "--sheet_id" in sys.argv:
             CF_SHEET_ID = sys.argv[_idx + 1]
     except Exception:
         pass
-CF_EXTRACTING_SHEET_NAME = "CF_IF_Engine_Database"
+CF_EXTRACTING_SHEET_NAME = get_sheet_str("CF_EXTRACTING_SHEET_NAME")
 IF_SHEET_ID = settings.IF_SHEET_ID
-IF_EXTRACTING_SHEET_NAME = "IF_Engine_Database"
+IF_EXTRACTING_SHEET_NAME = get_sheet_str("IF_EXTRACTING_SHEET_NAME")
 
 CREDENTIALS_FILE = settings.CREDENTIALS_FILE
 MAX_WORKERS = int(os.getenv("MAX_WORKERS_SHEET1", os.getenv("MAX_WORKERS_5080", getattr(settings, "MAX_WORKERS", 10))))

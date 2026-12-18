@@ -63,13 +63,15 @@ RELAY_EXPORT_NODES: Dict[int, Dict[str, Any]] = {
     },
 }
 
-from common.sheet_registry import get_sheet_id, get_sheet_int
+from common.sheet_registry import get_sheet_id, get_sheet_int, get_sheet_str
 
 DAILY_PROCESSING_SHEET_ID = get_sheet_id("DAILY_PROCESSING_SHEET_ID")
-DAILY_PROCESSING_GID = get_sheet_int("DAILY_PROCESSING_GID", 0)
+DAILY_PROCESSING_GID = get_sheet_int("DAILY_PROCESSING_GID")
+DAILY_PROCESSING_TAB_NAME = get_sheet_str("DAILY_PROCESSING_TAB_NAME")
 
 PROCESSED_COUNTS_SHEET_ID = get_sheet_id("PROCESSED_COUNTS_SHEET_ID")
-PROCESSED_COUNTS_GID = get_sheet_int("PROCESSED_COUNTS_GID", 0)
+PROCESSED_COUNTS_GID = get_sheet_int("PROCESSED_COUNTS_GID")
+PROCESSED_COUNTS_TAB_NAME = get_sheet_str("PROCESSED_COUNTS_TAB_NAME")
 
 
 def count_gemini_ran_from_rows_and_cache(
@@ -179,13 +181,14 @@ def get_eligible_records_for_sheet_dir(
     sheet_dir: str,
     gspread_client: Any = None,
     sheet_id: Optional[str] = None,
-    sheet_name: str = "CF_IF_Engine_Database",
+    sheet_name: Optional[str] = None,
     cache: Any = None,
 ) -> List[List[str]]:
     """
     Collects current eligible rows ([domain, profile_id, publish_funnel_name]) from
     Google Sheet (when online) + local_sheet.csv + discovery_cache.csv (irrespective of CSV-only mode).
     """
+    target_tab = sheet_name or get_sheet_str("CF_EXTRACTING_SHEET_NAME")
     cache_map = load_cache_map(cache=cache, base_dir=sheet_dir)
     local_rows = load_local_sheet_rows(sheet_dir)
     rows: List[List[str]] = []
@@ -194,7 +197,7 @@ def get_eligible_records_for_sheet_dir(
     if not use_csv_only and gspread_client is not None and sheet_id:
         try:
             ss = gspread_client.open_by_key(sheet_id)
-            ws = ss.worksheet(sheet_name)
+            ws = ss.worksheet(target_tab)
             all_vals = ws.get_all_values()
             if len(all_vals) > 2:
                 rows = all_vals[2:]
@@ -219,7 +222,7 @@ def export_eligible_domains_to_gsheet(
     records: Sequence[Sequence[str]],
     updated_dt: Optional[datetime.datetime] = None,
     spreadsheet_id: str = DAILY_PROCESSING_SHEET_ID,
-    gid: int = DAILY_PROCESSING_GID,
+    gid: Optional[int] = DAILY_PROCESSING_GID,
     verify_live_tracxn: bool = True,
 ) -> int:
     """
@@ -273,9 +276,9 @@ def export_eligible_domains_to_gsheet(
 
     ss = gc.open_by_key(spreadsheet_id)
     try:
-        ws = ss.get_worksheet_by_id(gid)
+        ws = ss.get_worksheet_by_id(gid) if gid is not None else ss.worksheet(DAILY_PROCESSING_TAB_NAME)
     except Exception:
-        ws = ss.worksheet("Sheet1")
+        ws = ss.worksheet(DAILY_PROCESSING_TAB_NAME) if DAILY_PROCESSING_TAB_NAME else ss.get_worksheet(0)
 
     needed_rows = max(1000, len(clean_rows) + 10)
     cur_rows = getattr(ws, "row_count", 0)
@@ -407,7 +410,7 @@ def export_fleet_eligible_sequential(
     local_records: Optional[List[List[str]]] = None,
     now_ist: Optional[datetime.datetime] = None,
     spreadsheet_id: str = DAILY_PROCESSING_SHEET_ID,
-    gid: int = DAILY_PROCESSING_GID,
+    gid: Optional[int] = DAILY_PROCESSING_GID,
     verify_live_tracxn: bool = True,
     auth_token: Optional[str] = None,
     peer_fetcher: Optional[Any] = None,
@@ -437,9 +440,9 @@ def export_fleet_eligible_sequential(
 
     ss = gc.open_by_key(spreadsheet_id)
     try:
-        ws = ss.get_worksheet_by_id(gid)
+        ws = ss.get_worksheet_by_id(gid) if gid is not None else ss.worksheet(DAILY_PROCESSING_TAB_NAME)
     except Exception:
-        ws = ss.worksheet("Sheet1")
+        ws = ss.worksheet(DAILY_PROCESSING_TAB_NAME) if DAILY_PROCESSING_TAB_NAME else ss.get_worksheet(0)
 
     # Step 1: Sheet 1 initial setup & clearing full sheet
     cur_rows = getattr(ws, "row_count", 0)
@@ -671,7 +674,7 @@ def update_daily_processed_counts_sheet(
     accepted_count: int,
     gemini_processing_count: int,
     spreadsheet_id: str = PROCESSED_COUNTS_SHEET_ID,
-    gid: int = PROCESSED_COUNTS_GID,
+    gid: Optional[int] = PROCESSED_COUNTS_GID,
 ) -> Dict[str, Any]:
     """
     Upserts Col F (`Accepted`) and Col G (`Processing` / Gemini Ran) for `report_date_str` (YYYY-MM-DD)
@@ -679,11 +682,15 @@ def update_daily_processed_counts_sheet(
     and keeping the footer `=SUM(...)` formulas aligned.
     """
     ss = gc.open_by_key(spreadsheet_id)
-    try:
-        ws = ss.worksheet("Processed Counts")
-    except Exception:
+    ws = None
+    if PROCESSED_COUNTS_TAB_NAME:
         try:
-            ws = ss.get_worksheet_by_id(gid)
+            ws = ss.worksheet(PROCESSED_COUNTS_TAB_NAME)
+        except Exception:
+            ws = None
+    if ws is None:
+        try:
+            ws = ss.get_worksheet_by_id(gid) if gid is not None else ss.get_worksheet(0)
         except Exception:
             ws = ss.get_worksheet(0)
 
@@ -810,7 +817,7 @@ def export_sheet_eligible_relay_node(
     local_records: Optional[List[List[str]]] = None,
     gc: Any = None,
     spreadsheet_id: str = DAILY_PROCESSING_SHEET_ID,
-    gid: int = DAILY_PROCESSING_GID,
+    gid: Optional[int] = DAILY_PROCESSING_GID,
     trigger_next: bool = True,
     verify_live_tracxn: bool = True,
     auth_token: Optional[str] = None,

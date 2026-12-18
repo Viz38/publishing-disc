@@ -54,7 +54,7 @@ SMCP_API_URL = "https://platform.tracxn.com/api/4.0/socialmediainternal"
 from common.sheet_registry import get_sheet_id, get_sheet_str
 
 RAILWAY_SPREADSHEET_ID = get_sheet_id("RAILWAY_SPREADSHEET_ID")
-RAILWAY_SHEET_NAME = get_sheet_str("RAILWAY_SHEET_NAME", "DataBase")
+RAILWAY_SHEET_NAME = get_sheet_str("RAILWAY_SHEET_NAME")
 _RAILWAY_POLL_INTERVAL_SEC = float(os.getenv("RAILWAY_POLL_INTERVAL_SEC", "120.0"))
 _CDP_NIM_COOLDOWNS: Dict[str, float] = {}
 _CDP_NIM_SEMAPHORES: Dict[int, Tuple[int, asyncio.Semaphore]] = {}
@@ -1534,7 +1534,7 @@ async def _default_open_railway_worksheet():
     from google.oauth2.service_account import Credentials
 
     sheet_id = (get_sheet_id("RAILWAY_SPREADSHEET_ID") or RAILWAY_SPREADSHEET_ID).strip()
-    tab_name = (get_sheet_str("RAILWAY_SHEET_NAME", RAILWAY_SHEET_NAME) or "DataBase").strip()
+    tab_name = (get_sheet_str("RAILWAY_SHEET_NAME") or RAILWAY_SHEET_NAME).strip()
     if not sheet_id:
         return None
 

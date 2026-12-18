@@ -12,9 +12,9 @@ from common.pipeline_engine import get_gspread_client_General
 from common.sheet_registry import get_sheet_id, get_sheet_int, get_sheet_str
 
 OPERATIONS_SHEET_ID = get_sheet_id("SHEET1_ID")
-OPERATIONS_TAB = get_sheet_str("CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
+OPERATIONS_TAB = get_sheet_str("CF_EXTRACTING_SHEET_NAME")
 MIS_SHEET_ID = get_sheet_id("MIS_SHEET_ID")
-LONGLIST_TAB = get_sheet_str("MIS_LONGLIST_TAB", "Longlist")
+LONGLIST_TAB = get_sheet_str("MIS_LONGLIST_TAB")
 
 
 def _col(row: List[str], idx: int) -> str:
@@ -298,7 +298,8 @@ def sync_data_points_mis(date_str: str | None = None) -> dict:
 
     # 2. Manual counts from IE - Assignment History (MANUAL_ROSTER_SHEET_ID) for target_dmy
     cfg_ss = gc.open_by_key(get_sheet_id("MANUAL_ROSTER_SHEET_ID"))
-    hist_ws = cfg_ss.get_worksheet_by_id(get_sheet_int("MANUAL_HISTORY_GID", 94668863))
+    hist_gid = get_sheet_int("MANUAL_HISTORY_GID")
+    hist_ws = cfg_ss.get_worksheet_by_id(hist_gid) if hist_gid is not None else None
     man_counts = [0] * 9
     if hist_ws:
         for hr in hist_ws.get_all_values()[1:]:

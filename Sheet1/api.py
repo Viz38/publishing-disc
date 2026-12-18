@@ -59,6 +59,7 @@ from common.daily_lifecycle import (
     get_sheet_num_from_dir,
     snapshot_sheet_before_clear,
 )
+from common.sheet_registry import get_sheet_str
 
 EXEC_STATE_FILE = os.path.join(BASE_DIR, ".execution_state.json")
 EXEC_TRACKER = ExecutionTracker(EXEC_STATE_FILE)
@@ -184,7 +185,7 @@ async def _daily_5am_ist_watchdog():
                             except Exception: pass
 
                 target_sheet_id = settings.CF_SHEET_ID
-                target_sheet_name = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
+                target_sheet_name = (getattr(settings, "CF_EXTRACTING_SHEET_NAME", "") or get_sheet_str("CF_EXTRACTING_SHEET_NAME"))
                 sync_gc = None
                 try:
                     from common.advance_precrawl import get_gspread_client as get_sync_gspread_client
@@ -370,7 +371,7 @@ async def _auto_migrate_ops_49col_on_startup(target_sheet_id: str = "") -> None:
         from common.pipeline_engine import get_gspread_client_General
         from common.schema_constants import ensure_operations_62col_schema
         sid = target_sheet_id or getattr(settings, "CF_SHEET_ID", "")
-        tab = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
+        tab = (getattr(settings, "CF_EXTRACTING_SHEET_NAME", "") or get_sheet_str("CF_EXTRACTING_SHEET_NAME"))
         if not sid:
             return
         gc = get_gspread_client_General()
@@ -946,7 +947,7 @@ async def run_clear_and_fetch_task(sheet_id: str):
             except Exception:
                 sync_gc = None
             try:
-                target_sheet_name = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
+                target_sheet_name = (getattr(settings, "CF_EXTRACTING_SHEET_NAME", "") or get_sheet_str("CF_EXTRACTING_SHEET_NAME"))
                 carried_over = await asyncio.to_thread(
                     append_carryover_backlog_sync,
                     BACKLOG_MANAGER,
@@ -966,7 +967,7 @@ async def run_clear_and_fetch_task(sheet_id: str):
             try:
                 from common.advance_precrawl import get_gspread_client as get_sync_gspread_client
                 from common.schema_constants import apply_section_left_borders_sync
-                target_sheet_name = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
+                target_sheet_name = (getattr(settings, "CF_EXTRACTING_SHEET_NAME", "") or get_sheet_str("CF_EXTRACTING_SHEET_NAME"))
                 def _apply_borders():
                     gc_b = get_sync_gspread_client()
                     ws_b = gc_b.open_by_key(sheet_id).worksheet(target_sheet_name)
@@ -1189,7 +1190,7 @@ async def fleet_eligible_domains_route(date: Optional[str] = None):
         sync_gc = await asyncio.to_thread(get_sync_gspread_client)
     except Exception:
         sync_gc = None
-    target_sheet_name = getattr(settings, "CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
+    target_sheet_name = (getattr(settings, "CF_EXTRACTING_SHEET_NAME", "") or get_sheet_str("CF_EXTRACTING_SHEET_NAME"))
     return await asyncio.to_thread(
         get_eligible_domains_payload,
         base_dir=BASE_DIR,

@@ -85,13 +85,13 @@ logger = logging.getLogger("ManualRouter")
 from common.sheet_registry import get_sheet_id, get_sheet_int, get_sheet_str
 
 SOURCE_SHEET_ID = get_sheet_id("SHEET1_ID")
-SOURCE_TAB_NAME = get_sheet_str("CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
+SOURCE_TAB_NAME = get_sheet_str("CF_EXTRACTING_SHEET_NAME")
 CONFIG_SHEET_ID = get_sheet_id("MANUAL_ROSTER_SHEET_ID")
-CONFIG_TAB_NAME = "IE - Assignment Schedule"
-BULK_TAB_GID = get_sheet_int("MANUAL_BULK_GID", 241524115)
-HISTORY_TAB_GID = get_sheet_int("MANUAL_HISTORY_GID", 94668863)
+CONFIG_TAB_NAME = get_sheet_str("IE_ROSTER_TAB_NAME")
+BULK_TAB_GID = get_sheet_int("MANUAL_BULK_GID")
+HISTORY_TAB_GID = get_sheet_int("MANUAL_HISTORY_GID")
 MIS_SHEET_ID = get_sheet_id("MIS_SHEET_ID")
-MANUAL_MIS_GID = get_sheet_int("MANUAL_MIS_GID", 317958520)
+MANUAL_MIS_GID = get_sheet_int("MANUAL_MIS_GID")
 
 DEFAULT_IE_BATCH_CAP = 20
 STATUS_TO_BE_PICKED = "To be picked"
@@ -257,7 +257,7 @@ def route_manual_failures_to_ies(
             cpt_candidates.append(padded)
 
     # 2. Source: Bulk Manual Cases - AutoAsign
-    bulk_ws = config_ss.get_worksheet_by_id(BULK_TAB_GID)
+    bulk_ws = config_ss.get_worksheet_by_id(BULK_TAB_GID) if BULK_TAB_GID is not None else None
     if bulk_ws:
         bulk_rows = bulk_ws.get_all_values()[2:]
         for row in bulk_rows:
@@ -660,7 +660,9 @@ def sync_manual_mis_and_history(date_str: str | None = None) -> dict:
     gc = get_gspread_client_General()
     config_ss = gc.open_by_key(CONFIG_SHEET_ID)
     ie_ws = config_ss.worksheet(CONFIG_TAB_NAME)
-    history_ws = config_ss.get_worksheet_by_id(HISTORY_TAB_GID)
+    history_ws = config_ss.get_worksheet_by_id(HISTORY_TAB_GID) if HISTORY_TAB_GID is not None else None
+    if not history_ws:
+        raise RuntimeError("MANUAL_HISTORY_GID must be set in .env")
 
     target_dt = (datetime.now() - timedelta(days=1)).date() if not date_str else datetime.strptime(date_str, "%d-%m-%Y").date()
     target_dmy = target_dt.strftime("%d-%m-%Y")
@@ -728,6 +730,8 @@ def sync_manual_mis_and_history(date_str: str | None = None) -> dict:
         if month_start <= dv <= month_end:
             monthly_map[em] = [a + b for a, b in zip(monthly_map.get(em, [0] * 11), mis_nums)]
 
+    if MANUAL_MIS_GID is None:
+        raise RuntimeError("MANUAL_MIS_GID must be set in .env")
     mis_ws = gc.open_by_key(MIS_SHEET_ID).get_worksheet_by_id(MANUAL_MIS_GID)
     mis_vals = mis_ws.get_all_values()
     updates = []

@@ -42,7 +42,7 @@ TARGET_SHEETS = build_target_sheets()
 
 CUMULATIVE_DEDUP_SHEET_ID = get_sheet_id("CUMULATIVE_DEDUP_SHEET_ID")
 OR_SHEET_ID = get_sheet_id("OR_SHEET_ID")
-OR_SHEET_TAB_NAME = get_sheet_str("OR_SHEET_TAB_NAME", "Console")
+OR_SHEET_TAB_NAME = get_sheet_str("OR_SHEET_TAB_NAME")
 
 
 def load_or_sheet_domains(
@@ -56,7 +56,7 @@ def load_or_sheet_domains(
     Returns a lowercased set of domains.
     """
     sid = (or_sheet_id or get_sheet_id("OR_SHEET_ID") or OR_SHEET_ID or "").strip()
-    tname = (tab_name or get_sheet_str("OR_SHEET_TAB_NAME", OR_SHEET_TAB_NAME) or "Console").strip()
+    tname = (tab_name or get_sheet_str("OR_SHEET_TAB_NAME") or OR_SHEET_TAB_NAME).strip()
     if not sid:
         return set()
 
@@ -86,7 +86,7 @@ def load_or_sheet_domains(
 def drop_or_overlap_domains_from_sheet(
     gc,
     sheet_id: str,
-    tab_name: str = "CF_IF_Engine_Database",
+    tab_name: Optional[str] = None,
     or_domains: Optional[Set[str]] = None,
     in_memory_rows: Optional[List[List[Any]]] = None,
     start_row_num: int = 3,
@@ -99,13 +99,14 @@ def drop_or_overlap_domains_from_sheet(
     """
     from common.schema_constants import COL_PUBLISHED_STATUS
 
+    resolved_tab = tab_name or get_sheet_str("CF_EXTRACTING_SHEET_NAME")
     or_set = or_domains if or_domains is not None else load_or_sheet_domains(gc=gc)
     if not or_set or not sheet_id:
         return []
 
     sh = retry_gspread_call(lambda: gc.open_by_key(sheet_id))
     try:
-        ws = sh.worksheet(tab_name)
+        ws = sh.worksheet(resolved_tab)
     except Exception:
         ws = sh.get_worksheet(0)
 
@@ -621,7 +622,7 @@ def load_all_active_fleet_domains(gc=None) -> Dict[int, List[Tuple[int, str]]]:
         try:
             sh = retry_gspread_call(lambda: gc.open_by_key(s_id))
             try:
-                ws = sh.worksheet("CF_IF_Engine_Database")
+                ws = sh.worksheet(get_sheet_str("CF_EXTRACTING_SHEET_NAME"))
             except Exception:
                 ws = sh.get_worksheet(0)
             col_a = retry_gspread_call(lambda: ws.col_values(1))
@@ -709,7 +710,7 @@ def clean_and_deduplicate_all_sheets(
             try:
                 sh = retry_gspread_call(lambda: gc.open_by_key(s_id))
                 try:
-                    ws = sh.worksheet("CF_IF_Engine_Database")
+                    ws = sh.worksheet(get_sheet_str("CF_EXTRACTING_SHEET_NAME"))
                 except Exception:
                     ws = sh.get_worksheet(0)
 

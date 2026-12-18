@@ -48,7 +48,6 @@ def build_fleet_nodes() -> Dict[int, Dict[str, Any]]:
     for num in range(1, max(fleet_count, 4) + 1):
         if num in defaults:
             d = defaults[num]
-            env_id = os.getenv(f"SHEET{num}_ID", "").strip()
             env_port = os.getenv(f"SHEET{num}_PORT", "").strip()
             env_host = os.getenv(f"SHEET{num}_HOST", "").strip()
             nodes[num] = {
@@ -56,11 +55,10 @@ def build_fleet_nodes() -> Dict[int, Dict[str, Any]]:
                 "port": int(env_port) if env_port.isdigit() else d["port"],
                 "host": env_host or d["host"],
                 "folder": d["folder"],
-                "id": env_id or d["id"],
+                "id": d["id"],
             }
     # Include Node 5 (Testing Fleet) in directory for relay signaling and peer lookup
     d5 = defaults[5]
-    env_id5 = os.getenv("SHEET5_ID", "").strip()
     env_port5 = os.getenv("SHEET5_PORT", "").strip()
     env_host5 = os.getenv("SHEET5_HOST", "").strip()
     nodes[5] = {
@@ -68,7 +66,7 @@ def build_fleet_nodes() -> Dict[int, Dict[str, Any]]:
         "port": int(env_port5) if env_port5.isdigit() else d5["port"],
         "host": env_host5 or d5["host"],
         "folder": d5["folder"],
-        "id": env_id5 or d5["id"],
+        "id": d5["id"],
     }
     return nodes
 

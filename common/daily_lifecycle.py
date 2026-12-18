@@ -12,6 +12,7 @@ from common.bulk_pusher import handle_5am_sheet_cleanup
 from common.daily_eligible_exporter import (
     DAILY_PROCESSING_GID,
     DAILY_PROCESSING_SHEET_ID,
+    DAILY_PROCESSING_TAB_NAME,
     collect_fleet_eligible_records,
     collect_fleet_gemini_ran_count,
     count_gemini_ran_from_rows_and_cache,
@@ -333,9 +334,9 @@ async def coordinate_daily_eligible_export(
             def _is_already_exported():
                 ss = sync_gc.open_by_key(DAILY_PROCESSING_SHEET_ID)
                 try:
-                    ws = ss.get_worksheet_by_id(DAILY_PROCESSING_GID)
+                    ws = ss.get_worksheet_by_id(DAILY_PROCESSING_GID) if DAILY_PROCESSING_GID is not None else ss.worksheet(DAILY_PROCESSING_TAB_NAME)
                 except Exception:
-                    ws = ss.worksheet("Sheet1")
+                    ws = ss.worksheet(DAILY_PROCESSING_TAB_NAME) if DAILY_PROCESSING_TAB_NAME else ss.get_worksheet(0)
                 val = (ws.acell("B1").value or "").strip()
                 return val == expected_b1
 
@@ -401,10 +402,12 @@ def get_eligible_domains_payload(
     base_dir: str,
     sync_gc: Any = None,
     sheet_id: Optional[str] = None,
-    sheet_name: str = "CF_IF_Engine_Database",
+    sheet_name: Optional[str] = None,
     local_cache: Any = None,
     date_param: Optional[str] = None,
 ) -> Dict[str, Any]:
+    from common.sheet_registry import get_sheet_str
+    sheet_name = sheet_name or get_sheet_str("CF_EXTRACTING_SHEET_NAME")
     target_date = date_param or get_now_ist().strftime("%Y-%m-%d")
     snap_meta = load_sheet_daily_metrics_snapshot(base_dir, target_date)
     # If requested date has no snapshot or 0 records, check adjacent date (e.g. midnight rollover)

@@ -55,7 +55,7 @@ logger = logging.getLogger("AdvancePreCrawl")
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
 
-from common.sheet_registry import get_main_sheet_id
+from common.sheet_registry import get_main_sheet_id, get_sheet_str
 
 TARGET_SHEETS = [
     {"num": 1, "id": get_main_sheet_id(1), "name": "Sheet 1 (FWD-1)", "folder": "Sheet1"},
@@ -153,7 +153,7 @@ def initialize_fleet_exclusion_pool(gc=None) -> Set[str]:
         try:
             target_sh = retry_call(lambda: gc.open_by_key(s_target["id"]), max_retries=3, delay=2)
             try:
-                target_db_ws = retry_call(lambda: target_sh.worksheet("CF_IF_Engine_Database"), max_retries=2, delay=1)
+                target_db_ws = retry_call(lambda: target_sh.worksheet(get_sheet_str("CF_EXTRACTING_SHEET_NAME")), max_retries=2, delay=1)
             except Exception:
                 target_db_ws = retry_call(lambda: target_sh.get_worksheet(0), max_retries=2, delay=1)
             col_a_vals = retry_call(lambda: target_db_ws.col_values(1), max_retries=3, delay=2)
@@ -926,8 +926,9 @@ def load_precrawl_to_sheet(sheet_id: str, folder: str, chunk_size: int = 500) ->
         try:
             gc = get_gspread_client()
             sh = retry_call(lambda: gc.open_by_key(sheet_id), max_retries=3, delay=2)
+            tab_name = get_sheet_str("CF_EXTRACTING_SHEET_NAME")
             try:
-                ws = retry_call(lambda: sh.worksheet("CF_IF_Engine_Database"), max_retries=2, delay=1)
+                ws = retry_call(lambda: sh.worksheet(tab_name), max_retries=2, delay=1)
             except Exception:
                 ws = retry_call(lambda: sh.get_worksheet(0), max_retries=2, delay=1)
 
@@ -942,7 +943,7 @@ def load_precrawl_to_sheet(sheet_id: str, folder: str, chunk_size: int = 500) ->
             # 1. Clear old data from Row 3
             last_row = ws.row_count
             if last_row > 2:
-                logger.info(f"Clearing old rows from Row 3 to Row {last_row} in CF_IF_Engine_Database...")
+                logger.info(f"Clearing old rows from Row 3 to Row {last_row} in {tab_name}...")
                 retry_call(lambda: ws.batch_clear([f"A3:BJ{last_row}"]), max_retries=3, delay=2)
 
             # 2. Ensure sheet has enough rows

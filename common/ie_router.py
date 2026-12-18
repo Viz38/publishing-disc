@@ -113,10 +113,10 @@ def _col_letter(idx: int) -> str:
 from common.sheet_registry import get_sheet_id, get_sheet_str
 
 IE_ROSTER_SHEET_ID = get_sheet_id("MANUAL_ROSTER_SHEET_ID")
-IE_ROSTER_TAB_NAME = get_sheet_str("IE_ROSTER_TAB_NAME", "IE - Assignment Schedule")
+IE_ROSTER_TAB_NAME = get_sheet_str("IE_ROSTER_TAB_NAME")
 DEFAULT_IE_CONSOLE_SHEET_ID = get_sheet_id("IE_CONSOLE_SHEET_ID")
-IE_CONSOLE_TAB_NAME = get_sheet_str("IE_CONSOLE_TAB_NAME", "Console")
-MAIN_CONSOLE_TAB_NAME = get_sheet_str("CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database")
+IE_CONSOLE_TAB_NAME = get_sheet_str("IE_CONSOLE_TAB_NAME")
+MAIN_CONSOLE_TAB_NAME = get_sheet_str("CF_EXTRACTING_SHEET_NAME")
 DEFAULT_MAIN_SHEET_ID = get_sheet_id("SHEET1_ID")
 MAX_BATCH_SIZE = 20
 

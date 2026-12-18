@@ -8,7 +8,7 @@ hardcoded spreadsheet IDs anywhere in Python modules.
 
 import os
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional
 
 try:
     from dotenv import load_dotenv
@@ -38,30 +38,27 @@ def ensure_env_loaded() -> None:
     _ENV_LOADED = True
 
 
-def get_sheet_str(env_key: str, default: str = "") -> str:
-    """Read a trimmed string value from `.env`/environment by canonical key."""
+def get_sheet_str(env_key: str) -> str:
+    """Read a trimmed string value purely from `.env`/environment by canonical key."""
     ensure_env_loaded()
     val = os.getenv(env_key)
-    if val is None:
-        return default
-    cleaned = val.strip()
-    return cleaned or default
+    return val.strip() if val is not None else ""
 
 
 def get_sheet_id(env_key: str) -> str:
     """Read a canonical Google Spreadsheet ID purely from `.env`/environment."""
-    return get_sheet_str(env_key, "")
+    return get_sheet_str(env_key)
 
 
-def get_sheet_int(env_key: str, default: int = 0) -> int:
-    """Read an integer GID/port value from `.env`/environment with safe fallback."""
-    raw = get_sheet_str(env_key, "")
+def get_sheet_int(env_key: str) -> Optional[int]:
+    """Read an integer GID/port value purely from `.env`/environment (or None if unset)."""
+    raw = get_sheet_str(env_key)
     if not raw:
-        return default
+        return None
     try:
         return int(raw)
     except ValueError:
-        return default
+        return None
 
 
 def get_main_sheet_id(sheet_num: int) -> str:
