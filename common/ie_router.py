@@ -53,6 +53,10 @@ EXTRA_DOMAINS_SHEET_ID = _INITIAL_EXTRA_DOMAINS_SHEET_ID
 _INITIAL_SECONDARY_TICKET_SHEET_ID = os.getenv("SECONDARY_TICKET_SHEET_ID", "").strip()
 SECONDARY_TICKET_SHEET_ID = _INITIAL_SECONDARY_TICKET_SHEET_ID
 SECONDARY_TICKET_GID = int(os.getenv("SECONDARY_TICKET_GID", "1281303344") or 1281303344)
+_INITIAL_TAG_REMOVAL_HISTORY_SHEET_ID = os.getenv("TAG_REMOVAL_HISTORY_SHEET_ID", "").strip()
+TAG_REMOVAL_HISTORY_SHEET_ID = _INITIAL_TAG_REMOVAL_HISTORY_SHEET_ID
+_INITIAL_TAG_REMOVAL_HISTORY_SHEET_NAME = os.getenv("TAG_REMOVAL_HISTORY_SHEET_NAME", "Tracker").strip() or "Tracker"
+TAG_REMOVAL_HISTORY_TAB_NAME = _INITIAL_TAG_REMOVAL_HISTORY_SHEET_NAME
 MAX_BATCH_SIZE = 20
 
 
@@ -60,6 +64,17 @@ def _resolve_roster_sheet_id(roster_sheet_id: str = "") -> str:
     return (
         roster_sheet_id
         or resolve_sheet_env("IE_ROSTER_SHEET_ID", IE_ROSTER_SHEET_ID, _INITIAL_IE_ROSTER_SHEET_ID)
+    ).strip()
+
+
+def _resolve_tag_history_sheet_id(sheet_id: str = "") -> str:
+    return (
+        sheet_id
+        or resolve_sheet_env(
+            "TAG_REMOVAL_HISTORY_SHEET_ID",
+            TAG_REMOVAL_HISTORY_SHEET_ID,
+            _INITIAL_TAG_REMOVAL_HISTORY_SHEET_ID,
+        )
     ).strip()
 
 MANUAL_PENDING = "Manual - Pending"
@@ -927,6 +942,23 @@ async def _apply_escalations_to_managers(
 
 
 REJECT_TAG_REMOVAL_HASHTAG = "bu_OR_tagremoval"
+REJECT_SNOOZE_DAYS = "30"
+TAG_REMOVAL_HISTORY_STATUS = "Rejecting"
+
+
+def format_tag_history_dates(
+    added_dt: Optional[datetime.datetime] = None,
+    snooze_days: int = 30,
+) -> Tuple[str, str]:
+    """Return `(Tag Added on, Tag to be removed on)` formatted as `17 Dec 2026` in IST."""
+    if added_dt is None:
+        dt_ist = datetime.datetime.now(IST)
+    elif added_dt.tzinfo is not None:
+        dt_ist = added_dt.astimezone(IST)
+    else:
+        dt_ist = added_dt.replace(tzinfo=IST)
+    remove_dt = dt_ist + datetime.timedelta(days=snooze_days)
+    return dt_ist.strftime("%d %b %Y"), remove_dt.strftime("%d %b %Y")
 
 
 def _merge_hashtag_cell(existing_val: Any, new_tag: str) -> str:
@@ -941,6 +973,71 @@ def _merge_hashtag_cell(existing_val: Any, new_tag: str) -> str:
     return ", ".join(parts)
 
 
+async def _record_tag_removal_history_rows(
+    agc: Any,
+    rows_to_record: List[List[str]],
+    *,
+    sheet_id: str = "",
+    tab_name: str = "",
+) -> int:
+    """Append newly tagged OR Engine rejections to Tracker (non-fatal on sheet errors)."""
+    target_id = _resolve_tag_history_sheet_id(sheet_id)
+    if not target_id or not rows_to_record:
+        return 0
+    target_tab = (
+        tab_name
+        or os.getenv("TAG_REMOVAL_HISTORY_SHEET_NAME", "").strip()
+        or TAG_REMOVAL_HISTORY_TAB_NAME
+    )
+    try:
+        agc = await _ensure_agc(agc)
+        sh = await _open_by_key_with_failover(agc, target_id)
+        ws = await sh.worksheet(target_tab)
+        existing_rows = await _ws_get_all_values(ws)
+        existing_domains = {
+            _clean(r[0]).lower()
+            for r in existing_rows[1:]
+            if r and _clean(r[0])
+        }
+        to_append: List[List[str]] = []
+        for row in rows_to_record:
+            dk = _clean(row[0] if row else "").lower()
+            if not dk or dk in existing_domains:
+                continue
+            existing_domains.add(dk)
+            to_append.append([_clean(c) for c in row[:5]])
+        if not to_append:
+            return 0
+        await append_rows_anchored(
+            ws,
+            to_append,
+            table_range="A1:E1",
+            value_input_option="USER_ENTERED",
+        )
+        logging.info(f"Tag Removal History: Appended {len(to_append)} row(s) to '{target_tab}'.")
+        return len(to_append)
+    except Exception as hist_err:
+        err_str = str(hist_err)
+        if "429" in err_str or "RATE_LIMIT_EXCEEDED" in err_str:
+            try:
+                await asyncio.sleep(15.0)
+                sh = await _open_by_key_with_failover(agc, target_id)
+                ws = await sh.worksheet(target_tab)
+                await append_rows_anchored(
+                    ws,
+                    to_append,
+                    table_range="A1:E1",
+                    value_input_option="USER_ENTERED",
+                )
+                logging.info(f"Tag Removal History (retry): Appended {len(to_append)} row(s) to '{target_tab}'.")
+                return len(to_append)
+            except Exception as retry_err:
+                logging.warning(f"Tag Removal History retry write failed ({target_id}/{target_tab}): {retry_err}")
+                return 0
+        logging.warning(f"Tag Removal History write failed ({target_id}/{target_tab}): {hist_err}")
+        return 0
+
+
 async def _sync_rejected_ie_rows_to_main_sheet(
     agc: Any,
     rejected_items: Iterable[Any],
@@ -950,7 +1047,8 @@ async def _sync_rejected_ie_rows_to_main_sheet(
     """
     Mark manager-rejected domains as Col AJ='Rejected' (preserving Col AK:AN audit
     history), stamp Col F, add hashtag 'bu_OR_tagremoval' on Tracxn (and Col Z),
-    and snooze them in Tracxn for 180 days with any manager Col X comment.
+    snooze them in Tracxn for 30 days with any manager Col X comment, and log them
+    to the Tag Removal History tracker sheet.
     Accepts domain strings or full IE Console row sequences.
     """
     rejected_meta: Dict[str, Dict[str, str]] = {}
@@ -981,7 +1079,7 @@ async def _sync_rejected_ie_rows_to_main_sheet(
             continue
         meta = rejected_meta[dk]
         prof_id = _clean(mr[2] if len(mr) > 2 else "") or meta["dp_id"]
-        comment_text = meta["comment"] or "Rejected by Manager (180-day snooze)"
+        comment_text = meta["comment"] or f"Rejected by Manager ({REJECT_SNOOZE_DAYS}-day snooze)"
         existing_z = _clean(mr[25] if len(mr) > 25 else "")
         reject_targets.append((r_i, dk, prof_id, comment_text, existing_z))
         updates.append({"range": f"AJ{r_i}", "values": [["Rejected"]]})
@@ -989,6 +1087,7 @@ async def _sync_rejected_ie_rows_to_main_sheet(
             updates.append({"range": f"F{r_i}", "values": [[now_ist]]})
         cnt += 1
 
+    history_rows_to_record: List[List[str]] = []
     write_apis_enabled = os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() == "true"
     if write_apis_enabled and reject_targets:
         import aiohttp
@@ -1006,14 +1105,16 @@ async def _sync_rejected_ie_rows_to_main_sheet(
         elif TRACXN_KEY_MANAGER is not None and hasattr(TRACXN_KEY_MANAGER, "acquire"):
             tok = await TRACXN_KEY_MANAGER.acquire()
 
+        added_str, remove_str = format_tag_history_dates(snooze_days=int(REJECT_SNOOZE_DAYS))
+
         async with aiohttp.ClientSession() as http_sess:
             for r_i, dk, prof_id, comment_text, existing_z in reject_targets:
                 if prof_id:
                     try:
                         s_res = await WriteAPI_Domain_Funnel_async(
-                            prof_id, cf_fid, None, None, cf_fid, "SNOOZED", comment_text, tok, session=http_sess, snooze_days="180"
+                            prof_id, cf_fid, None, None, cf_fid, "SNOOZED", comment_text, tok, session=http_sess, snooze_days=REJECT_SNOOZE_DAYS
                         )
-                        logging.info(f"IE Reject Snooze (180d) for {dk} ({prof_id}): {s_res} | comment={comment_text!r}")
+                        logging.info(f"IE Reject Snooze ({REJECT_SNOOZE_DAYS}d) for {dk} ({prof_id}): {s_res} | comment={comment_text!r}")
                     except Exception as snz_err:
                         logging.warning(f"IE Reject Snooze error for {dk} ({prof_id}): {snz_err}")
                 try:
@@ -1028,11 +1129,20 @@ async def _sync_rejected_ie_rows_to_main_sheet(
                     if str(tag_res).strip().upper() in ("YES", "TRUE"):
                         merged_z = _merge_hashtag_cell(existing_z, REJECT_TAG_REMOVAL_HASHTAG)
                         updates.append({"range": f"Z{r_i}", "values": [[merged_z]]})
+                        history_rows_to_record.append([
+                            dk,
+                            prof_id,
+                            added_str,
+                            remove_str,
+                            TAG_REMOVAL_HISTORY_STATUS,
+                        ])
                 except Exception as tag_err:
                     logging.warning(f"IE Reject Hashtag error for {dk} ({prof_id}): {tag_err}")
 
     if updates:
         await ws_main.batch_update(updates, value_input_option="USER_ENTERED")
+    if history_rows_to_record:
+        await _record_tag_removal_history_rows(agc, history_rows_to_record)
     return cnt
 
 

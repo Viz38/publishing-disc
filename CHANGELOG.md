@@ -1,6 +1,24 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-18] 30-Day Rejection Snooze & Tag Removal History Sheet Sync
+Files changed:
+- `.env` (local; gitignored)
+- `.env.example`
+- `common/ie_router.py`
+- `Temp_Test/populate_bu_or_tagremoval_history.py`
+- `Temp_Test/test_tag_removal_history.py`
+- `Temp_Test/test_escalated_reject_seq_and_ss_gate.py`
+- `Temp_Test/test_ie_router_escalations.py`
+- `Temp_Test/test_env_only_sheet_refs.py`
+Reason:
+1. Updated `_sync_rejected_ie_rows_to_main_sheet()` in `common/ie_router.py` to snooze manager-rejected domains for 30 days (`REJECT_SNOOZE_DAYS = "30"`) instead of 180 days, and append newly `bu_OR_tagremoval`-tagged domains to `'Tracker'` in `TAG_REMOVAL_HISTORY_SHEET_ID` (`Domain`, `Domain Profile ID`, `Tag Added on` in `DD Mon YYYY` IST, `Tag to be removed on` = `+30 days`, `Status = "Rejecting"`).
+2. Externalized `TAG_REMOVAL_HISTORY_SHEET_ID` and `TAG_REMOVAL_HISTORY_SHEET_NAME` to `.env` / `.env.example` and resolved them via `resolve_sheet_env()` / `_resolve_tag_history_sheet_id()`.
+3. Backfilled `'Tracker'` using `Temp_Test/populate_bu_or_tagremoval_history.py` via Tracxn `POST /api/2.2/edithistory` (`attributeName: ["HASHTAGS"]`), snoozed previously un-snoozed unpublished `bu_OR_tagremoval` domains for 30 days while leaving already-snoozed domains unchanged, and cleaned up leaked test tags on `dead1.com`/`dead2.com` plus mocked live hashtag writes in `Temp_Test/test_escalated_reject_seq_and_ss_gate.py`.
+Related tests:
+- `python3 -m py_compile common/ie_router.py Temp_Test/populate_bu_or_tagremoval_history.py Temp_Test/test_tag_removal_history.py`
+- `python3 -m unittest Temp_Test/test_tag_removal_history.py Temp_Test/test_ie_router_escalations.py Temp_Test/test_env_only_sheet_refs.py`
+
 ## [2026-12-18] Centralize All Google Sheet References Exclusively in `.env` & Remove Unused Legacy Code
 Files changed:
 - `.env` (local; gitignored)
