@@ -7718,9 +7718,10 @@ async def Integrated_Extract_domains(
                         slept += 5
                     logging.info("⏰ [30-Min OR Overlap Recheck] Checking live sheet against OR Engine sheet...")
                     try:
+                        sync_gc_or = await asyncio.to_thread(get_gspread_client_General)
                         dropped_or = await asyncio.to_thread(
                             drop_or_overlap_domains_from_sheet,
-                            client,
+                            sync_gc_or,
                             SHEET_ID,
                             EXTRACTING_SHEET_NAME,
                             None,
@@ -7813,6 +7814,7 @@ async def Integrated_Extract_domains(
                                     )
                                     cache_id_IF_Prediction = fresh_cache_id
                                     token_IF_Prediction = new_token
+                                    date_IF_Prediction = today_str
                                     status_IF_Prediction = "Success"
                                     last_known_cache_id = fresh_cache_id
 
@@ -7824,6 +7826,8 @@ async def Integrated_Extract_domains(
                                         config_funnel_name_Feed_Cached_Gen_Date = fp.get("Feed_cache_Info_Gen_Date", {})
                                         config_funnel_name_Feed_Cached_Final_Status = fp.get("Feed_cache_Info_Final_Status", {})
                                 else:
+                                    if is_stale and fresh_cache_id:
+                                        date_IF_Prediction = today_str
                                     logging.info(f"⏳ [Cache Poller] Config checked: No newer cache keys yet (current: {last_known_cache_id}). Next check in 5 min.")
                         except Exception as ex_p:
                             logging.warning(f"⚠️ [Cache Poller] Transient error polling Config Sheet: {ex_p}. Will retry in 5 min.")

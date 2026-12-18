@@ -1,6 +1,25 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-18] Eliminate CDP Bottleneck, 5080 Coroutine RAM Bloat & Infinite Gemini Cache Rebuild Loop
+Files changed:
+- `common/cpt_extractor.py`
+- `common/pipeline_engine.py`
+- `common/advance_precrawl.py`
+Reason:
+Resolved the root causes behind CDP slowing down downstream workers and Desktop-5080 reaching ~95% RAM:
+1. **Batched `CptRailwayBatchCoordinator` (`common/cpt_extractor.py`)**: Replaced unbatched per-worker `ws.append_row()`, `20s` full-sheet polling, and `300s` (5-min) blocking waits in `_validate_and_enrich_linkedin_via_railway()` with a shared coordinator reading `DataBase!A:T` **once every 2 minutes (`120s`)**, flushing new rows in batches via `ws.append_rows()` every `10s`, batching `http_429` reopens, and enforcing bounded `140s` max wait with $O(1)$ dict lookup; offloaded `rw_cache.json` writes to `asyncio.to_thread`.
+2. **50% Fewer CDP NIM Calls + Per-Key Pacing (`common/cpt_extractor.py`)**: Combined Step 10 (missing-field extraction) and Step 11 (QA verification) into a single Extract+QA NIM pass per domain and added bounded semaphore pacing (`3/key`) + per-key `429` cooldowns in `_call_dedicated_nvidia_nim()`, preventing 50 workers from thrashing 2–3 CDP keys with 120s timeout storms.
+3. **Bounded CDP HTML & Event-Loop Offload (`common/cpt_extractor.py`)**: Capped HTML retained in CDP at `250 KB` (`MAX_CDP_HTML_CHARS`), subpage reads at `512 KB` (`MAX_CDP_SUBPAGE_BYTES`, limit 2), offloaded `BeautifulSoup` parsing to `asyncio.to_thread`, ran `SMCP` + `CompanyEnrich` lookups in parallel, and released full HTML references before Railway/Serper awaits to prevent 50–100 downstream coroutines pinning MBs in Desktop-5080 RAM.
+4. **Fixed Infinite 5-Minute Gemini Cache Rebuild & 30-Min OR Recheck (`common/pipeline_engine.py`)**: Updated `date_IF_Prediction = today_str` in `_run_periodic_cache_id_refresh_watcher()` so engines stop creating redundant Gemini caches every 5 minutes; passed sync `get_gspread_client_General()` to `drop_or_overlap_domains_from_sheet()` instead of the async `ClientManager`.
+5. **Pre-Crawl Browser Cleanup & Parallel Job Creation (`common/advance_precrawl.py`)**: Closed `_get_playwright_pool()` at the end of `generate_job_ids_for_rows()` so advance pre-crawl never leaves an idle Chromium process in RAM on Desktop-5080, and parallelized per-page `generate_job_id()` calls via `asyncio.gather()`.
+Related tests:
+- `Temp_Test/test_cdp_and_ram_optimizations.py` (3/3 passed)
+- `Temp_Test/test_advance_precrawl_relay.py` (2/2 passed)
+- `Temp_Test/test_memory_cpu_optimizations.py` (6/6 passed)
+- `Temp_Test/test_per_sheet_keys.py` (4/4 passed)
+- `Temp_Test/test_throughput_fixes.py` (6/6 passed)
+
 ## [2026-12-17] Disable Tech Crawler for 2026-12-18 Only (Waterfall-Only Today, Auto-Expires 2026-12-19)
 Files changed:
 - `common/daily_lifecycle.py`

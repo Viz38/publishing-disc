@@ -547,17 +547,20 @@ async def generate_job_ids_for_rows(
                                 failed_count += 1
                                 continue
 
-                            # WORKING: submit homepage + up to 10 discovered internal pages individually to TC
-                            urls_to_crawl = probe.get("urls") or [f"https://{domain}"]
+                            # WORKING: submit homepage + up to 10 discovered internal pages concurrently to TC
+                            urls_to_crawl = (probe.get("urls") or [f"https://{domain}"])[: max_internal_pages + 1]
+                            raw_jids = await asyncio.gather(
+                                *(tc_client.generate_job_id(session, pu) for pu in urls_to_crawl),
+                                return_exceptions=True,
+                            )
+                            t_now = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
                             job_ids: List[str] = []
                             gen_times: List[str] = []
                             job_statuses: List[str] = []
                             job_urls: List[str] = []
-                            for page_u in urls_to_crawl[: max_internal_pages + 1]:
-                                jid = await tc_client.generate_job_id(session, page_u)
-                                t_now = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
-                                if jid:
-                                    job_ids.append(jid)
+                            for page_u, jid in zip(urls_to_crawl, raw_jids):
+                                if isinstance(jid, str) and jid.strip():
+                                    job_ids.append(jid.strip())
                                     gen_times.append(t_now)
                                     job_statuses.append("PROCESSING")
                                     job_urls.append(page_u)
@@ -601,6 +604,13 @@ async def generate_job_ids_for_rows(
         for w in workers:
             w.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
+
+    # Close any pooled Playwright browser launched during pre-TC probing so RAM is freed immediately
+    try:
+        from common.waterfall_scraper import _get_playwright_pool
+        await _get_playwright_pool().close()
+    except Exception:
+        pass
 
     if redirecting_records:
         try:
