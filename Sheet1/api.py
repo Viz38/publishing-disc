@@ -267,11 +267,20 @@ async def _daily_5am_ist_watchdog():
                     now_ts = time.time()
                     if now_ts - last_auto_start_attempt_ts >= 60:
                         last_auto_start_attempt_ts = now_ts
-                        logger.info(
-                            f"🌟 [Autonomous Daily Guardian] Triggering daily batch start: reason={start_reason} "
-                            f"for date {current_date_str} at {now_ist.strftime('%H:%M:%S')} IST..."
-                        )
-                        asyncio.create_task(run_clear_and_fetch_task(settings.CF_SHEET_ID))
+                        if start_reason == "today_run_retry_interrupted":
+                            logger.info(
+                                f"🌟 [Autonomous Daily Guardian] Resuming interrupted run from Row 3: reason={start_reason} "
+                                f"for date {current_date_str} at {now_ist.strftime('%H:%M:%S')} IST..."
+                            )
+                            asyncio.create_task(
+                                run_pipeline_task(RunRequest(start_row=3, mode="full", sheet_id=settings.CF_SHEET_ID))
+                            )
+                        else:
+                            logger.info(
+                                f"🌟 [Autonomous Daily Guardian] Triggering daily batch start: reason={start_reason} "
+                                f"for date {current_date_str} at {now_ist.strftime('%H:%M:%S')} IST..."
+                            )
+                            asyncio.create_task(run_clear_and_fetch_task(settings.CF_SHEET_ID))
 
             # 5. Autonomous Self-Healing Pipeline Launcher (Runs outside maintenance cutoff)
             is_one_shot = os.getenv("ONE_SHOT_MODE", "false").strip().lower() in ("true", "1", "yes")
