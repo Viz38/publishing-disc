@@ -1,6 +1,20 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-18] Switch OR Payload Loading to Centralized `Processing - Payload Distribution'` (`OR` Tab)
+Files changed:
+- `common/budget_allocator.py`
+- `.env` (local; gitignored)
+- `Temp_Test/test_ie_router_escalations.py`
+Reason:
+1. Configured `PAYLOAD_SHEET_ID=1lbxBXDeqhMzJDmJ7sDFDdKKiEz5YnH_22t21Seu3xhE`, `PAYLOAD_SHEET_GID=322599307`, and `PAYLOAD_TAB_NAME=OR` in `.env` and added matching defaults (`DEFAULT_OR_PAYLOAD_SHEET_ID`, `DEFAULT_OR_PAYLOAD_GID`, `DEFAULT_OR_PAYLOAD_TAB`) in `common/budget_allocator.py`.
+2. Added `_transform_compact_payload_rows()` so `load_payload_rows_for_sheet()` supports both 1-row (`OR` / `Servicing` tabs) and 2-row (`Source Mapping` fallback) headers, dynamically resolves header column indices (`Filter Group Name`, optional `Filter Name`, `Payload`, `Overall Fleet Budget`, `Platform Link`), and returns all 4 payload rows cleanly starting at index 2 for `TracxnDomainIngestor`.
+3. Added `_open_sheet_with_primary_fallback()` so if `gc` has rotated to `GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON` (which lacks access to `1lbxBXDeqhMzJDmJ7sDFDdKKiEz5YnH_22t21Seu3xhE`), it automatically retries with `get_gspread_client(use_backup=False)` before falling back to local `'Source Mapping'`.
+Related tests:
+- `python3 -m py_compile common/budget_allocator.py`
+- `python3 -m unittest Temp_Test/test_ie_router_escalations.py Temp_Test/test_domain_creator.py -v` (21 passed, 0 failed)
+- Live read-only check against `1lbxBXDeqhMzJDmJ7sDFDdKKiEz5YnH_22t21Seu3xhE` (`OR`, `gid=322599307`): loaded all 4 payloads cleanly.
+
 ## [2026-12-18] Fix Mixed-Width Sheet Batch Grouping (`E:N` vs `E:AL`), Jagged Range Guard & Circuit Breaker Backlog Column Helper
 Files changed:
 - `common/pipeline_engine.py`
