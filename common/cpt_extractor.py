@@ -1137,9 +1137,21 @@ async def _lookup_tracxn_smcp_api(
         except Exception:
             token = ""
     if not token:
-        from common.key_manager import get_sheet_tracxn_tokens
-        raw_toks = get_sheet_tracxn_tokens()
-        token = raw_toks[0] if raw_toks else os.getenv("TRACXN_API_TOKEN", "").strip()
+        raw_toks: List[str] = []
+        try:
+            from common.key_manager import get_sheet_tracxn_tokens
+            raw_toks = list(get_sheet_tracxn_tokens() or [])
+        except ImportError:
+            pass
+        if not raw_toks:
+            for env_name in ("TRACXN_API_TOKEN", "CPT_WRITE_TOKEN", "TRACXN_WRITE_TOKEN"):
+                v = os.getenv(env_name, "").strip()
+                if v:
+                    raw_toks.append(v)
+            for v in os.getenv("TRACXN_API_TOKENS", "").split(","):
+                if v.strip():
+                    raw_toks.append(v.strip())
+        token = raw_toks[0] if raw_toks else ""
     if not token:
         return {}
 
@@ -1248,11 +1260,14 @@ async def _lookup_companyenrich(session: Optional[aiohttp.ClientSession], domain
 
 
 def _get_dedicated_nvidia_keys() -> List[str]:
-    """Collect strictly per-sheet dedicated CDP NVIDIA NIM keys (+ idle same-desktop sibling if idle)."""
-    from common.key_manager import get_sheet_nim_keys
-    sheet_cdp = get_sheet_nim_keys("CDP", include_idle_sibling=True)
-    if sheet_cdp:
-        return sheet_cdp
+    """Collect dedicated CDP NVIDIA NIM keys (per-sheet helper when present, else NVIDIA_KEY_* / NIM_API_KEYS)."""
+    try:
+        from common.key_manager import get_sheet_nim_keys
+        sheet_cdp = get_sheet_nim_keys("CDP", include_idle_sibling=True)
+        if sheet_cdp:
+            return sheet_cdp
+    except ImportError:
+        pass
     keys: List[str] = []
     for k, v in os.environ.items():
         if k.startswith("NVIDIA_KEY_") and v.strip():
@@ -1266,15 +1281,31 @@ def _get_dedicated_nvidia_keys() -> List[str]:
 
     env_names = sorted([k for k in os.environ if k.startswith("NVIDIA_KEY_") and os.environ[k].strip()], key=_key_sort)
     ordered = [os.environ[k].strip() for k in env_names]
-    return list(dict.fromkeys(ordered or keys))
+    if ordered or keys:
+        return list(dict.fromkeys(ordered or keys))
+    for k in os.getenv("NIM_API_KEYS", "").split(","):
+        if k.strip():
+            keys.append(k.strip())
+    return list(dict.fromkeys(keys))
 
 
 def _get_overflow_nvidia_keys() -> List[str]:
-    """Return this sheet's dedicated SD_LD NIM keys as secondary CDP overflow (zero cross-sheet collision)."""
-    from common.key_manager import get_sheet_nim_keys
+    """Return secondary SD_LD / stage NIM keys as CDP overflow when primary keys hit 429 cooldowns."""
     cdp_set = set(_get_dedicated_nvidia_keys())
-    sd_keys = get_sheet_nim_keys("SD_LD", include_idle_sibling=True)
-    return [k for k in sd_keys if k and k not in cdp_set]
+    try:
+        from common.key_manager import get_sheet_nim_keys
+        sd_keys = get_sheet_nim_keys("SD_LD", include_idle_sibling=True)
+        if sd_keys:
+            return [k for k in sd_keys if k and k not in cdp_set]
+    except ImportError:
+        pass
+    overflow: List[str] = []
+    for env_name in ("NIM_SD_LD_API_KEYS", "NIM_IF_API_KEYS", "NIM_FEED_API_KEYS", "NIM_API_KEYS"):
+        for k in os.getenv(env_name, "").split(","):
+            ks = k.strip()
+            if ks and ks not in cdp_set and ks not in overflow:
+                overflow.append(ks)
+    return overflow
 
 
 def _get_cdp_nim_semaphore(key_count: int) -> asyncio.Semaphore:
@@ -1902,6 +1933,7 @@ class CptRailwayApiBatcher:
                     json={"items": items},
                     headers=headers,
                     timeout=aiohttp.ClientTimeout(total=30),
+                    ssl=False,
                 ) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -2112,18 +2144,20 @@ async def validate_and_enrich_cdp_row(
     return st, out
 
 
-def compute_cdp_needs_manual(cdp_data: Dict[str, Any]) -> bool:
+def compute_cdp_needs_manual(cdp_data: Dict[str, Any], min_secondary: int = 2) -> bool:
     """
-    Company Data Points manual curation gate:
-      Requires manual work if Company Name is missing OR >=2 of (FY, Address, LinkedIn) are missing.
+    Company Data Points curation gate:
+      Requires manual work if Company Name is missing OR fewer than `min_secondary`
+      of (FY, Address, LinkedIn) are present.
+      Default `min_secondary=2` for automated cases; `min_secondary=1` for manual IE cases.
     """
     name_ok = bool(str((cdp_data or {}).get("company_name") or "").strip())
     if not name_ok:
         return True
-    missing_core = sum(
-        1 for k in ("fy", "address", "linkedin") if not str((cdp_data or {}).get(k) or "").strip()
+    present_core = sum(
+        1 for k in ("fy", "address", "linkedin") if bool(str((cdp_data or {}).get(k) or "").strip())
     )
-    return missing_core >= 2
+    return present_core < min_secondary
 
 
 async def extract_company_data_points(
@@ -2292,9 +2326,9 @@ async def extract_company_data_points(
     # 7. Validate LinkedIn via `rw_cache.json` / `smcp_lookup.sqlite3` / batched Railway Sheet
     await _run_linkedin_validation_pass()
 
-    # 8. Optional Serper search for missing/rejected LinkedIn (skip if already meeting minimum publish bar)
+    # 8. Optional Serper search for missing/rejected LinkedIn (skip if already meeting automated publish bar: Company Name + FY + Address)
     already_publishable = bool(
-        result.get("company_name") and (result.get("fy") or result.get("address"))
+        result.get("company_name") and result.get("fy") and result.get("address")
     )
     if not result["linkedin"] and not already_publishable and session is not None:
         serper_li = await _lookup_serper_linkedin(session, dom, result["company_name"])
@@ -2677,10 +2711,10 @@ def _format_tracxn_phone_list(raw_phone: str) -> List[Dict[str, str]]:
         if "-" in t or " " in t:
             pieces = re.split(r"[\-\s]+", t, maxsplit=1)
             if len(pieces) == 2 and pieces[0].strip():
-                cc = "+" + pieces[0].strip().lstrip("+")
+                cc_digits = re.sub(r"\D", "", pieces[0])
                 num = re.sub(r"\D", "", pieces[1])
-                if num:
-                    out.append({"countryCode": cc, "number": num})
+                if 1 <= len(cc_digits) <= 4 and len(num) >= 6:
+                    out.append({"countryCode": f"+{cc_digits}", "number": num})
                     continue
         digits = re.sub(r"\D", "", t)
         if len(digits) < 7:
@@ -2692,8 +2726,7 @@ def _format_tracxn_phone_list(raw_phone: str) -> List[Dict[str, str]]:
                 break
         if matched_cc:
             out.append({"countryCode": f"+{matched_cc}", "number": digits[len(matched_cc):]})
-        else:
-            out.append({"countryCode": "+", "number": digits})
+        # Skip phone numbers without a valid country code (Tracxn rejects bare '+')
     return out
 
 
@@ -2762,19 +2795,22 @@ _S3_COMPLETE_URL = "https://platform.tracxn.com/fm/upload/multi-part/complete"
 
 
 def _get_tracxn_write_tokens(preferred: str = "") -> List[str]:
-    """Collect sheet-assigned Tracxn tokens for S3/CPT write retries without cross-sheet collision."""
-    from common.key_manager import get_active_sheet_num, get_sheet_tracxn_tokens
+    """Collect Tracxn tokens for S3/CPT write retries (using Operations per-sheet helper when available)."""
     raw_pool = []
     if preferred:
         raw_pool.append(preferred)
-    active_s = get_active_sheet_num()
-    if active_s is not None:
-        raw_pool.extend(get_sheet_tracxn_tokens(active_s, include_idle_sibling=True))
-        for env_name in ("CPT_WRITE_TOKEN", "TRACXN_WRITE_TOKEN"):
-            v = os.getenv(env_name, "").strip()
-            if v:
-                raw_pool.append(v)
-        return list(dict.fromkeys(raw_pool))
+    try:
+        from common.key_manager import get_active_sheet_num, get_sheet_tracxn_tokens
+        active_s = get_active_sheet_num()
+        if active_s is not None:
+            raw_pool.extend(get_sheet_tracxn_tokens(active_s, include_idle_sibling=True))
+            for env_name in ("CPT_WRITE_TOKEN", "TRACXN_WRITE_TOKEN"):
+                v = os.getenv(env_name, "").strip()
+                if v:
+                    raw_pool.append(v)
+            return list(dict.fromkeys(raw_pool))
+    except ImportError:
+        pass
 
     for env_name in ("CPT_WRITE_TOKEN", "TRACXN_WRITE_TOKEN", "TRACXN_API_TOKEN"):
         v = os.getenv(env_name, "").strip()
@@ -2801,7 +2837,7 @@ async def _upload_logo_to_tracxn_s3(
     if session is None or not logo_url:
         return ""
     low = logo_url.lower()
-    if "amazonaws.com" in low or "tracxn.com" in low or "cloudfront.net" in low:
+    if "tracxn-data-image/logo/company/" in low or "tracxn.com/" in low:
         return logo_url
 
     tokens = _get_tracxn_write_tokens(token)
@@ -3110,7 +3146,7 @@ async def execute_cpt_write_api(
     elif clean_req_tags and (dry_run or session is None):
         hm["keywords"] = {"value": {"HASHTAGS": clean_req_tags}}
 
-    if current_status == "PUBLISHED" and publish_eligible and not is_virtual_domain:
+    if current_status == "PUBLISHED" and not is_virtual_domain:
         return {"ok": True, "status": "ALREADY_PUBLISHED", "payload": hm}
 
     logo_val = str(cdp_data.get("logo") or "").strip()
@@ -3150,6 +3186,15 @@ async def execute_cpt_write_api(
         async with session.put(WRITE_EP, json=payload_obj, headers=hdrs, timeout=aiohttp.ClientTimeout(total=30), ssl=False) as r:
             return r.status, await r.text()
 
+    def _classify_cpt_http_error(sc: int, body_txt: str) -> str:
+        low_txt = str(body_txt or "").lower()
+        if sc == 400:
+            if "marked same as" in low_txt:
+                return "SAME_AS"
+            if "founded year is after the year of oldest funding round" in low_txt or "400003000" in low_txt:
+                return "Company_FY after oldest funding"
+        return f"HTTP_{sc}"
+
     last_status = 0
     last_txt = ""
     try:
@@ -3163,19 +3208,19 @@ async def execute_cpt_write_api(
                 if publish_eligible:
                     await _write_curation_date(session, domain_profile_id, tok)
                 return {"ok": True, "status": "PUBLISHED" if publish_eligible else "UPDATED", "payload": hm}
-            # Fallback: if Tracxn rejects companyLogo ("Crawled url does not exists"), retry without companyLogo
-            if status_code == 400 and "companyLogo" in hm and "Crawled url" in txt:
+            # Fallback: if Tracxn rejects companyLogo ("Crawled url" or "Folder path is invalid"), retry without companyLogo
+            if status_code == 400 and "companyLogo" in hm and ("Crawled url" in txt or "Folder path is invalid for companyLogo" in txt):
                 hm_retry = {k: v for k, v in hm.items() if k != "companyLogo"}
                 status2, txt2 = await _put_profile(hm_retry, tok)
                 if status2 == 200 or "Successfully updated" in txt2 or "Successfully created" in txt2:
                     if publish_eligible:
                         await _write_curation_date(session, domain_profile_id, tok)
                     return {"ok": True, "status": "PUBLISHED" if publish_eligible else "UPDATED", "payload": hm_retry}
-                return {"ok": False, "status": f"HTTP_{status2}", "error": txt2[:200], "payload": hm_retry}
-            return {"ok": False, "status": f"HTTP_{status_code}", "error": txt[:200], "payload": hm}
+                return {"ok": False, "status": _classify_cpt_http_error(status2, txt2), "error": txt2[:200], "payload": hm_retry}
+            return {"ok": False, "status": _classify_cpt_http_error(status_code, txt), "error": txt[:200], "payload": hm}
         return {
             "ok": False,
-            "status": f"HTTP_{last_status}" if last_status else "MISSING_TOKEN",
+            "status": _classify_cpt_http_error(last_status, last_txt) if last_status else "MISSING_TOKEN",
             "error": last_txt[:200],
             "payload": hm,
         }

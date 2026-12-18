@@ -1,6 +1,29 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-18] Reconcile `OR-Engine` `common/cpt_extractor.py` with Commit `1981344`
+Files changed:
+- `common/cpt_extractor.py`
+- `Temp_Test/test_ie_router_escalations.py`
+Reason:
+Reconciled `1981344` (ported from `Operations`) with `OR-Engine`:
+1. Wrapped `Operations`-only `common.key_manager` imports (`get_sheet_tracxn_tokens`, `get_sheet_nim_keys`, `get_active_sheet_num`) in `try/except ImportError` with env-var fallbacks (`TRACXN_API_TOKEN`, `TRACXN_API_TOKENS`, `CPT_WRITE_TOKEN`, `TRACXN_WRITE_TOKEN`, `TRACXN_TOKENS`, `NVIDIA_KEY_*`, `NIM_API_KEYS`, `NIM_SD_LD_API_KEYS`, `NIM_IF_API_KEYS`, `NIM_FEED_API_KEYS`).
+2. Restored `min_secondary: int = 2` on `compute_cdp_needs_manual()` for `common/ie_router.py` manual CDP cases, and aligned the Serper publish gate (`already_publishable`) to require `company_name`, `fy`, and `address` (`min_secondary=2`).
+3. Restored `SAME_AS`, `ALREADY_PUBLISHED`, and `Company_FY after oldest funding` CPT status labels, strict `1 <= len(cc_digits) <= 4 and len(num) >= 6` phone country-code validation in `_format_tracxn_phone_list()`, strict `tracxn-data-image/logo/company/` S3 upload check in `_upload_logo_to_tracxn_s3()`, `"Folder path is invalid for companyLogo"` logo-strip retry in `execute_cpt_write_api()`, and `ssl=False` in `CptRailwayApiBatcher._flush_batch()`.
+Related tests:
+- `python3 -m py_compile common/cpt_extractor.py common/ie_router.py common/pipeline_engine.py`
+- `python3 -m unittest Temp_Test/test_ie_router_escalations.py -v` (7 passed, 0 failed)
+
+## [2026-12-17] Disable Rejection Tag-Removal Emails Across All Manager Apps Script Projects
+Files changed:
+- `Temp_Test/ie_reject_email.gs`
+- `Temp_Test/clasp_live_1..7/Code.js` (pushed via `clasp push --force`)
+- `Temp_Test/clasp_mgr_1..5/Code.js` (pushed via `clasp push --force`)
+Reason:
+Disabled "Open Request - Tag Removal Request" rejection emails (`REJECT_EMAILS_ENABLED = false`) and added `removeOutDigestTriggers_()` cleanup in `onManagerSheetEdit`, `ensureOutDigestTrigger_`, and `checkOutAndSendRejectDigest` so rejection cases rely solely on the `bu_OR_tagremoval` Tracxn hashtag.
+Related tests:
+- Verified `clasp push --force` (`rc=0`) across all 12 Apps Script projects (`clasp_live_1..7`, `clasp_mgr_1..5`).
+
 ## [2026-12-17] CPT Status Labels (`SAME_AS`, `ALREADY_PUBLISHED`, `Company_FY after oldest funding`), External S3 Logo Upload & Phone Country-Code Guard
 Files changed:
 - `common/cpt_extractor.py`
