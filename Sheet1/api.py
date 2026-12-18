@@ -359,7 +359,7 @@ async def _manual_ie_monitor_loop():
     try:
         from common.ie_router import run_ie_clear_time_monitor
         from common.pipeline_engine import get_gspread_client, get_gspread_client_backup
-        agc = await get_gspread_client_backup() or await get_gspread_client()
+        agc = await get_gspread_client() or await get_gspread_client_backup()
         await run_ie_clear_time_monitor(agc, interval_seconds=300)
     except Exception as err:
         logger.error(f"❌ [Manual IE Monitor] Stopped unexpectedly: {err}", exc_info=True)

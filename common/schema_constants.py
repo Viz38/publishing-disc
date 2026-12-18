@@ -343,7 +343,13 @@ IE_IDX_MANUAL_STATUS: Final[int] = 35
 IE_IDX_FUNNEL_COMMENTS: Final[int] = 36
 
 
-def build_ie_added_fill_requests(sheet_id: int, start_row: int, end_row: int) -> List[Dict[str, Any]]:
+def build_ie_added_fill_requests(
+    sheet_id: int,
+    start_row: int,
+    end_row: int,
+    *,
+    col_count: int = IE_TOTAL_SCHEMA_COLUMNS,
+) -> List[Dict[str, Any]]:
     """Build subtle light-blue row background formatting requests for newly appended IE Console rows."""
     if end_row <= start_row:
         return []
@@ -354,7 +360,7 @@ def build_ie_added_fill_requests(sheet_id: int, start_row: int, end_row: int) ->
                 "startRowIndex": int(start_row),
                 "endRowIndex": int(end_row),
                 "startColumnIndex": 0,
-                "endColumnIndex": IE_TOTAL_SCHEMA_COLUMNS,
+                "endColumnIndex": max(int(col_count or IE_TOTAL_SCHEMA_COLUMNS), 1),
             },
             "cell": {
                 "userEnteredFormat": {

@@ -55,6 +55,7 @@ from common.schema_constants import (
     OP_IDX_IF_PF_TIME,
     OP_IDX_PUB_FUNNEL_ID,
     OP_IDX_PUB_FUNNEL_NAME,
+    append_rows_anchored,
     build_ie_added_fill_requests,
     is_p0_payload,
 )
@@ -110,10 +111,11 @@ def _col_letter(idx: int) -> str:
     return res
 
 
-from common.sheet_registry import get_sheet_id, get_sheet_str
+from common.sheet_registry import get_sheet_id, get_sheet_int, get_sheet_str
 
 IE_ROSTER_SHEET_ID = get_sheet_id("MANUAL_ROSTER_SHEET_ID")
 IE_ROSTER_TAB_NAME = get_sheet_str("IE_ROSTER_TAB_NAME")
+MANUAL_HISTORY_GID = get_sheet_int("MANUAL_HISTORY_GID")
 DEFAULT_IE_CONSOLE_SHEET_ID = get_sheet_id("IE_CONSOLE_SHEET_ID")
 IE_CONSOLE_TAB_NAME = get_sheet_str("IE_CONSOLE_TAB_NAME")
 MAIN_CONSOLE_TAB_NAME = get_sheet_str("CF_EXTRACTING_SHEET_NAME")
@@ -186,61 +188,82 @@ def _clean(val: Any) -> str:
 
 
 async def _ensure_agc(client_or_mgr: Any) -> Any:
+    if hasattr(client_or_mgr, "open_by_key"):
+        return client_or_mgr
     if hasattr(client_or_mgr, "authorize") and callable(client_or_mgr.authorize):
         return await client_or_mgr.authorize()
     return client_or_mgr
 
 
 async def _ws_get_all_values(ws: Any) -> List[List[Any]]:
-    if hasattr(ws, "get_all_values"):
+    async_attrs: List[Tuple[int, Any]] = []
+    for prio, attr in enumerate(("get_values", "get_all_values")):
+        fn = getattr(ws, attr, None)
+        if fn is None or not callable(fn):
+            continue
+        is_async = inspect.iscoroutinefunction(fn) or type(fn).__name__ == "AsyncMock"
+        async_attrs.append((0 if is_async else 10 + prio, fn))
+    async_attrs.sort(key=lambda item: item[0])
+    for _, fn in async_attrs:
         try:
-            return await ws.get_all_values(value_render_option="FORMULA")
+            res = fn(value_render_option="FORMULA")
         except TypeError:
-            return await ws.get_all_values()
-    if hasattr(ws, "get_values"):
-        try:
-            return await ws.get_values(value_render_option="FORMULA")
-        except TypeError:
-            return await ws.get_values()
+            res = fn()
+        if inspect.isawaitable(res):
+            return await res
+        if isinstance(res, list):
+            return res
     return []
 
 
 async def _fetch_sheet_metadata(sh: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     if hasattr(sh, "fetch_sheet_metadata"):
-        return await sh.fetch_sheet_metadata(params=params)
+        try:
+            return await sh.fetch_sheet_metadata(params=params)
+        except TypeError:
+            return await sh.fetch_sheet_metadata(params)
+    if hasattr(sh, "ss") and hasattr(sh.ss, "fetch_sheet_metadata"):
+        return await asyncio.to_thread(sh.ss.fetch_sheet_metadata, params)
     return {}
 
 
 async def _book_batch_update(sh: Any, body: Dict[str, Any]) -> Any:
     if hasattr(sh, "batch_update"):
         return await sh.batch_update(body)
+    if hasattr(sh, "ss") and hasattr(sh.ss, "batch_update"):
+        return await asyncio.to_thread(sh.ss.batch_update, body)
     return None
 
 
 async def _open_by_key_with_failover(agc: Any, sheet_id: str) -> Any:
     try:
         return await agc.open_by_key(sheet_id)
-    except Exception as exc:
-        err_s = str(exc)
+    except Exception as primary_err:
+        err_s = str(primary_err)
         is_quota = "429" in err_s or "Quota exceeded" in err_s
-        is_perm = isinstance(exc, PermissionError) or any(c in err_s for c in ("[403]", "[404]", "PERMISSION_DENIED", "NOT_FOUND"))
-        if is_perm and not is_quota:
-            raise
         if type(agc).__name__ == "AsyncioGspreadClient":
             if is_quota:
-                from common.pipeline_engine import get_gspread_client_backup, rotate_gspread_service_account
-                rotate_gspread_service_account()
-                alt_mgr = await get_gspread_client_backup()
-                if alt_mgr is not None:
-                    alt_agc = await alt_mgr.authorize()
-                    return await alt_agc.open_by_key(sheet_id)
-            else:
-                from common.pipeline_engine import get_gspread_client_backup
-                b_mgr = await get_gspread_client_backup()
-                if b_mgr is not None:
-                    b_agc = await b_mgr.authorize()
-                    return await b_agc.open_by_key(sheet_id)
-        raise
+                try:
+                    from common.tracxn_domain_ingestor import rotate_gspread_service_account
+                    rotate_gspread_service_account()
+                except Exception:
+                    pass
+            try:
+                from common.pipeline_engine import get_gspread_client, get_gspread_client_backup
+                for getter in (get_gspread_client, get_gspread_client_backup):
+                    mgr = await getter()
+                    if mgr is None:
+                        continue
+                    alt_agc = await mgr.authorize()
+                    if alt_agc is agc:
+                        continue
+                    try:
+                        return await alt_agc.open_by_key(sheet_id)
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+        raise primary_err
 
 
 def _to_int_safe(val: Any) -> int:
@@ -255,26 +278,51 @@ async def _load_roster_entries(
     roster_sheet_id: str = IE_ROSTER_SHEET_ID,
     *,
     include_out: bool = False,
+    require_capability: bool = True,
 ) -> Tuple[Any, Any, List[Dict[str, Any]]]:
     agc = await _ensure_agc(agc)
-    sh = await _open_by_key_with_failover(agc, roster_sheet_id)
+    target_roster_id = _clean(roster_sheet_id) or IE_ROSTER_SHEET_ID
+    if not target_roster_id:
+        return None, None, []
+    sh = await _open_by_key_with_failover(agc, target_roster_id)
     ws = await sh.worksheet(IE_ROSTER_TAB_NAME)
     rows = await _ws_get_all_values(ws)
+
+    n_cells: List[Dict[str, Any]] = []
+    if len(rows) > 1:
+        try:
+            meta = await _fetch_sheet_metadata(
+                sh,
+                {
+                    "ranges": f"'{IE_ROSTER_TAB_NAME}'!N2:N{len(rows)}",
+                    "includeGridData": True,
+                    "fields": "sheets.data.rowData.values(formattedValue,hyperlink)",
+                },
+            )
+            n_cells = (meta or {}).get("sheets", [{}])[0].get("data", [{}])[0].get("rowData", [])
+        except Exception:
+            n_cells = []
 
     manager_emails = extract_manager_emails_from_roster_rows(rows)
     entries: List[Dict[str, Any]] = []
     for idx, row in enumerate(rows[1:], start=2):
-        if not row or len(row) < 14:
+        if not row or len(row) < 5:
             continue
         name = _clean(row[0])
         email = _clean(row[1]).lower()
         avail = _clean(row[2]).lower()
+        esc_avail = _clean(row[17] if len(row) > 17 else "").lower()
         if not name or (not include_out and avail != "in"):
             continue
 
         can_curation = _clean(row[3]).lower() == "yes"
         can_company = _clean(row[4]).lower() == "yes"
-        sheet_url = _clean(row[13] if len(row) > 13 else "")  # Col N: FWD Sheet Link
+        if require_capability and not (can_curation or can_company):
+            continue
+
+        meta_i = idx - 2
+        n_cell = n_cells[meta_i].get("values", [{}])[0] if meta_i < len(n_cells) and n_cells[meta_i].get("values") else {}
+        sheet_url = _clean(n_cell.get("hyperlink")) or _clean(row[13] if len(row) > 13 else "")
         sheet_id = _extract_sheet_id(sheet_url)
         if not sheet_id:
             continue
@@ -287,6 +335,7 @@ async def _load_roster_entries(
             "name": name,
             "email": email,
             "availability": avail,
+            "escalation_availability": esc_avail,
             "can_curation": can_curation,
             "can_company": can_company,
             "sheet_url": sheet_url,
@@ -300,8 +349,102 @@ async def _load_roster_entries(
 
 
 async def load_available_ies(agc: Any, roster_sheet_id: str = IE_ROSTER_SHEET_ID) -> List[Dict[str, Any]]:
-    _, _, entries = await _load_roster_entries(agc, roster_sheet_id=roster_sheet_id, include_out=False)
+    _, _, entries = await _load_roster_entries(
+        agc, roster_sheet_id=roster_sheet_id, include_out=False, require_capability=True
+    )
     return [e for e in entries if (e["can_curation"] or e["can_company"]) and not e.get("is_manager")]
+
+
+def _count_sheet_totals_from_rows(rows: List[List[Any]], *, is_manager: bool = False) -> Tuple[int, int]:
+    """Count total domain rows and completed/resolved rows directly from Console sheet rows[2:]."""
+    assigned = 0
+    completed = 0
+    resolved_statuses = ("done", "escalated", "reject") if is_manager else ("done", "escalated")
+    for row in rows[2:]:
+        domain = _ie_col(row, IE_IDX_DOMAIN, 1)
+        if not domain:
+            continue
+        assigned += 1
+        clear_time = _ie_col(row, IE_IDX_CLEAR_TIME, 5)
+        status_low = _ie_col(row, IE_IDX_MANUAL_STATUS, 22).lower()
+        if clear_time or status_low in resolved_statuses:
+            completed += 1
+    return assigned, completed
+
+
+def _normalize_history_date_token(raw_val: Any) -> str:
+    s = _clean(raw_val)
+    if not s:
+        return ""
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d %b %Y", "%d-%b-%Y", "%d/%b/%Y", "%m/%d/%Y", "%d/%m/%Y"):
+        try:
+            return datetime.datetime.strptime(s[:16].strip(), fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return s[:10] if re.match(r"^\d{4}-\d{2}-\d{2}", s) else s
+
+
+async def should_pause_ie_monitor_for_midnight_reset(
+    agc: Any,
+    now_dt: Optional[datetime.datetime] = None,
+    roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+) -> bool:
+    """
+    Pause IE clear-time/dispatch automation during 23:58-23:59 IST and 00:00-00:59 IST
+    until IE - Assignment History logs yesterday's rollover row.
+    """
+    now_ist = now_dt.astimezone(IST) if now_dt is not None else datetime.datetime.now(IST)
+    if now_ist.hour == 23 and now_ist.minute >= 58:
+        return True
+    if now_ist.hour != 0:
+        return False
+
+    target_roster_id = _clean(roster_sheet_id) or IE_ROSTER_SHEET_ID
+    if not target_roster_id or MANUAL_HISTORY_GID is None:
+        return False
+    yesterday_iso = (now_ist - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    try:
+        agc = await _ensure_agc(agc)
+        sh = await _open_by_key_with_failover(agc, target_roster_id)
+        hist_ws = await sh.get_worksheet_by_id(MANUAL_HISTORY_GID)
+        hist_rows = await _ws_get_all_values(hist_ws)
+        seen_dates = {_normalize_history_date_token(r[0]) for r in hist_rows[1:] if r and _clean(r[0])}
+        return yesterday_iso not in seen_dates
+    except Exception as err:
+        logging.warning(f"IE Monitor Midnight Guard: Could not check IE - Assignment History: {err}")
+        return now_ist.minute < 45
+
+
+async def _are_roster_rows_still_in(
+    agc: Any,
+    row_numbers: Iterable[int],
+    roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+) -> bool:
+    """Re-verify target IE Roster Col C == 'In' right before appending to prevent shift-end race."""
+    nums = sorted({int(n) for n in row_numbers if int(n) >= 2})
+    target_roster_id = _clean(roster_sheet_id) or IE_ROSTER_SHEET_ID
+    if not nums or not target_roster_id:
+        return True
+    try:
+        agc = await _ensure_agc(agc)
+        sh = await _open_by_key_with_failover(agc, target_roster_id)
+        ws = await sh.worksheet(IE_ROSTER_TAB_NAME)
+        rows = await _ws_get_all_values(ws)
+    except Exception:
+        return True
+    if not rows or len(rows[0]) < 3:
+        return True
+    hdr_b = _clean(rows[0][1]).lower()
+    hdr_c = _clean(rows[0][2]).lower()
+    if not ("avail" in hdr_c or "mail" in hdr_b):
+        return True
+    for r_num in nums:
+        if r_num - 1 >= len(rows):
+            return False
+        avail = _clean(rows[r_num - 1][2] if len(rows[r_num - 1]) > 2 else "").lower()
+        if avail != "in":
+            return False
+    return True
 
 
 async def increment_ie_roster_counts(
@@ -309,25 +452,36 @@ async def increment_ie_roster_counts(
     assigned_delta_by_row: Dict[int, int],
     completed_delta_by_row: Optional[Dict[int, int]] = None,
     roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+    absolute_counts_by_row: Optional[Dict[int, Tuple[int, int]]] = None,
 ) -> None:
+    """Update Col L (#Domains - Assigned) and Col M (#Domains - Completed) on Roster."""
     completed_delta_by_row = completed_delta_by_row or {}
-    target_rows = set(assigned_delta_by_row.keys()) | set(completed_delta_by_row.keys())
-    if not target_rows:
+    absolute_counts_by_row = absolute_counts_by_row or {}
+    target_rows = (
+        set(assigned_delta_by_row.keys())
+        | set(completed_delta_by_row.keys())
+        | set(absolute_counts_by_row.keys())
+    )
+    target_roster_id = _clean(roster_sheet_id) or IE_ROSTER_SHEET_ID
+    if not target_rows or not target_roster_id:
         return
 
     agc = await _ensure_agc(agc)
-    sh = await _open_by_key_with_failover(agc, roster_sheet_id)
+    sh = await _open_by_key_with_failover(agc, target_roster_id)
     ws = await sh.worksheet(IE_ROSTER_TAB_NAME)
     all_rows = await _ws_get_all_values(ws)
 
     updates = []
     for r_num in sorted(target_rows):
-        row = all_rows[r_num - 1] if r_num - 1 < len(all_rows) else []
-        cur_assigned = _to_int_safe(row[11] if len(row) > 11 else 0)
-        cur_completed = _to_int_safe(row[12] if len(row) > 12 else 0)
-        new_assigned = cur_assigned + assigned_delta_by_row.get(r_num, 0)
-        new_completed = cur_completed + completed_delta_by_row.get(r_num, 0)
-        updates.append({"range": f"L{r_num}:M{r_num}", "values": [[new_assigned, new_completed]]})
+        if r_num in absolute_counts_by_row:
+            new_assigned, new_completed = absolute_counts_by_row[r_num]
+        else:
+            row = all_rows[r_num - 1] if r_num - 1 < len(all_rows) else []
+            cur_assigned = _to_int_safe(row[11] if len(row) > 11 else 0)
+            cur_completed = _to_int_safe(row[12] if len(row) > 12 else 0)
+            new_assigned = cur_assigned + assigned_delta_by_row.get(r_num, 0)
+            new_completed = cur_completed + completed_delta_by_row.get(r_num, 0)
+        updates.append({"range": f"L{r_num}:M{r_num}", "values": [[int(new_assigned), int(new_completed)]]})
 
     if updates:
         await ws.batch_update(updates, value_input_option="USER_ENTERED")
@@ -480,24 +634,40 @@ def distribute_domains_to_ies(
     return assignments
 
 
+def _normalize_manual_role_override(raw_ct: Any) -> str:
+    """Distinguish explicit manual role overrides from Feed Curation Type tiers (e.g. A1 - Deep Curation)."""
+    ct = _clean(raw_ct).lower()
+    if not ct:
+        return ""
+    if re.match(r"^[abc]\d\b", ct) or "deep curation" in ct or "light curation" in ct or "domain list" in ct:
+        return ""
+    if "both" in ct:
+        return "both"
+    if any(tok in ct for tok in ("company", "cdp", "cpt")):
+        return "company"
+    if ct == "curation" or "discovery" in ct or "curation" in ct:
+        return "curation"
+    return ""
+
+
 def _record_needs_curation(rec: Dict[str, Any]) -> bool:
-    curation_type = _clean(rec.get("curation_type")).lower()
-    if "both" in curation_type or "curation" in curation_type:
+    role = _normalize_manual_role_override(rec.get("curation_type"))
+    if role in ("both", "curation"):
         return True
     cf_ok = _clean(rec.get("cf_if")).lower() in ("yes", "done", "true")
     pf_ok = _clean(rec.get("if_pf")).lower() in ("yes", "done", "true")
     if _clean(rec.get("feed_verification")).lower().startswith("no") and not (cf_ok and pf_ok):
         return True
-    if "company" in curation_type:
+    if role == "company":
         return False
     return any(not _clean(rec.get(k)) for k in ("sd", "ld", "industry_name", "industry_funnel_id", "feed_name", "feed_id"))
 
 
 def _record_needs_company(rec: Dict[str, Any]) -> bool:
-    curation_type = _clean(rec.get("curation_type")).lower()
-    if "both" in curation_type or "company" in curation_type:
+    role = _normalize_manual_role_override(rec.get("curation_type"))
+    if role in ("both", "company"):
         return True
-    if "curation" in curation_type:
+    if role == "curation":
         return False
     if not _clean(rec.get("company_name")):
         return True
@@ -524,6 +694,7 @@ async def dispatch_manual_curation_batches(
     eligible_company: List[Dict[str, Any]] = []
     ws_cache: Dict[str, Any] = {}
     sh_cache: Dict[str, Any] = {}
+    ws_rows_by_sid: Dict[str, List[List[Any]]] = {}
     existing_domains_by_sid: Dict[str, set] = {}
 
     for ie in ies:
@@ -535,13 +706,15 @@ async def dispatch_manual_curation_batches(
                 ws = await sh.worksheet(IE_CONSOLE_TAB_NAME)
                 ws_cache[sid] = ws
                 ws_rows = await _ws_get_all_values(ws)
+                ws_rows_by_sid[sid] = ws_rows
                 existing_domains_by_sid[sid] = {
                     _ie_col(r, IE_IDX_DOMAIN, 1).lower()
                     for r in ws_rows[2:]
                     if _ie_col(r, IE_IDX_DOMAIN, 1)
                 }
             else:
-                ws_rows = await _ws_get_all_values(ws_cache[sid])
+                ws_rows = ws_rows_by_sid.get(sid) or await _ws_get_all_values(ws_cache[sid])
+                ws_rows_by_sid[sid] = ws_rows
             if ie["can_curation"] and _count_pending_from_rows(ws_rows, IE_IDX_CURATION_REQ) == 0:
                 eligible_curation.append(ie)
             if ie["can_company"] and _count_pending_from_rows(ws_rows, IE_IDX_CDP_REQ) == 0:
@@ -597,6 +770,12 @@ async def dispatch_manual_curation_batches(
     for sid, dom_map in appended_by_sid.items():
         if not dom_map:
             continue
+        target_ie_rows = {info["ie_row"] for info in dom_map.values()}
+        if not await _are_roster_rows_still_in(agc, target_ie_rows):
+            logging.warning(
+                f"IE Router: Skipping append to {sid} (row(s) {sorted(target_ie_rows)} transitioned Out before write)."
+            )
+            continue
         ws = ws_cache[sid]
         rows_to_append = []
         batch_details: Dict[str, Dict[str, str]] = {}
@@ -612,22 +791,29 @@ async def dispatch_manual_curation_batches(
             )
             det = assigned_details.setdefault(dk, {"curation": "", "company": ""})
             b_det = batch_details.setdefault(dk, {"curation": "", "company": ""})
-            c_name = str(info.get("ie_name") or sid).replace('"', "'")
-            link = f'=HYPERLINK("https://docs.google.com/spreadsheets/d/{sid}/edit", "{c_name}")'
             if info["cur"]:
                 total_curation += 1
-                det["curation"] = link
-                b_det["curation"] = link
+                c_ie = info.get("cur_ie") or {}
+                c_sid = c_ie.get("sheet_id", sid)
+                c_link = _build_sheet_hyperlink(c_sid, c_ie.get("name") or info.get("ie_name") or c_sid)
+                det["curation"] = c_link
+                b_det["curation"] = c_link
             if info["comp"]:
                 total_company += 1
-                det["company"] = link
-                b_det["company"] = link
+                p_ie = info.get("comp_ie") or {}
+                p_sid = p_ie.get("sheet_id", sid)
+                p_link = _build_sheet_hyperlink(p_sid, p_ie.get("name") or info.get("ie_name") or p_sid)
+                det["company"] = p_link
+                b_det["company"] = p_link
             assigned_domains_set.add(dk)
             ie_row_num = info["ie_row"]
             batch_delta_by_row[ie_row_num] = batch_delta_by_row.get(ie_row_num, 0) + 1
         if rows_to_append:
-            existing_before = len(await _ws_get_all_values(ws))
-            await ws.append_rows(rows_to_append, value_input_option="USER_ENTERED")
+            existing_rows = ws_rows_by_sid.get(sid) or []
+            existing_before = len(existing_rows)
+            await append_rows_anchored(
+                ws, rows_to_append, table_range="A1:AK2", value_input_option="USER_ENTERED"
+            )
             try:
                 reqs = build_ie_added_fill_requests(getattr(ws, "id", 0) or 0, existing_before, existing_before + len(rows_to_append))
                 if reqs and sid in sh_cache:
@@ -635,7 +821,21 @@ async def dispatch_manual_curation_batches(
             except Exception:
                 pass
             if batch_delta_by_row:
-                await increment_ie_roster_counts(agc, batch_delta_by_row)
+                base_asg, base_cmp = _count_sheet_totals_from_rows(existing_rows)
+                abs_counts = {
+                    r_num: (base_asg + len(rows_to_append), base_cmp)
+                    for r_num in batch_delta_by_row
+                }
+                try:
+                    await increment_ie_roster_counts(
+                        agc,
+                        batch_delta_by_row,
+                        absolute_counts_by_row=abs_counts,
+                    )
+                except Exception as roster_err:
+                    logging.warning(
+                        f"IE Router: Failed to sync Roster L:M for row(s) {sorted(batch_delta_by_row)}: {roster_err}"
+                    )
             if on_sheet_assigned is not None and batch_details:
                 await on_sheet_assigned(batch_details)
 
@@ -658,6 +858,7 @@ async def _apply_escalations_to_managers(
     pending_escalations: List[Tuple[int, str, Any, int, List[Any], Dict[str, Any]]],
     now_ist: str,
     main_sheet_id: str = "",
+    rows_by_sid: Optional[Dict[str, List[List[Any]]]] = None,
 ) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[int, int], Dict[int, int], int]:
     updates_by_sid: Dict[str, List[Dict[str, Any]]] = {}
     assigned_delta_by_row: Dict[int, int] = {}
@@ -666,8 +867,8 @@ async def _apply_escalations_to_managers(
     if not pending_escalations:
         return updates_by_sid, assigned_delta_by_row, completed_delta_by_row, cleared_count
 
-    mgr_rows_cache: Dict[str, List[List[Any]]] = {}
-    main_link_updates: Dict[str, str] = {}
+    mgr_rows_cache: Dict[str, List[List[Any]]] = rows_by_sid if rows_by_sid is not None else {}
+    main_link_updates: Dict[str, Dict[str, str]] = {}
     clr_col = _col_letter(IE_IDX_CLEAR_TIME)
 
     for ie_idx, ie_sid, _ws_ie, ie_rnum, ie_row, mgr_entry in pending_escalations:
@@ -702,17 +903,28 @@ async def _apply_escalations_to_managers(
         mgr_new_row[IE_IDX_MANUAL_STATUS] = STATUS_PENDING
 
         if dkey not in active_doms:
-            await ws_mgr.append_rows([mgr_new_row], value_input_option="USER_ENTERED")
+            await append_rows_anchored(
+                ws_mgr, [mgr_new_row], table_range="A1:AK2", value_input_option="USER_ENTERED"
+            )
             mgr_rows_cache[mgr_sid].append(mgr_new_row)
             assigned_delta_by_row[mgr_row_num] = assigned_delta_by_row.get(mgr_row_num, 0) + 1
 
         updates_by_sid.setdefault(ie_sid, []).append({"range": f"{clr_col}{ie_rnum}", "values": [[now_ist]]})
         completed_delta_by_row[ie_idx] = completed_delta_by_row.get(ie_idx, 0) + 1
         cleared_count += 1
-        main_link_updates[dkey] = _build_sheet_hyperlink(mgr_sid, mgr_name)
+
+        mgr_link = _build_sheet_hyperlink(mgr_sid, mgr_name)
+        u_own = _clean(padded_ie[IE_IDX_CURATION_REQ]).lower() != "not required"
+        v_own = _clean(padded_ie[IE_IDX_CDP_REQ]).lower() != "not required"
+        link_det = main_link_updates.setdefault(dkey, {"bi": "", "bj": ""})
+        if u_own or not v_own:
+            link_det["bi"] = mgr_link
+        if v_own:
+            link_det["bj"] = mgr_link
 
     if main_link_updates:
-        ie_col = _col_letter(OP_IDX_IE_ASSIGNED)
+        cur_col = _col_letter(OP_IDX_CURATION_SHEET)
+        cdp_col = _col_letter(OP_IDX_CDP_SHEET)
         st_col = _col_letter(OP_IDX_MANUAL_STATUS)
         for t_sid in _get_target_main_sheet_ids(main_sheet_id):
             try:
@@ -722,9 +934,14 @@ async def _apply_escalations_to_managers(
                 m_batch: List[Dict[str, Any]] = []
                 for r_i, mr in enumerate(main_rows[2:], start=3):
                     dk = _clean(mr[OP_IDX_DOMAIN] if len(mr) > OP_IDX_DOMAIN else "").lower()
-                    if dk in main_link_updates:
-                        m_batch.append({"range": f"{ie_col}{r_i}", "values": [[main_link_updates[dk]]]})
-                        m_batch.append({"range": f"{st_col}{r_i}", "values": [[STATUS_ESCALATED]]})
+                    det = main_link_updates.get(dk)
+                    if not det:
+                        continue
+                    if det["bi"]:
+                        m_batch.append({"range": f"{cur_col}{r_i}", "values": [[det["bi"]]]})
+                    if det["bj"]:
+                        m_batch.append({"range": f"{cdp_col}{r_i}", "values": [[det["bj"]]]})
+                    m_batch.append({"range": f"{st_col}{r_i}", "values": [[STATUS_ESCALATED]]})
                 if m_batch:
                     await ws_main.batch_update(m_batch, value_input_option="USER_ENTERED")
             except Exception as err:
@@ -817,13 +1034,16 @@ async def sync_ie_clear_times(
     if not now_ist:
         now_ist = get_ist_now_str()
     agc = await _ensure_agc(agc)
-    _, _, entries = await _load_roster_entries(agc, roster_sheet_id=roster_sheet_id, include_out=True)
+    _, _, entries = await _load_roster_entries(
+        agc, roster_sheet_id=roster_sheet_id, include_out=True, require_capability=False
+    )
     if not entries:
         return 0
 
-    roster_by_email = {e["email"]: e for e in entries if e.get("email")}
     ws_by_sid: Dict[str, Any] = {}
+    rows_by_sid: Dict[str, List[List[Any]]] = {}
     updates_by_sid: Dict[str, List[Dict[str, Any]]] = {}
+    assigned_delta_by_row: Dict[int, int] = {}
     completed_delta_by_row: Dict[int, int] = {}
     pending_done_items: List[Tuple[int, str, Any, int, List[Any], bool, bool]] = []
     pending_escalations: List[Tuple[int, str, Any, int, List[Any], Dict[str, Any]]] = []
@@ -832,7 +1052,8 @@ async def sync_ie_clear_times(
     for entry in entries:
         idx = entry["row_number"]
         avail = entry.get("availability", "")
-        if not entry["can_curation"] and not entry["can_company"] and not entry.get("is_manager"):
+        esc_avail = entry.get("escalation_availability", "")
+        if avail and avail != "in" and esc_avail != "in" and entry["assigned_count"] <= entry["completed_count"]:
             continue
         sid = entry["sheet_id"]
         if not sid:
@@ -842,6 +1063,7 @@ async def sync_ie_clear_times(
             ws = await target.worksheet(IE_CONSOLE_TAB_NAME)
             ws_by_sid[sid] = ws
             rows = await _ws_get_all_values(ws)
+            rows_by_sid[sid] = [list(r) for r in rows]
             for r_num, row in enumerate(rows[2:], 3):
                 domain = _ie_col(row, IE_IDX_DOMAIN, 1)
                 clear_time = _ie_col(row, IE_IDX_CLEAR_TIME, 5)
@@ -852,15 +1074,37 @@ async def sync_ie_clear_times(
                     continue
 
                 if col_st == "escalated":
-                    mgr_email = entry.get("manager_email", "")
-                    mgr_entry = roster_by_email.get(mgr_email) if mgr_email else None
-                    if mgr_entry and mgr_entry.get("sheet_id") and mgr_entry.get("availability") == "in":
+                    needs_cur = col_cur != "not required"
+                    needs_comp = col_cdp != "not required"
+                    eligible_mgrs = [
+                        m for m in entries
+                        if m.get("is_manager")
+                        and m.get("sheet_id")
+                        and (m.get("escalation_availability") == "in" or m.get("availability") == "in")
+                        and (
+                            (needs_cur and needs_comp and (m.get("can_curation") or m.get("can_company")))
+                            or (needs_cur and not needs_comp and m.get("can_curation"))
+                            or (needs_comp and not needs_cur and m.get("can_company"))
+                            or (not needs_cur and not needs_comp and (m.get("can_curation") or m.get("can_company")))
+                        )
+                    ]
+                    if needs_cur and needs_comp:
+                        both_mgrs = [m for m in eligible_mgrs if m.get("can_curation") and m.get("can_company")]
+                        if both_mgrs:
+                            eligible_mgrs = both_mgrs
+                    if eligible_mgrs:
+                        esc_rr_idx = len(pending_escalations) % len(eligible_mgrs)
+                        mgr_entry = eligible_mgrs[esc_rr_idx]
                         pending_escalations.append((idx, sid, ws, r_num, row, mgr_entry))
                     continue
 
                 if col_st == "reject":
                     if entry.get("is_manager"):
                         pending_rejections.append((idx, sid, ws, r_num, row))
+                    else:
+                        logging.warning(
+                            f"IE Sync: Ignoring unauthorized 'Reject' on non-manager sheet {entry['name']} ({sid}) row {r_num}."
+                        )
                     continue
 
                 is_done = (col_st == "done") or (
@@ -875,8 +1119,18 @@ async def sync_ie_clear_times(
                     cdp_done = (col_cdp == "done") or (w_done and col_cdp != "not required")
                     pending_done_items.append((idx, sid, ws, r_num, row, cur_done, cdp_done))
         except Exception as err:
-            log_fn = logging.debug if (avail and avail != "in") else logging.warning
+            log_fn = logging.debug if (avail and avail != "in" and esc_avail != "in") else logging.warning
             log_fn(f"IE Clear Time Sync: Error on row {idx} ({sid}): {type(err).__name__}: {err!r}")
+
+    def _mark_virtual_row(v_sid: str, v_rnum: int, col_idx: int, val: str) -> None:
+        v_rows = rows_by_sid.get(v_sid)
+        if not v_rows or v_rnum - 1 >= len(v_rows):
+            return
+        v_row = list(v_rows[v_rnum - 1])
+        if len(v_row) <= col_idx:
+            v_row.extend([""] * (col_idx + 1 - len(v_row)))
+        v_row[col_idx] = val
+        v_rows[v_rnum - 1] = v_row
 
     clr_col = _col_letter(IE_IDX_CLEAR_TIME)
     st_col = _col_letter(IE_IDX_MANUAL_STATUS)
@@ -894,8 +1148,10 @@ async def sync_ie_clear_times(
             cur_ok, comp_ok = validation_out.get(dkey, (True, True))
             if (cur_done and not cur_ok) or (cdp_done and not comp_ok):
                 updates_by_sid.setdefault(sid, []).append({"range": f"{st_col}{r_num}", "values": [[STATUS_PENDING]]})
+                _mark_virtual_row(sid, r_num, IE_IDX_MANUAL_STATUS, STATUS_PENDING)
                 continue
             updates_by_sid.setdefault(sid, []).append({"range": f"{clr_col}{r_num}", "values": [[now_ist]]})
+            _mark_virtual_row(sid, r_num, IE_IDX_CLEAR_TIME, now_ist)
             completed_delta_by_row[idx] = completed_delta_by_row.get(idx, 0) + 1
             cleared += 1
 
@@ -903,26 +1159,52 @@ async def sync_ie_clear_times(
         await _sync_rejected_ie_rows_to_main_sheet(agc, [item[4] for item in pending_rejections], now_ist, main_sheet_id=main_sheet_id)
         for idx, sid, _ws, r_num, _row in pending_rejections:
             updates_by_sid.setdefault(sid, []).append({"range": f"{clr_col}{r_num}", "values": [[now_ist]]})
+            _mark_virtual_row(sid, r_num, IE_IDX_CLEAR_TIME, now_ist)
             completed_delta_by_row[idx] = completed_delta_by_row.get(idx, 0) + 1
             cleared += 1
 
     if pending_escalations:
         esc_updates, esc_assign, esc_comp, esc_cleared = await _apply_escalations_to_managers(
-            agc, ws_by_sid, pending_escalations, now_ist, main_sheet_id=main_sheet_id
+            agc, ws_by_sid, pending_escalations, now_ist, main_sheet_id=main_sheet_id, rows_by_sid=rows_by_sid
         )
         for esid, elist in esc_updates.items():
             updates_by_sid.setdefault(esid, []).extend(elist)
+        for _ie_i, _ie_s, _ws_ie, ie_rnum, _row, _mgr in pending_escalations:
+            _mark_virtual_row(_ie_s, ie_rnum, IE_IDX_CLEAR_TIME, now_ist)
+        for erow, edelta in esc_assign.items():
+            assigned_delta_by_row[erow] = assigned_delta_by_row.get(erow, 0) + edelta
         for erow, edelta in esc_comp.items():
             completed_delta_by_row[erow] = completed_delta_by_row.get(erow, 0) + edelta
-        if esc_assign:
-            await increment_ie_roster_counts(agc, esc_assign, roster_sheet_id=roster_sheet_id)
         cleared += esc_cleared
 
     for sid, batch in updates_by_sid.items():
         if batch and sid in ws_by_sid:
             await ws_by_sid[sid].batch_update(batch, value_input_option="USER_ENTERED")
-    if completed_delta_by_row:
-        await increment_ie_roster_counts(agc, {}, completed_delta_by_row, roster_sheet_id=roster_sheet_id)
+
+    absolute_counts_by_row: Dict[int, Tuple[int, int]] = {}
+    for entry in entries:
+        sid = entry.get("sheet_id")
+        rnum = entry["row_number"]
+        if sid and sid in rows_by_sid:
+            tot_c, done_c = _count_sheet_totals_from_rows(
+                rows_by_sid[sid], is_manager=bool(entry.get("is_manager"))
+            )
+            if (
+                rnum in assigned_delta_by_row
+                or rnum in completed_delta_by_row
+                or tot_c != entry.get("assigned_count", 0)
+                or done_c != entry.get("completed_count", 0)
+            ):
+                absolute_counts_by_row[rnum] = (tot_c, done_c)
+
+    if assigned_delta_by_row or completed_delta_by_row or absolute_counts_by_row:
+        await increment_ie_roster_counts(
+            agc,
+            assigned_delta_by_row,
+            completed_delta_by_row=completed_delta_by_row,
+            roster_sheet_id=roster_sheet_id,
+            absolute_counts_by_row=absolute_counts_by_row,
+        )
 
     return cleared
 
@@ -1059,9 +1341,9 @@ async def sync_completed_ie_rows_to_main_sheet(
                 cur_complete = bool(_clean(m_row[OP_IDX_SD]) and _clean(m_row[OP_IDX_LD]) and _clean(m_row[OP_IDX_IF_ID]) and _clean(m_row[OP_IDX_FEED_ID]))
 
                 cpt_write_verified = False
-                if write_apis_enabled and _clean(m_row[OP_IDX_PROFILE_ID]) and cur_complete and cdp_complete:
+                if write_apis_enabled and _clean(m_row[OP_IDX_PROFILE_ID]) and cur_complete:
                     try:
-                        # Execute remaining Discovery Actions (CF->IF, Feed Assoc, IF->PF, Hashtags) if not yet DONE
+                        # Execute remaining Discovery Actions (CF->IF, Feed Assoc, IF->PF, Hashtags) as soon as Curation finishes
                         from common.pipeline_engine import (
                             TRACXN_CLIENT,
                             TRACXN_KEY_MANAGER,
@@ -1117,19 +1399,33 @@ async def sync_completed_ie_rows_to_main_sheet(
                             m_row[OP_IDX_HASHTAGS_ADDED] = ", ".join(merged_t)
                             updates.append({"range": f"{_col_letter(OP_IDX_HASHTAGS_ADDED)}{r_idx}", "values": [[m_row[OP_IDX_HASHTAGS_ADDED]]]})
 
-                        tags_list = [t.strip() for t in _clean(m_row[OP_IDX_HASHTAGS_ADDED]).split(",") if t.strip()]
-                        cpt_out = await execute_cpt_write_api(
-                            session=http_sess,
-                            domain=dom,
-                            domain_profile_id=dp_id,
-                            cdp_data=merged_cdp,
-                            publish_eligible=True,
-                            hashtags=tags_list or None,
-                        )
-                        cpt_st = str(cpt_out.get("status") or "")
-                        cpt_write_verified = bool(cpt_out.get("ok")) and cpt_st in ("UPDATED", "PUBLISHED", "ALREADY_PUBLISHED")
+                        if cdp_complete:
+                            tags_list = [t.strip() for t in _clean(m_row[OP_IDX_HASHTAGS_ADDED]).split(",") if t.strip()]
+                            cpt_out = await execute_cpt_write_api(
+                                session=http_sess,
+                                domain=dom,
+                                domain_profile_id=dp_id,
+                                cdp_data=merged_cdp,
+                                publish_eligible=True,
+                                hashtags=tags_list or None,
+                            )
+                            cpt_st = str(cpt_out.get("status") or "")
+                            cpt_write_verified = bool(cpt_out.get("ok")) and cpt_st in ("UPDATED", "PUBLISHED", "ALREADY_PUBLISHED")
                     except Exception as cpt_err:
                         logging.warning(f"IE Sync: CPT write error for {dom}: {cpt_err}")
+                elif write_apis_enabled and _clean(m_row[OP_IDX_PROFILE_ID]) and comp_done and cdp_complete:
+                    try:
+                        tags_list = [t.strip() for t in _clean(m_row[OP_IDX_HASHTAGS_ADDED]).split(",") if t.strip()]
+                        await execute_cpt_write_api(
+                            session=http_sess,
+                            domain=dom,
+                            domain_profile_id=_clean(m_row[OP_IDX_PROFILE_ID]),
+                            cdp_data=merged_cdp,
+                            publish_eligible=False,
+                            hashtags=tags_list or None,
+                        )
+                    except Exception as cpt_err:
+                        logging.warning(f"IE Sync: partial CDP write error for {dom}: {cpt_err}")
 
                 if validation_out is not None:
                     validation_out[dom] = (cur_complete, cdp_complete)
@@ -1191,7 +1487,8 @@ async def dispatch_pending_ie_from_main_sheet(
             logging.warning(f"IE Dispatch Monitor: SS handoff sweep error ({t_sid}): {ss_err}")
 
         candidates: List[Dict[str, Any]] = []
-        row_num_by_dom: Dict[str, int] = {}
+        row_meta_by_dom: Dict[str, Dict[str, Any]] = {}
+        rec_by_dom: Dict[str, Dict[str, Any]] = {}
         skip_updates: List[Dict[str, Any]] = []
         mw_col = _col_letter(OP_IDX_MANUAL_WORK)
 
@@ -1201,7 +1498,7 @@ async def dispatch_pending_ie_from_main_sheet(
             mw = _clean(row[OP_IDX_MANUAL_WORK] if len(row) > OP_IDX_MANUAL_WORK else "").upper()
             pub_st = _clean(row[OP_IDX_PUBLISHED_STATUS] if len(row) > OP_IDX_PUBLISHED_STATUS else "").lower()
             needs_dispatch = mw == "YES" or mw.startswith(("DISCOVERY", "SR", "CPT"))
-            if not needs_dispatch or pub_st in ("published", "rejected"):
+            if not needs_dispatch or pub_st in ("published", "already_published", "rejected", "snoozed"):
                 continue
 
             # P0-only gate: non-P0 payloads never go to IE manual curation
@@ -1211,11 +1508,14 @@ async def dispatch_pending_ie_from_main_sheet(
 
             dom = _clean(row[OP_IDX_DOMAIN])
             dkey = dom.lower()
+            existing_bi = _clean(row[OP_IDX_CURATION_SHEET] if len(row) > OP_IDX_CURATION_SHEET else "")
+            existing_bj = _clean(row[OP_IDX_CDP_SHEET] if len(row) > OP_IDX_CDP_SHEET else "")
             rec = {
                 "domain": dom,
                 "domain_profile_id": _clean(row[OP_IDX_PROFILE_ID] if len(row) > OP_IDX_PROFILE_ID else ""),
                 "platform_link": _clean(row[OP_IDX_PLATFORM_LINK] if len(row) > OP_IDX_PLATFORM_LINK else ""),
                 "input_cols": list(row[:17]),
+                "manual_work": _clean(row[OP_IDX_MANUAL_WORK] if len(row) > OP_IDX_MANUAL_WORK else ""),
                 "sd": _clean(row[OP_IDX_SD] if len(row) > OP_IDX_SD else ""),
                 "ld": _clean(row[OP_IDX_LD] if len(row) > OP_IDX_LD else ""),
                 "industry_name": _clean(row[OP_IDX_IF_NAME] if len(row) > OP_IDX_IF_NAME else ""),
@@ -1234,32 +1534,52 @@ async def dispatch_pending_ie_from_main_sheet(
                 "email": _clean(row[OP_IDX_EMAIL] if len(row) > OP_IDX_EMAIL else ""),
                 "phone": _clean(row[OP_IDX_PHONE] if len(row) > OP_IDX_PHONE else ""),
                 "curation_type": _clean(row[OP_IDX_CURATION_TYPE] if len(row) > OP_IDX_CURATION_TYPE else ""),
-                "existing_curation_sheet": _clean(row[OP_IDX_CURATION_SHEET] if len(row) > OP_IDX_CURATION_SHEET else ""),
-                "existing_company_sheet": _clean(row[OP_IDX_CDP_SHEET] if len(row) > OP_IDX_CDP_SHEET else ""),
+                "existing_curation_sheet": existing_bi,
+                "existing_company_sheet": existing_bj,
             }
             candidates.append(rec)
-            row_num_by_dom[dkey] = idx
+            rec_by_dom[dkey] = rec
+            row_meta_by_dom[dkey] = {
+                "row_number": idx,
+                "bi": existing_bi,
+                "bj": existing_bj,
+                "mw": rec["manual_work"],
+            }
 
         if skip_updates:
             await ws.batch_update(skip_updates, value_input_option="USER_ENTERED")
         if not candidates:
             continue
 
-        async def _on_assigned(details: Dict[str, Dict[str, str]], _ws=ws, _rmap=row_num_by_dom) -> None:
+        async def _on_assigned(
+            details: Dict[str, Dict[str, str]],
+            _ws=ws,
+            _rmap=row_meta_by_dom,
+            _recs=rec_by_dom,
+        ) -> None:
             ups: List[Dict[str, Any]] = []
             cur_col = _col_letter(OP_IDX_CURATION_SHEET)
             cdp_col = _col_letter(OP_IDX_CDP_SHEET)
             for dk, det in (details or {}).items():
-                rnum = _rmap.get(str(dk).strip().lower())
-                if not rnum:
+                d_low = str(dk).strip().lower()
+                meta = _rmap.get(d_low)
+                rec = _recs.get(d_low)
+                if not meta:
                     continue
-                cur_link = _clean(det.get("curation"))
-                cdp_link = _clean(det.get("company"))
-                if cur_link:
-                    ups.append({"range": f"{cur_col}{rnum}", "values": [[cur_link]]})
-                if cdp_link:
-                    ups.append({"range": f"{cdp_col}{rnum}", "values": [[cdp_link]]})
-                ups.append({"range": f"{mw_col}{rnum}", "values": [["Assigned"]]})
+                rnum = meta["row_number"]
+                new_bi = _clean(det.get("curation")) or meta["bi"]
+                new_bj = _clean(det.get("company")) or meta["bj"]
+                meta["bi"] = new_bi
+                meta["bj"] = new_bj
+                if _clean(det.get("curation")):
+                    ups.append({"range": f"{cur_col}{rnum}", "values": [[new_bi]]})
+                if _clean(det.get("company")):
+                    ups.append({"range": f"{cdp_col}{rnum}", "values": [[new_bj]]})
+                needs_cur = _record_needs_curation(rec) if rec else bool(new_bi)
+                needs_comp = _record_needs_company(rec) if rec else bool(new_bj)
+                all_assigned = (not needs_cur or bool(new_bi)) and (not needs_comp or bool(new_bj))
+                if all_assigned:
+                    ups.append({"range": f"{mw_col}{rnum}", "values": [["Assigned"]]})
             if ups:
                 await _ws.batch_update(ups, value_input_option="USER_ENTERED")
 
@@ -1443,16 +1763,23 @@ async def run_ie_clear_time_monitor(agc: Any, interval_seconds: int = 300) -> No
     """Every 5 minutes (300s), sync completed 37-col IE rows and dispatch pending P0 rows."""
     while True:
         try:
-            cleared = await sync_ie_clear_times(agc)
-            if cleared:
-                logging.info(f"IE Clear Time Monitor: Stamped Clear Time for {cleared} rows.")
-        except Exception as err:
-            logging.error(f"IE Clear Time Monitor error: {err}")
-        try:
-            dispatch_res = await dispatch_pending_ie_from_main_sheet(agc)
-            assigned = len(dispatch_res.get("assigned_domains", []) if isinstance(dispatch_res, dict) else [])
-            if assigned:
-                logging.info(f"IE 5-Min Dispatch Monitor: Assigned {assigned} P0 domain(s) to 'In' IEs.")
-        except Exception as derr:
-            logging.error(f"IE 5-Min Dispatch Monitor error: {derr}")
+            paused = await should_pause_ie_monitor_for_midnight_reset(agc)
+        except Exception:
+            paused = False
+        if paused:
+            logging.info("IE Monitor: Paused during midnight reset window awaiting IE - Assignment History completion.")
+        else:
+            try:
+                cleared = await sync_ie_clear_times(agc)
+                if cleared:
+                    logging.info(f"IE Clear Time Monitor: Stamped Clear Time for {cleared} rows.")
+            except Exception as err:
+                logging.error(f"IE Clear Time Monitor error: {err}")
+            try:
+                dispatch_res = await dispatch_pending_ie_from_main_sheet(agc)
+                assigned = len(dispatch_res.get("assigned_domains", []) if isinstance(dispatch_res, dict) else [])
+                if assigned:
+                    logging.info(f"IE 5-Min Dispatch Monitor: Assigned {assigned} P0 domain(s) to 'In' IEs.")
+            except Exception as derr:
+                logging.error(f"IE 5-Min Dispatch Monitor error: {derr}")
         await asyncio.sleep(interval_seconds)

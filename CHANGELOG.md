@@ -1,6 +1,23 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-18] Align IE Router Escalation, Rejection, Failover & Col N 37-Col Standardization
+Files changed:
+- `common/ie_router.py` (`_open_by_key_with_failover`, `_ws_get_all_values`, `_ensure_agc`, `_load_roster_entries`, `_count_sheet_totals_from_rows`, `should_pause_ie_monitor_for_midnight_reset`, `_are_roster_rows_still_in`, `increment_ie_roster_counts`, `_normalize_manual_role_override`, `_record_needs_curation`, `_record_needs_company`, `dispatch_manual_curation_batches`, `_apply_escalations_to_managers`, `sync_ie_clear_times`, `sync_completed_ie_rows_to_main_sheet`, `dispatch_pending_ie_from_main_sheet`, `run_ie_clear_time_monitor`)
+- `common/schema_constants.py` (`build_ie_added_fill_requests` accepts optional `col_count`)
+- `Sheet1/api.py` (`_manual_ie_monitor_loop` prefers primary `get_gspread_client()` with backup fallback)
+- `Temp_Test/test_ie_router_or_alignment.py` (added 8 unit tests covering `[403]` primary SA failover, `Col N` hyperlinks + `Col R` escalation availability, `Col BG` feed-tier fix, anchored `A1:AK2` batching, OR-style escalation matrix & `BI`/`BJ`/`L:M` sync, `90`-day manager-only rejection without `bu_OR_tagremoval`, immediate Tracxn movements on curation completion, and midnight guard)
+- `Temp_Test/standardize_col_n_sheets.py` (live standardization of all 14 remaining `Col N` Console tabs against reference `1HurkwskXqHRDPc0NI9PwWBOy_tJJiFaKem9iKE-w6mc`)
+Reason:
+1. Standardized all 15 `Col N` Console tabs (`gid=1699589395`) to match reference `1Hurkwsk...` (`37` cols `A..AK`, `B..G` & `M..Q` hidden, `AJ` width `112` with `Reject` for Managers and `Escalated` for IEs, `AK` `Comments` with `220px` + `WRAP` and zero dropdown rules).
+2. Fixed Backup-SA `[403] PermissionError` failover blocker (removing broken `rotate_gspread_service_account` import from `pipeline_engine` and switching `Sheet1/api.py` to Primary SA first).
+3. Fixed `_record_needs_curation` / `_record_needs_company` misclassifying `Col BG` Feed Curation Tiers (`A1 - Deep Curation`, etc.), restoring `145/145` live `CPT - Manual` P0 eligibility.
+4. Ported OR-Engine escalation matrix (`Col R` or `Col C` `'In'` + `Col D`/`E` capability round-robin, `Col BI`/`BJ` selective writebacks), `_are_roster_rows_still_in`, `append_rows_anchored`, midnight history guard (`MANUAL_HISTORY_GID`), and ground-truth `Col L:M` reconciliation (`absolute_counts_by_row`), while retaining Operations' existing `90`-day manager rejection snooze without `bu_OR_tagremoval`.
+Related tests:
+- `pytest -v Temp_Test/test_ie_router_or_alignment.py Temp_Test/test_parallel_cdp_manual_dispatch.py Temp_Test/test_openrequest_or_snooze_p0.py Temp_Test/test_sd_ld_cdp_borders.py Temp_Test/test_sheet_config_loading.py Temp_Test/test_audit_fixes_redirection_and_gating.py "Temp_Test/test_legacy_today_waterfall_carryover.py::test_ie_router_ws_get_all_values_supports_asyncio_get_values" "Temp_Test/test_operations_62col_e2e.py::TestOperations62ColEndToEnd::test_ie_router_p0_only_dispatch_stamps_bi_bj_and_skips_non_p0"` (`41 passed`)
+- `python3 -m py_compile common/ie_router.py common/schema_constants.py Sheet1/api.py` (passed)
+- Live verification of all 15 `Col N` Console tabs (`ALL_15_STANDARDIZED: True`) and read-only failover/classification dry run across `SHEET1_ID`–`SHEET4_ID`
+
 ## [2026-12-18] Single Shared `.env` Across Desktop-5080 & Desktop-5321
 Files changed:
 - `.env.example`, `.env`, `Temp_Test/.env.5321` (`FLEET_SHEETS=auto`, `FLEET_SHEETS_5080=1,2`, `FLEET_SHEETS_5321=3,4`, `FLEET_SHEETS_VISHNU=1,2,3,4`)
