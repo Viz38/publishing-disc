@@ -63,11 +63,15 @@ RELAY_EXPORT_NODES: Dict[int, Dict[str, Any]] = {
     },
 }
 
-DAILY_PROCESSING_SHEET_ID = "1DCKvQcAQgTKGnWquYNOH6SlGgCun8yq8HD8Zj0AIJ-Y"
-DAILY_PROCESSING_GID = 0
+DAILY_PROCESSING_SHEET_ID = os.getenv(
+    "DAILY_PROCESSING_SHEET_ID", "1DCKvQcAQgTKGnWquYNOH6SlGgCun8yq8HD8Zj0AIJ-Y"
+).strip()
+DAILY_PROCESSING_GID = int(os.getenv("DAILY_PROCESSING_GID", "0").strip() or "0")
 
-PROCESSED_COUNTS_SHEET_ID = "1GMojL6BkqqTZv3rkcQ19b20y4JYT9gkucPRE7h6vYmo"
-PROCESSED_COUNTS_GID = 0
+PROCESSED_COUNTS_SHEET_ID = os.getenv(
+    "PROCESSED_COUNTS_SHEET_ID", "1GMojL6BkqqTZv3rkcQ19b20y4JYT9gkucPRE7h6vYmo"
+).strip()
+PROCESSED_COUNTS_GID = int(os.getenv("PROCESSED_COUNTS_GID", "0").strip() or "0")
 
 
 def count_gemini_ran_from_rows_and_cache(

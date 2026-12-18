@@ -1,6 +1,23 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-18] Centralize All Remaining Google Sheet IDs to `.env` Variables
+Files changed:
+- `common/daily_eligible_exporter.py`
+- `common/mis_reporter.py`
+- `common/manual_router.py`
+- `common/fleet_deduplicator.py`
+- `common/ie_router.py`
+- `common/fleet_orchestrator.py`
+- `common/schema_constants.py`
+- `common/pipeline_engine.py`
+- `common/budget_allocator.py`
+- `.env`, `Temp_Test/.env.5321` (local/desktop env only, gitignored)
+Reason:
+Converted all remaining hardcoded Google Spreadsheet / worksheet GID references to read from `.env` (`DAILY_PROCESSING_SHEET_ID`, `PROCESSED_COUNTS_SHEET_ID`, `MIS_SHEET_ID`, `CUMULATIVE_DEDUP_SHEET_ID`, `IE_CONSOLE_SHEET_ID`, `MANUAL_ROSTER_SHEET_ID`, `TEST_SHEET1_ID`, `OPS_TEMPLATE_SHEET_ID`, `LEGACY_CF_SHEET_ID`, `CONFIG_SHEET_ID`, `CONSOLIDATED_PROMPTS_SHEET_ID`).
+Related tests:
+- `Temp_Test/test_audit_fixes_redirection_and_gating.py`, `test_budget_allocator_uses_env_only_no_legacy_fallback`, `Temp_Test/test_openrequest_or_snooze_p0.py`, `Temp_Test/test_railway_api_and_cdp_speedup.py` (21/21 passed)
+
 ## [2026-12-18] Switch Master Payload & Budget Source to New Sheet (`FWD` gid=2007978385)
 Files changed:
 - `common/budget_allocator.py`

@@ -191,7 +191,10 @@ OP_IDX_MANUAL_REASON: Final[int] = COL_ERROR_REASON
 OP_IDX_TDP_ID: Final[int] = COL_PUBLISHED_STATUS  # Stored in cache/SS; not a main sheet col
 OP_IDX_SS_HANDOFF: Final[int] = COL_PUBLISHED_STATUS
 
-OPS_TEMPLATE_SHEET_ID: Final[str] = "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg"
+OPS_TEMPLATE_SHEET_ID: str = _os.getenv(
+    "OPS_TEMPLATE_SHEET_ID",
+    _os.getenv("SHEET1_ID", "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg"),
+).strip()
 
 _r1 = [""] * TOTAL_SCHEMA_COLUMNS
 _r1[0] = "INPUT"

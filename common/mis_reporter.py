@@ -13,9 +13,9 @@ import requests
 from common.pipeline_engine import get_gspread_client_General
 
 OPERATIONS_SHEET_ID = os.getenv("SHEET1_ID", "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg").strip()
-OPERATIONS_TAB = "CF_IF_Engine_Database"
-MIS_SHEET_ID = "1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0"
-LONGLIST_TAB = "Longlist"
+OPERATIONS_TAB = os.getenv("CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database").strip() or "CF_IF_Engine_Database"
+MIS_SHEET_ID = os.getenv("MIS_SHEET_ID", "1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0").strip()
+LONGLIST_TAB = os.getenv("MIS_LONGLIST_TAB", "Longlist").strip() or "Longlist"
 
 
 def _col(row: List[str], idx: int) -> str:
@@ -298,8 +298,8 @@ def sync_data_points_mis(date_str: str | None = None) -> dict:
             auto_counts[8] += 1
 
     # 2. Manual counts from IE - Assignment History (gid=94668863) for target_dmy
-    cfg_ss = gc.open_by_key("1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU")
-    hist_ws = cfg_ss.get_worksheet_by_id(94668863)
+    cfg_ss = gc.open_by_key(os.getenv("MANUAL_ROSTER_SHEET_ID", "1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU").strip())
+    hist_ws = cfg_ss.get_worksheet_by_id(int(os.getenv("MANUAL_HISTORY_GID", "94668863").strip() or "94668863"))
     man_counts = [0] * 9
     if hist_ws:
         for hr in hist_ws.get_all_values()[1:]:

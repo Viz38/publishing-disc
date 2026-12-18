@@ -905,7 +905,7 @@ def is_pipeline_sheet(sheet_id: str) -> bool:
         os.getenv("SHEET2_ID", ""),
         os.getenv("SHEET3_ID", ""),
         os.getenv("SHEET4_ID", ""),
-        "12nhpp7eIkVktYuTMyQ-zMbaP_-CfRRClg1_v0vAlUDQ",
+        os.getenv("LEGACY_CF_SHEET_ID", "12nhpp7eIkVktYuTMyQ-zMbaP_-CfRRClg1_v0vAlUDQ"),
     }
     return sheet_id.strip() in {s.strip() for s in pipeline_ids if s}
 
@@ -1990,6 +1990,7 @@ def ensure_valid_gemini_cache(
     # Persist to Config Sheet Row 3
     cfg_id = (
         Config_Sheet_ID
+        or os.getenv("CONFIG_SHEET_ID", "")
         or getattr(settings, "CF_CONFIG_SHEET_ID", "")
         or getattr(settings, "Config_Sheet_ID", "")
         or os.getenv("Config_Sheet_ID", "")
@@ -2222,13 +2223,19 @@ def _parse_sr_prompts_rows(sr_rows: List[List[Any]]) -> Tuple[Dict[str, list], D
     return num_map, name_map
 
 
-def load_centralised_prompts(gc, cfg_id: str = "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k", force_refresh: bool = False) -> dict:
+def load_centralised_prompts(gc, cfg_id: Optional[str] = None, force_refresh: bool = False) -> dict:
     """
     Loads prompts from the centralised prompts spreadsheet and caches them in _RUN_CACHE:
       - 'Discovery - Prompts': Summarization, Industry Prediction, Feed Prediction (by Industry)
       - 'SR - Prompts': Gemini Prompt SD LD & Feed Mappings
       - 'Feed Check - Prompts': Row 2 (AllFeeds general prompt), Rows 3+ (specific Feed Name -> Prompt)
     """
+    cfg_id = (
+        cfg_id
+        or os.getenv("CONSOLIDATED_PROMPTS_SHEET_ID", "")
+        or os.getenv("CONFIG_SHEET_ID", "")
+        or "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k"
+    ).strip()
     global _RUN_CACHE
     if not force_refresh and isinstance(_RUN_CACHE, dict):
         cached_cp = _RUN_CACHE.get("centralised_prompts")
@@ -2591,7 +2598,13 @@ def Return_Base_Prompt_FunnelWise(client, funnel_id="", funnel_name=""):
         logging.warning(f"Failed to fetch funnel prompts from Config_Sheet_ID ({Config_Sheet_ID}): {e}")
 
     try:
-        cp = load_centralised_prompts(gc, Config_Sheet_ID or "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k")
+        cp = load_centralised_prompts(
+            gc,
+            Config_Sheet_ID
+            or os.getenv("CONSOLIDATED_PROMPTS_SHEET_ID", "")
+            or os.getenv("CONFIG_SHEET_ID", "")
+            or "1gCpcTqwDwSDz7HXBU4u7U5XUhO7LnAJPjKgr4_tZ-_k",
+        )
         cp_id_map, cp_name_map = _build_funnel_prompt_maps_from_centralised(cp)
         for k_n, stub_r in cp_name_map.items():
             if k_n in result_map["FunnelNamePromptMap"]:

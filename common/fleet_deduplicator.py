@@ -46,7 +46,9 @@ def build_target_sheets() -> List[Dict[str, Any]]:
 
 TARGET_SHEETS = build_target_sheets()
 
-CUMULATIVE_DEDUP_SHEET_ID = "1p4wg5rlfpn8xPwVCWuDnyWdSCwha9pjXSIMISjF84Sg"
+CUMULATIVE_DEDUP_SHEET_ID = os.getenv(
+    "CUMULATIVE_DEDUP_SHEET_ID", "1p4wg5rlfpn8xPwVCWuDnyWdSCwha9pjXSIMISjF84Sg"
+).strip()
 OR_SHEET_ID = os.getenv("OR_SHEET_ID", "1cRk9AEzmRE36yIx0NU6mxFaHvcFg62HcRLrCjBevSYA").strip()
 OR_SHEET_TAB_NAME = os.getenv("OR_SHEET_TAB_NAME", "Console").strip()
 

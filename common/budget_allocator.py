@@ -59,7 +59,7 @@ def get_main_fleet_sheet_map() -> Dict[str, int]:
 
 MAIN_FLEET_SHEET_MAP: Dict[str, int] = get_main_fleet_sheet_map()
 TEST_FLEET_SHEET_MAP: Dict[str, int] = {
-    "1XT_GlvBf2BGO4cEiskpUsK2Fzc5PzB-tcRHFMubDXbk": 1,
+    os.getenv("TEST_SHEET1_ID", "1XT_GlvBf2BGO4cEiskpUsK2Fzc5PzB-tcRHFMubDXbk").strip(): 1,
 }
 
 

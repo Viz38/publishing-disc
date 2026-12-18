@@ -111,9 +111,9 @@ def _col_letter(idx: int) -> str:
 
 
 IE_ROSTER_SHEET_ID = os.getenv("MANUAL_ROSTER_SHEET_ID", "1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU").strip()
-IE_ROSTER_TAB_NAME = "IE - Assignment Schedule"
-DEFAULT_IE_CONSOLE_SHEET_ID = "1HurkwskXqHRDPc0NI9PwWBOy_tJJiFaKem9iKE-w6mc"
-IE_CONSOLE_TAB_NAME = "Console"
+IE_ROSTER_TAB_NAME = os.getenv("IE_ROSTER_TAB_NAME", "IE - Assignment Schedule").strip() or "IE - Assignment Schedule"
+DEFAULT_IE_CONSOLE_SHEET_ID = os.getenv("IE_CONSOLE_SHEET_ID", "1HurkwskXqHRDPc0NI9PwWBOy_tJJiFaKem9iKE-w6mc").strip()
+IE_CONSOLE_TAB_NAME = os.getenv("IE_CONSOLE_TAB_NAME", "Console").strip() or "Console"
 MAIN_CONSOLE_TAB_NAME = os.getenv("CF_EXTRACTING_SHEET_NAME", "CF_IF_Engine_Database").strip() or "CF_IF_Engine_Database"
 DEFAULT_MAIN_SHEET_ID = os.getenv("SHEET1_ID", "1rAOTaMFwXEYFdJHK5bfmA6qAqihCMESJ0vPVxz-C2gg").strip()
 MAX_BATCH_SIZE = 20
