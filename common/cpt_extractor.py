@@ -1269,6 +1269,14 @@ def _get_dedicated_nvidia_keys() -> List[str]:
     return list(dict.fromkeys(ordered or keys))
 
 
+def _get_overflow_nvidia_keys() -> List[str]:
+    """Return this sheet's dedicated SD_LD NIM keys as secondary CDP overflow (zero cross-sheet collision)."""
+    from common.key_manager import get_sheet_nim_keys
+    cdp_set = set(_get_dedicated_nvidia_keys())
+    sd_keys = get_sheet_nim_keys("SD_LD", include_idle_sibling=True)
+    return [k for k in sd_keys if k and k not in cdp_set]
+
+
 def _get_cdp_nim_semaphore(key_count: int) -> asyncio.Semaphore:
     loop_id = id(asyncio.get_running_loop())
     limit = max(4, key_count * 3)
@@ -1285,8 +1293,10 @@ async def _call_dedicated_nvidia_nim(
     prompt: str,
     max_tokens: int = 512,
 ) -> str:
-    """Call NVIDIA NIM using dedicated sheet CDP keys with per-key 429 cooldowns & concurrency pacing."""
-    keys = _get_dedicated_nvidia_keys()
+    """Call NVIDIA NIM using dedicated sheet CDP keys (+ sheet SD_LD overflow on 429) with cooldowns."""
+    primary_keys = _get_dedicated_nvidia_keys()
+    overflow_keys = _get_overflow_nvidia_keys()
+    keys = list(dict.fromkeys(list(primary_keys) + list(overflow_keys)))
     if not keys or session is None:
         return ""
     model = os.getenv("NVIDIA_SD_LD_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b").strip()
@@ -1294,7 +1304,7 @@ async def _call_dedicated_nvidia_nim(
 
     sem = _get_cdp_nim_semaphore(len(keys))
     max_attempts = min(max(len(keys), 2), 6)
-    start_idx = abs(hash(prompt[:64])) % len(keys)
+    start_idx = abs(hash(prompt[:64])) % max(1, len(primary_keys) or len(keys))
 
     async with sem:
         for offset in range(max_attempts):
@@ -1826,15 +1836,175 @@ def _get_cpt_railway_coordinator() -> CptRailwayBatchCoordinator:
     return coord
 
 
+class CptRailwayApiBatcher:
+    """
+    Sheetless HTTP batch client for the FastAPI Railway LinkedIn service (`POST /scrape/batch`).
+    Coalesces concurrent worker lookups into single HTTP batch requests (default 1.0s window or
+    25 items) instead of waiting 2+ minutes on Google Sheets polling.
+    """
+
+    def __init__(
+        self,
+        api_url: Optional[str] = None,
+        api_token: Optional[str] = None,
+        batch_window_sec: float = 1.0,
+        max_batch_size: int = 25,
+    ):
+        self.api_url = (api_url or os.getenv("RAILWAY_API_URL", "")).strip().rstrip("/")
+        self.api_token = (
+            api_token
+            if api_token is not None
+            else (os.getenv("RAILWAY_API_TOKEN", "").strip() or os.getenv("SERVICE_AUTH_TOKEN", "").strip())
+        )
+        self.batch_window_sec = max(0.01, float(batch_window_sec))
+        self.max_batch_size = max(1, int(max_batch_size))
+        self._mem_cache: Dict[str, Dict[str, Any]] = {}
+        self._pending: Dict[str, Tuple[str, str, asyncio.Future]] = {}
+        self._lock: Optional[asyncio.Lock] = None
+        self._flush_task: Optional[asyncio.Task] = None
+        self._session: Any = None
+        self._stopped = False
+
+    def _get_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    async def _flush_batch(self, delay: float = 0.0) -> None:
+        if delay > 0:
+            await asyncio.sleep(delay)
+        async with self._get_lock():
+            if not self._pending:
+                self._flush_task = None
+                return
+            batch_keys = list(self._pending.keys())[: self.max_batch_size]
+            batch = [(k, *self._pending.pop(k)) for k in batch_keys]
+            if self._pending:
+                self._flush_task = asyncio.create_task(self._flush_batch(self.batch_window_sec))
+            else:
+                self._flush_task = None
+
+        items = [{"domain": dom, "linkedin_url": li_raw} for _, dom, li_raw, _ in batch]
+        headers = {"Content-Type": "application/json"}
+        if self.api_token:
+            headers["Authorization"] = f"Bearer {self.api_token}"
+
+        results_map: Dict[str, Any] = {}
+        try:
+            sess = self._session
+            own_sess = False
+            if sess is None:
+                sess = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+                own_sess = True
+            try:
+                async with sess.post(
+                    f"{self.api_url}/scrape/batch",
+                    json={"items": items},
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=30),
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        results_map = data.get("results") or {}
+            finally:
+                if own_sess:
+                    await sess.close()
+        except Exception as e:
+            logger.debug(f"CptRailwayApiBatcher batch POST error: {e}")
+
+        for li_k, dom, li_raw, fut in batch:
+            entry = results_map.get(li_k)
+            if isinstance(entry, dict) and entry.get("status") == "done":
+                fields = entry.get("fields") or {}
+                cache_entry = {
+                    "ticket": "closed",
+                    "name": fields.get("name", ""),
+                    "website": fields.get("website", ""),
+                    "fy": fields.get("founded_year", ""),
+                    "location": fields.get("headquarters", ""),
+                    "countryCode": fields.get("country_code", ""),
+                    "logo": fields.get("logo", ""),
+                }
+                self._mem_cache[li_k] = cache_entry
+                if not fut.done():
+                    fut.set_result(cache_entry)
+            else:
+                if not fut.done():
+                    fut.set_result(None)
+
+    async def validate_and_enrich(
+        self, session: Optional[aiohttp.ClientSession], domain: str, linkedin_url: str
+    ) -> Tuple[str, Dict[str, str]]:
+        dom = _norm_domain(domain)
+        li_raw = str(linkedin_url or "").strip()
+        li_k = _norm_linkedin_key(li_raw)
+        if not dom or not li_k or "linkedin.com/company/" not in li_k or not self.api_url:
+            return "SKIPPED", {}
+
+        cached = self._mem_cache.get(li_k)
+        if isinstance(cached, dict):
+            matched, rw_fields = _extract_rw_fields(dom, cached)
+            return ("MATCH", rw_fields) if matched else ("MISMATCH", {})
+
+        async with self._get_lock():
+            if session is not None:
+                self._session = session
+            existing = self._pending.get(li_k)
+            if existing is not None:
+                fut = existing[2]
+            else:
+                loop = asyncio.get_running_loop()
+                fut = loop.create_future()
+                self._pending[li_k] = (dom, li_raw, fut)
+                if len(self._pending) >= self.max_batch_size:
+                    if self._flush_task and not self._flush_task.done():
+                        self._flush_task.cancel()
+                    self._flush_task = asyncio.create_task(self._flush_batch(0.0))
+                elif self._flush_task is None or self._flush_task.done():
+                    self._flush_task = asyncio.create_task(self._flush_batch(self.batch_window_sec))
+
+        entry = await asyncio.shield(fut)
+        if isinstance(entry, dict):
+            matched, rw_fields = _extract_rw_fields(dom, entry)
+            return ("MATCH", rw_fields) if matched else ("MISMATCH", {})
+        return "SKIPPED", {}
+
+    async def stop(self) -> None:
+        self._stopped = True
+        if self._flush_task and not self._flush_task.done():
+            self._flush_task.cancel()
+            try:
+                await self._flush_task
+            except asyncio.CancelledError:
+                pass
+            self._flush_task = None
+
+
+_CPT_RAILWAY_API_BATCHERS: Dict[Tuple[int, str], CptRailwayApiBatcher] = {}
+
+
+def _get_cpt_railway_api_batcher() -> Optional[CptRailwayApiBatcher]:
+    api_url = os.getenv("RAILWAY_API_URL", "").strip().rstrip("/")
+    if not api_url:
+        return None
+    loop_id = id(asyncio.get_running_loop())
+    key = (loop_id, api_url)
+    batcher = _CPT_RAILWAY_API_BATCHERS.get(key)
+    if batcher is None:
+        batcher = CptRailwayApiBatcher(api_url=api_url)
+        _CPT_RAILWAY_API_BATCHERS[key] = batcher
+    return batcher
+
+
 async def _validate_and_enrich_linkedin_via_railway(
     session: Optional[aiohttp.ClientSession],
     domain: str,
     linkedin_url: str,
 ) -> Tuple[str, Dict[str, str]]:
     """
-    Validate a LinkedIn company URL against local SQLite/rw_cache first, then via the shared
-    batched Railway coordinator (1 batched append_rows/10s + 1 shared sheet read every 2min).
-    Returns `("MATCH", fields)`, `("MISMATCH", {})`, or `("SKIPPED", {})`.
+    Validate a LinkedIn company URL against local SQLite/rw_cache first, then via the
+    direct Railway FastAPI batch service (`RAILWAY_API_URL`) if configured, else the shared
+    batched Railway Sheet coordinator (1 batched append_rows/10s + 1 shared sheet read every 2min).
     """
     dom = _norm_domain(domain)
     li_raw = str(linkedin_url or "").strip()
@@ -1856,7 +2026,19 @@ async def _validate_and_enrich_linkedin_via_railway(
     if sql_matched is True:
         return "MATCH", sql_fields
 
-    # 3. Live Railway Google Sheet via batched coordinator
+    # 3a. Direct Sheetless Railway HTTP Batch API (if configured in .env)
+    api_batcher = _get_cpt_railway_api_batcher()
+    if api_batcher is not None and _open_railway_worksheet is _default_open_railway_worksheet:
+        try:
+            st, rw_f = await api_batcher.validate_and_enrich(session, dom, li_raw)
+            if st in ("MATCH", "MISMATCH"):
+                return st, rw_f
+        except asyncio.CancelledError:
+            raise
+        except Exception as api_err:
+            logger.debug(f"Railway HTTP API batch error for {dom}: {api_err}")
+
+    # 3b. Live Railway Google Sheet fallback via batched coordinator
     can_use_live = (
         _open_railway_worksheet is not _default_open_railway_worksheet
         or isinstance(session, aiohttp.ClientSession)
@@ -2110,8 +2292,11 @@ async def extract_company_data_points(
     # 7. Validate LinkedIn via `rw_cache.json` / `smcp_lookup.sqlite3` / batched Railway Sheet
     await _run_linkedin_validation_pass()
 
-    # 8. Optional Serper search for missing/rejected LinkedIn
-    if not result["linkedin"] and session is not None:
+    # 8. Optional Serper search for missing/rejected LinkedIn (skip if already meeting minimum publish bar)
+    already_publishable = bool(
+        result.get("company_name") and (result.get("fy") or result.get("address"))
+    )
+    if not result["linkedin"] and not already_publishable and session is not None:
         serper_li = await _lookup_serper_linkedin(session, dom, result["company_name"])
         if serper_li and not _is_known_mismatched_li(serper_li):
             result["linkedin"] = serper_li

@@ -1,6 +1,25 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-18] Sheetless Railway FastAPI Batch Client, Serper Publish-Bar Gate & Sheet NIM Overflow
+Files changed:
+- `common/cpt_extractor.py`
+- `Temp_Test/Liiiiiiiiii_inspect/server.py` (staged Railway FastAPI service v2.0 with 48h TTL cache & fail-closed Bearer auth)
+- `Temp_Test/Liiiiiiiiii_inspect/Dockerfile`, `requirements.txt`, `.env.example`, `.gitignore`
+- `.env` & `Temp_Test/.env.5321` (local only, gitignored — added `RAILWAY_API_TOKEN` and `RAILWAY_API_URL` placeholder)
+Reason:
+Eliminated the remaining CDP external API & LLM wait latency:
+1. **Direct Sheetless HTTP Batch Client (`CptRailwayApiBatcher` in `common/cpt_extractor.py`)**: Coalesces concurrent worker LinkedIn validation lookups every `1.0s` (or 25 items) into a single authenticated `POST {RAILWAY_API_URL}/scrape/batch` call over HTTP JSON (using `RAILWAY_API_TOKEN` / `SERVICE_AUTH_TOKEN` from `.env`), bypassing Google Sheets & Drive completely when `RAILWAY_API_URL` is configured while keeping `CptRailwayBatchCoordinator` as fallback.
+2. **Sheetless FastAPI Railway Service (`Temp_Test/Liiiiiiiiii_inspect/server.py`)**: Async `aiohttp` (`MAX_CONCURRENT_SCRAPES=30`) + FastAPI `POST /scrape/batch`, fail-closed constant-time Bearer token auth (`hmac.compare_digest` via `RAILWAY_API_TOKEN` / `SERVICE_AUTH_TOKEN` env), in-flight URL deduplication, and 48-hour (2-day) TTL in-memory cache with hourly & manual `POST /cache/cleanup` memory pruning (`gc.collect` + `malloc_trim`).
+3. **Skip Redundant Serper Searches & Add Sheet SD_LD Overflow**: Skipped `_lookup_serper_linkedin()` when the domain already satisfies the minimum publish bar (`company_name` + `fy`/`address`); added `_get_overflow_nvidia_keys()` to rotate to the sheet's own `SD_LD` NIM keys if its 2–3 `CDP` NIM keys hit 429 cooldowns (zero cross-sheet collision).
+Related tests:
+- `Temp_Test/test_railway_api_and_cdp_speedup.py` (3/3 passed)
+- `Temp_Test/test_cdp_and_ram_optimizations.py` (3/3 passed)
+- `Temp_Test/test_advance_precrawl_relay.py` (2/2 passed)
+- `Temp_Test/test_memory_cpu_optimizations.py` (6/6 passed)
+- `Temp_Test/test_per_sheet_keys.py` (4/4 passed)
+- `Temp_Test/test_throughput_fixes.py` (6/6 passed)
+
 ## [2026-12-18] Eliminate CDP Bottleneck, 5080 Coroutine RAM Bloat & Infinite Gemini Cache Rebuild Loop
 Files changed:
 - `common/cpt_extractor.py`
