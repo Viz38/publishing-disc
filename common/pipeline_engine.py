@@ -5358,11 +5358,11 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
 
 #**************************************************************************************************
 def get_tc_max_internal_pages() -> int:
-    """Maximum internal pages submitted to Tech Crawler per domain (default 10)."""
+    """Maximum internal pages submitted to Tech Crawler per domain (default 18: covers all required pages)."""
     try:
-        return max(0, int(os.getenv("TC_MAX_INTERNAL_PAGES", "10")))
+        return max(0, int(os.getenv("TC_MAX_INTERNAL_PAGES", "18")))
     except Exception:
-        return 10
+        return 18
 
 
 _PERMANENT_TC_DNS_MARKERS = (
@@ -5538,6 +5538,82 @@ async def recover_partial_tc_failures_with_waterfall(
             f"🌊 [Partial TC Recovery] {domain}: merged Waterfall pages ({note}) "
             f"-> {len(merged_md)} chars total for SD/LD."
         )
+    return out
+
+
+async def enrich_single_tc_job_with_subpages(
+    session,
+    domain: str,
+    agg: dict,
+    waterfall_scraper=None,
+    wf_semaphore=None,
+    max_subpages: Optional[int] = None,
+) -> dict:
+    """
+    Post-TC subpage follow-up for 1-JID SUCCESS domains (e.g. JS-rendered SPAs where
+    the pre-TC HTTP probe found 0 links). Extracts internal links from TC's rendered
+    HTML/markdown across all languages, scrapes them via WaterfallScraper, merges
+    them into aggregated_markdown/aggregated_html, and marks tc_signals with
+    SUBPAGES_MERGED_<recovered>/<total> so it never loops on resume.
+    """
+    if not isinstance(agg, dict):
+        return agg
+    if int(agg.get("total_jobs") or 0) != 1 or not agg.get("all_terminal") or not agg.get("any_success"):
+        return agg
+    existing_sig = str(agg.get("tc_signals") or agg.get("signals") or "").strip()
+    if "SUBPAGES_MERGED" in existing_sig.upper() or "WATERFALL_" in existing_sig.upper():
+        return agg
+
+    base_url = str(agg.get("tc_final_url") or agg.get("final_url") or f"https://{domain}").strip()
+    if not base_url.startswith(("http://", "https://")):
+        base_url = f"https://{base_url}"
+
+    limit = max_subpages if max_subpages is not None else get_tc_max_internal_pages()
+    if limit <= 0:
+        return agg
+
+    from common.waterfall_scraper import (
+        clean_html_to_text,
+        extract_internal_urls_from_markdown,
+        merge_html_sections,
+        merge_page_sections,
+        select_priority_internal_urls,
+    )
+
+    sub_urls = []
+    agg_html = str(agg.get("aggregated_html") or "")
+    if agg_html:
+        try:
+            _, inner_links = await asyncio.to_thread(clean_html_to_text, agg_html, base_url)
+            sub_urls = select_priority_internal_urls(inner_links, base_url, max_pages=limit)
+        except Exception:
+            sub_urls = []
+    if not sub_urls:
+        agg_md = str(agg.get("aggregated_markdown") or "")
+        if agg_md:
+            sub_urls = extract_internal_urls_from_markdown(agg_md, base_url, max_pages=limit)
+
+    if not sub_urls:
+        return agg
+
+    wf = waterfall_scraper or WaterfallScraper()
+    sem = wf_semaphore or get_waterfall_semaphore()
+    async with sem:
+        wf_text, wf_html, wf_method = await wf.scrape_urls(session, sub_urls)
+
+    m_cnt = wf_method.split("(")[-1].rstrip(")") if "(" in wf_method else f"0/{len(sub_urls)}"
+    note = f"SUBPAGES_MERGED_{m_cnt}"
+
+    out = dict(agg)
+    if wf_text:
+        out["aggregated_markdown"] = merge_page_sections(out.get("aggregated_markdown") or "", wf_text)
+        out["aggregated_html"] = merge_html_sections(out.get("aggregated_html") or "", wf_html)
+        logging.info(
+            f"🌍 [Post-TC Subpages] {domain}: {note} -> {len(out['aggregated_markdown'])} chars total for SD/LD."
+        )
+    new_sig = f"{existing_sig}\n{note}".strip() if existing_sig else note
+    out["tc_signals"] = new_sig
+    out["signals"] = new_sig
     return out
 
 
@@ -5855,6 +5931,8 @@ async def Integrated_Process_domain(
                     )
                     if agg.get("all_terminal") and agg.get("any_success") and (agg.get("failed_urls") or agg.get("has_unknown_failed_url")):
                         agg = await recover_partial_tc_failures_with_waterfall(session, domain, agg)
+                    elif int(agg.get("total_jobs") or 0) == 1 and agg.get("all_terminal") and agg.get("any_success"):
+                        agg = await enrich_single_tc_job_with_subpages(session, domain, agg)
                     if agg.get("tc_status"):
                         tc_status = agg["tc_status"]
                     if agg.get("tc_final_url"):
@@ -6673,31 +6751,53 @@ async def reconcile_existing_tech_crawler_jobs(
                         done_t, done_u or furl, ec, er,
                     ]
 
-                # If Tech Crawler job is not yet created, generate it now
+                # If Tech Crawler job is not yet created, discover all required pages and submit multi-page TC jobs
                 if not job_id and domain:
                     if is_pre_cutoff_window() or is_5am_ist_cutoff():
                         logging.info(f"⏰ [Pre-Cutoff Wind-Down] Skipping new Tech Crawler job generation for {domain}")
                         return ("SKIP", r_num, None, None)
-                    job_id = await tc_client.generate_job_id(session, domain)
-                    if not job_id:
+                    max_internal = get_tc_max_internal_pages()
+                    urls_to_crawl = [f"https://{domain}"]
+                    try:
+                        wf_probe = WaterfallScraper()
+                        probe = await wf_probe.probe_homepage_for_tc(session, domain, max_internal_pages=max_internal)
+                        if probe.get("urls"):
+                            urls_to_crawl = [u for u in probe["urls"][: max_internal + 1] if u] or urls_to_crawl
+                    except Exception as probe_err:
+                        logging.debug(f"Reconcile probe_homepage_for_tc fallback for {domain}: {probe_err}")
+                    raw_jids = await asyncio.gather(
+                        *(tc_client.generate_job_id(session, u_target) for u_target in urls_to_crawl),
+                        return_exceptions=True,
+                    )
+                    gen_jids = []
+                    gen_urls = []
+                    for u_target, j in zip(urls_to_crawl, raw_jids):
+                        if isinstance(j, str) and j.strip():
+                            gen_jids.append(j.strip())
+                            gen_urls.append(u_target)
+                    if not gen_jids:
                         logging.warning(f"Failed to generate Tech Crawler job for {domain}")
                         return ("SKIP", r_num, None, None)
+                    job_id = "\n".join(gen_jids)
+                    raw_urls_gen = "\n".join(gen_urls)
                     tc_job_gen_time = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
+                    gen_times_str = "\n".join([tc_job_gen_time] * len(gen_jids))
+                    proc_statuses_str = "\n".join(["PROCESSING"] * len(gen_jids))
                     c_ts = time.time()
-                    initial_slice = _make_tc_14col("", job_id, tc_job_gen_time, "PROCESSING", "", "", "", "", "", False, "", "", "", "")
+                    initial_slice = _make_tc_14col("", job_id, gen_times_str, proc_statuses_str, "", "", "", "", "", False, "", raw_urls_gen, "", "")
                     row_data[COL_CRAWLING_STATUS : COL_ERROR_REASON + 1] = initial_slice
                     LOCAL_CACHE.save_record(domain, {
                         "tc_job_id": job_id,
-                        "tc_job_gen_time": tc_job_gen_time,
-                        "tc_status": "PROCESSING",
+                        "tc_job_gen_time": gen_times_str,
+                        "tc_url": raw_urls_gen,
+                        "tc_status": proc_statuses_str,
                         "scraping_type": "Tech Crawler",
                         "updated_at": tc_job_gen_time
                     })
                     # Track once in case it resolved instantaneously
                     try:
-                        raw_u_poll = safe_str(row_data[COL_TC_DONE_URL]) if len(row_data) > COL_TC_DONE_URL else ""
                         agg = await tc_client.track_multi_jobs_and_aggregate(
-                            session, job_id, fetch_markdown=True, fetch_html=True, raw_urls=raw_u_poll
+                            session, job_id, fetch_markdown=True, fetch_html=True, raw_urls=raw_urls_gen
                         )
                         if agg.get("all_terminal") and agg.get("any_success") and (agg.get("failed_urls") or agg.get("has_unknown_failed_url")):
                             agg = await recover_partial_tc_failures_with_waterfall(session, domain, agg)
@@ -6759,6 +6859,8 @@ async def reconcile_existing_tech_crawler_jobs(
                     )
                     if agg.get("all_terminal") and agg.get("any_success") and (agg.get("failed_urls") or agg.get("has_unknown_failed_url")):
                         agg = await recover_partial_tc_failures_with_waterfall(session, domain, agg)
+                    elif int(agg.get("total_jobs") or 0) == 1 and agg.get("all_terminal") and agg.get("any_success"):
+                        agg = await enrich_single_tc_job_with_subpages(session, domain, agg)
                     md = agg.get("aggregated_markdown") or ""
                     html_raw = agg.get("aggregated_html") or ""
 
@@ -6981,6 +7083,8 @@ async def recheck_unprocessed_tc_failed_candidates(
                     )
                     if agg.get("all_terminal") and agg.get("any_success") and (agg.get("failed_urls") or agg.get("has_unknown_failed_url")):
                         agg = await recover_partial_tc_failures_with_waterfall(session, domain, agg)
+                    elif int(agg.get("total_jobs") or 0) == 1 and agg.get("all_terminal") and agg.get("any_success"):
+                        agg = await enrich_single_tc_job_with_subpages(session, domain, agg)
                     md = agg.get("aggregated_markdown") or ""
                     html_raw = agg.get("aggregated_html") or ""
 

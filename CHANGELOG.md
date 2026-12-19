@@ -1,6 +1,62 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-19] Harden Global Encoding, Query-String Page Dedup & Post-TC Subpage Follow-Up
+Files changed:
+- `common/waterfall_scraper.py` (added `decode_html_bytes()` honoring `Content-Type` header and `<meta charset>` for `Shift_JIS`/`EUC-JP`/`GBK`/`Big5`/`Windows-1252`/UTF-8; added `_canonical_path_query_key()` keeping distinct query-string pages while stripping tracking params `utm_*`/`fbclid`/`gclid`/`msclkid`/`yclid`/`_ga`/`ref`; matched priority keywords across both path and query)
+- `common/pipeline_engine.py` (added `enrich_single_tc_job_with_subpages()` extracting rendered HTML/markdown internal links on 1-JID `SUCCESS` domains, scraping them via `WaterfallScraper.scrape_urls()`, merging into `aggregated_markdown`/`aggregated_html`, and tagging `SUBPAGES_MERGED_<recovered>/<total>` in `tc_signals`; wired into all 3 polling/main TC aggregation sites)
+- `Temp_Test/test_required_priority_pages.py` (added 3 TDD tests: `test_decode_html_bytes_honors_header_and_meta_charset`, `test_select_priority_internal_urls_keeps_distinct_query_pages_and_strips_tracking`, `test_post_tc_subpage_followup_enriches_single_job_success`)
+Reason:
+Ensure legacy non-UTF-8 sites decode accurately, CMS query-string pages aren't collapsed or dropped, and JS-rendered SPAs that returned 0 links pre-TC still get full priority subpage coverage for SD/LD and CDP.
+Related tests:
+- `python3 -m py_compile common/waterfall_scraper.py common/pipeline_engine.py common/advance_precrawl.py` (passed)
+- `pytest -v Temp_Test/test_required_priority_pages.py Temp_Test/test_tc_partial_waterfall_fallback.py` (`12 passed`)
+
+## [2026-12-19] Add All 19 Required Priority Pages (Global Languages) & Fix Single-URL Reconcile Job Generation
+Files changed:
+- `common/waterfall_scraper.py` (added all 19 required categories with global language slugs across EN/ES/PT/FR/DE/IT/NL/Nordic/PL/TR/ID/VI/JA/ZH/KO/RU/AR + `unquote()` decoding for non-Latin scripts; added `_SKIP_PATH_FRAGMENTS` excluding login/cart/admin/asset paths; added lower-priority same-domain HTML fallback tier so unlisted languages are never dropped; bumped defaults to `18`)
+- `common/pipeline_engine.py` (bumped `get_tc_max_internal_pages()` default `10 -> 18`; updated `reconcile_existing_tech_crawler_jobs()` to call `probe_homepage_for_tc()`, submit all discovered prioritized URLs concurrently, and persist newline-aligned `tc_url` / `tc_job_id` / `tc_job_gen_time` / `tc_status`)
+- `common/advance_precrawl.py` (bumped default `max_internal_pages` `10 -> 18`)
+- `Temp_Test/test_required_priority_pages.py` (3 TDD tests verifying all 18 internal categories, defaults, multilingual/non-Latin URLs, fallback ordering, and utility-path exclusion)
+Reason:
+Ensure every domain across all global languages discovers and submits all 19 required page categories (Home + About, Team, Contact, Offerings, Solutions, Leadership, Governance, Board of Directors, Management, Author, Blog, Events, Privacy Policy, Technology, Product, Pricing, Features, Mission) across both pre-crawl and engine startup reconciliation, without dropping non-English or unlisted-language pages.
+Related tests:
+- `python3 -m py_compile common/waterfall_scraper.py common/pipeline_engine.py common/advance_precrawl.py` (passed)
+- `pytest -v Temp_Test/test_required_priority_pages.py Temp_Test/test_tc_partial_waterfall_fallback.py` (`9 passed`)
+
+## [2026-12-19] Populate Per-Device `TC` & `BU` (Waterfall) in Fleet Dashboard Table 2 (`H16:I19`)
+Files changed:
+- `status_dashboard.gs` (accumulated `tcPagesScraped` & `waterfallScraped` per host inside `deviceMetrics`; shifted Table 2 layout to 13 left cols `A..M` with `TC` (`Col H`) and `BU` (`Col I`), `Network Route` (`N..W`), and `Active IE` (`Col X`))
+- Live `FWD Engine` tab (`1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA`, `gid=1570465616`) `H16:I19`
+Reason:
+Display per-device `TC` and `BU` (Waterfall) totals in Table 2 (`H16:I19`) aligned with Table 1's `H:I` columns across every 15-min refresh.
+Related tests:
+- `node -e "new Function(fs.readFileSync('status_dashboard.gs','utf8'))"` + `clasp push -f` (verified below)
+- Live readback of `FWD Engine` `H16:I19` (`[['TC', 'BU'], [3308, 106], [3278, 137], [6586, 243]]`)
+
+## [2026-12-19] Add Daily `TC Pages Scraped` & `Waterfall Scraper` to Central MIS, Backfill & Clean Up Apps Script Files
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (added `SIGNALS: 27` to `FWD_COL` + `[28, 1]` to `fwdSegments`; appended `'tc_pages_scraped'` / `'waterfall_scraped'` (`Col BT:BU`) to `PROCESSING_V3_KEYS`/`PROCESSING_LONGLIST_HEADERS`; parsed multi-line `SUCCESS` and `WATERFALL_*`/`WATERFALL_PARTIAL_*` in `normalizeDomainRow_`; accumulated both in `aggregateMetricsForStream_`; added idempotent `ensureScrapeBreakdownRowsInProc_()` inserting `Row 14: TC Pages Scraped` & `Row 15: Waterfall Scraper` inside Section 1, shifting `Feed Accepted` to `Row 26` and updating write ranges through `Row 62`)
+- `Temp_Test/mis_email_clasp/daily_mis_email.js` (renamed from `mis_5_emails.js`)
+- `Temp_Test/mis_email_clasp/dashboard_api.js` (renamed from `mis_email.js`; removed dead legacy `sendMisSummaryEmail()`; expanded Processing MIS read bounds `60 -> 62`)
+- Live Central MIS Workbook `1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0` (`Longlist (Processing)` `Col BT:BU` backfilled across all 10 FWD dates `09-12..18-12`; `FWD - Processing MIS` `gid=1771919855` `Row 14:15` inserted and populated)
+Reason:
+Record `TC Pages Scraped` and `Waterfall Scraper` daily in `Longlist (Processing)` and `FWD - Processing MIS`, backfill all 10 historical FWD days from rotated discovery caches, rename Apps Script files to match their real roles, and remove dead legacy email code.
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/{mis_data_sync,daily_mis_email,dashboard_api}.js` (passed)
+- Node VM unit test verifying multi-page TC + partial Waterfall, full Waterfall, and failed Waterfall parsing/aggregation (`tc_pages_scraped=2, waterfall_scraped=2`) (passed)
+- `clasp push -f` to `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC` (5 clean files pushed; legacy `mis_5_emails.js` & `mis_email.js` removed)
+- Live readback verification of `FWD - Processing MIS` and `Longlist (Processing)` `Col BT:BU`
+
+## [2026-12-19] Add Grouped & Collapsed `TC Pages Scraped` and `Waterfall Scraper` Columns to Fleet Dashboard
+Files changed:
+- `status_dashboard.gs` (expanded `TOTAL_COLS` `22 -> 24`, KPI card `K4:X4`/`K5:X5`; added `tcPagesScraped` and `waterfallScraped` to `emptyAuditMetrics_`, `auditFwdSheetDynamically` reading `Col W` multi-line `SUCCESS` and `Col AB` `WATERFALL_*`/`WATERFALL_PARTIAL_*`, `auditOrSheetDynamically`, Table 1 headers/rows/totals right after `Scraping` (`Col H:I`); added idempotent column group & `collapse()` for `Col H:I` while keeping bottom Table 2 rows visible)
+Reason:
+Track individual successful TC pages and Waterfall scraper recoveries right after `Scraping` on the Fleet Dashboard, grouped and collapsed by default without hiding Table 2 or any bottom data.
+Related tests:
+- `node -e "new Function(fs.readFileSync('status_dashboard.gs','utf8'))"` (`SYNTAX OK`)
+- `clasp push -f` to `11P99Kmn-Eg1m4dylSR924ekGcY0OMWcsVYiJrDo48ThEAZD4ynBsaqex` (2 files pushed)
+
 ## [2026-12-19] Standardize Daily MIS Email Spacing & Gmail-Safe Layout
 Files changed:
 - `Temp_Test/mis_email_clasp/mis_5_emails.js` (added `emailSpacer_()`, `buildSectionLabel_()`, and `buildFourCardRow_()` using `border-collapse:collapse` + `2%` gutter cells; removed all negative margins and `border-spacing`; replaced double/inconsistent margins with uniform `16px` section spacers and `8px` CDP sub-table gap; standardized all table headers to `8px 10px`, data cells to `7px 10px`, borders to `#e2e8f0`/`#f1f5f9`, card padding to `16px 20px`; centered CTA buttons via spacer table; renamed top KPI card #2 from `Total Processed (FWD+OR)` to `Total Picked (FWD+OR)` to match `domains fetched`)

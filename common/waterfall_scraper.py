@@ -4,7 +4,7 @@ import logging
 import os
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import urljoin, urlparse, urldefrag
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urldefrag
 import aiohttp
 from bs4 import BeautifulSoup
 from common.raw_data_cleaner import (
@@ -216,22 +216,50 @@ def _get_playwright_pool() -> PersistentPlaywrightPool:
 
 
 # Prioritized internal page keywords matching Operations full-webpage requirements
+# across global languages (EN, ES, PT, FR, DE, IT, NL, NO/SV/DA, PL, TR, ID, VI,
+# JA, ZH, KO, RU, AR). Clean non-matching internal HTML pages are kept as a
+# lower-priority fallback tier so unlisted languages are never dropped.
 PRIORITY_PAGE_GROUPS: Tuple[Tuple[str, ...], ...] = (
-    ("product", "products"),
-    ("service", "services"),
-    ("about", "about-us", "aboutus"),
-    ("pricing", "plans"),
-    ("solution", "solutions"),
-    ("offering", "offerings"),
-    ("feature", "features"),
-    ("technology", "tech", "platform"),
-    ("mission",),
+    ("about", "about-us", "aboutus", "nosotros", "sobre-nosotros", "empresa", "quienes-somos", "sobre", "quem-somos",
+     "a-propos", "apropos", "qui-sommes-nous", "ueber-uns", "uber-uns", "unternehmen", "chi-siamo", "azienda",
+     "over-ons", "bedrijf", "om-oss", "om-os", "o-nas", "hakkimizda", "tentang", "tentang-kami", "ve-chung-toi",
+     "会社概要", "企業情報", "私たちについて", "关于", "关于我们", "회사소개", "소개", "о-нас", "компания", "من-نحن"),
+    ("product", "products", "productos", "produtos", "produits", "produkte", "prodotti", "producten",
+     "urunler", "produk", "san-pham", "製品", "产品", "제품", "продукты", "منتجات"),
+    ("service", "services", "servicios", "servicos", "leistungen", "servizi", "diensten",
+     "hizmetler", "layanan", "dich-vu", "サービス", "服务", "서비스", "услуги", "خدمات"),
+    ("offering", "offerings", "angebote", "offres", "ofertas"),
+    ("solution", "solutions", "soluciones", "solucoes", "loesungen", "losungen", "soluzioni", "oplossingen",
+     "solusi", "ソリューション", "解决方案", "솔루션", "решения", "حلول"),
+    ("feature", "features", "funktionen", "fonctionnalites", "funcionalidades", "caracteristicas"),
+    ("technology", "tech", "platform", "tecnologia", "technologie", "技術", "技术", "기술", "технологии", "تقنية"),
+    ("pricing", "plans", "precios", "precos", "tarifs", "prix", "preise", "prezzi", "prijzen",
+     "料金", "价格", "요금", "가격", "цены", "أسعار"),
+    ("mission", "mision", "missao", "ミッション", "使命", "미션", "миссия", "مهمة"),
     ("vision", "vission"),
     ("impact", "social-impact", "social_impact"),
-    ("team", "leadership", "people"),
-    ("contact", "contact-us", "contactus"),
-    ("privacy", "privacy-policy"),
-    ("terms", "t-and-c", "t&c", "terms-and-conditions", "tos", "legal"),
+    ("team", "people", "equipo", "equipe", "squadra", "チーム", "团队", "팀", "команда", "فريق"),
+    ("leadership", "liderazgo", "diretoria", "direction", "fuehrung", "fuhrung", "leitung", "руководство"),
+    ("governance", "gobernanza", "governanca", "gouvernance", "bestuur", "治理"),
+    ("board-of-directors", "board_of_directors", "board", "directors", "directorio", "junta", "conselho",
+     "conseil", "vorstand", "aufsichtsrat", "consiglio", "役員", "董事会"),
+    ("management", "executive", "executives", "gestion", "gestao", "dirigenza", "管理团队", "управление"),
+    ("contact", "contact-us", "contactus", "contacto", "contato", "kontakt", "contatti", "contatto",
+     "iletisim", "hubungi", "lien-he", "お問い合わせ", "联系", "联系我们", "문의", "контакты", "اتصل", "تواصل"),
+    ("author", "authors", "autor", "autores", "auteur", "auteurs", "autoren", "autore", "autori"),
+    ("blog", "blogs", "articles", "insights", "articulos", "artigos", "artikel", "ブログ", "博客", "블로그", "مدونة"),
+    ("event", "events", "webinar", "webinars", "conference", "conferences", "eventos", "evenements",
+     "veranstaltungen", "eventi", "evenementen", "イベント", "活动", "이벤트", "события", "فعاليات"),
+    ("privacy-policy", "privacy", "privacidad", "privacidade", "confidentialite", "datenschutz",
+     "プライバシー", "隐私", "개인정보", "политика", "конфиденциальность", "خصوصية"),
+    ("terms", "t-and-c", "t&c", "terms-and-conditions", "tos", "legal", "impressum"),
+)
+
+_SKIP_PATH_FRAGMENTS = (
+    "/login", "/signin", "/sign-in", "/signup", "/sign-up", "/register", "/logout",
+    "/cart", "/checkout", "/my-account", "/account/", "/wp-admin", "/wp-json",
+    "/cgi-sys", "/cdn-cgi", "/_next/", "/static/", "/assets/", "/feed/", "/search",
+    "/auth/", "/oauth/", "/admin/", "/password", "/forgot",
 )
 
 _SKIP_EXTENSIONS = (
@@ -246,24 +274,84 @@ def _normalize_host(netloc: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
+_TRACKING_QUERY_PARAMS = frozenset({
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "fbclid", "gclid", "msclkid", "yclid", "_ga", "ref",
+})
+
+_META_CHARSET_RE = re.compile(rb'<meta[^>]+charset=["\']?\s*([A-Za-z0-9_\-]+)', re.IGNORECASE)
+_HEADER_CHARSET_RE = re.compile(r'charset=["\']?\s*([A-Za-z0-9_\-]+)', re.IGNORECASE)
+
+
+def decode_html_bytes(raw_bytes: bytes, content_type: str = "") -> str:
+    """
+    Decodes HTTP response bytes honoring Content-Type charset and <meta charset>
+    for global legacy encodings (Shift_JIS, EUC-JP, GBK, Big5, Windows-1252, ISO-8859-1)
+    before falling back to UTF-8.
+    """
+    if not raw_bytes:
+        return ""
+    candidates: List[str] = []
+    m_hdr = _HEADER_CHARSET_RE.search(content_type or "")
+    if m_hdr:
+        candidates.append(m_hdr.group(1).strip().lower())
+    head = raw_bytes[:4096]
+    m_meta = _META_CHARSET_RE.search(head)
+    if m_meta:
+        try:
+            candidates.append(m_meta.group(1).decode("ascii", errors="ignore").strip().lower())
+        except Exception:
+            pass
+    candidates.extend(["utf-8", "utf-8-sig"])
+    seen = set()
+    for enc in candidates:
+        if not enc or enc in seen:
+            continue
+        seen.add(enc)
+        try:
+            return raw_bytes.decode(enc)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def _canonical_path_query_key(parsed) -> Tuple[str, str, str]:
+    """Returns (decoded_path, canonical_query_without_tracking, combined_key)."""
+    path_decoded = unquote(parsed.path.rstrip("/") or "/")
+    path_lower = path_decoded.lower()
+    if not parsed.query:
+        return path_lower, "", path_lower
+    kept = [
+        (k.lower(), unquote(v).lower())
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+        if k.lower() not in _TRACKING_QUERY_PARAMS
+    ]
+    kept.sort()
+    q_norm = urlencode(kept) if kept else ""
+    key = f"{path_lower}?{q_norm}" if q_norm else path_lower
+    return path_lower, q_norm, key
+
+
 def select_priority_internal_urls(
-    links: List[str], base_url: str, max_pages: int = 12
+    links: List[str], base_url: str, max_pages: int = 18
 ) -> List[str]:
     """
-    Filters internal same-domain URLs and returns up to `max_pages` prioritized
-    URLs matching required company pages (Products, Services, About, Pricing,
-    Solutions, Offerings, Features, Technology, Mission, Vision, Impact, Team,
-    Contact, Privacy, T&C).
+    Filters internal same-domain URLs across all languages and returns up to `max_pages`
+    URLs: priority-matched company pages first (EN + global language slugs, percent-decoded
+    for non-Latin scripts, keeping distinct query-string pages while stripping tracking
+    params), followed by clean same-domain HTML fallback pages so unlisted languages or
+    bespoke slugs are still scraped.
     """
     if not links or not base_url:
         return []
 
     base_parsed = urlparse(base_url)
     base_host = _normalize_host(base_parsed.netloc)
-    base_path = base_parsed.path.rstrip("/") or "/"
+    _, _, base_key = _canonical_path_query_key(base_parsed)
+    fallback_rank = len(PRIORITY_PAGE_GROUPS)
 
-    scored: List[Tuple[int, int, str]] = []
-    seen_paths = {base_path}
+    scored: List[Tuple[int, int, int, str]] = []
+    seen_keys = {base_key}
 
     for idx, raw_link in enumerate(links):
         try:
@@ -274,28 +362,46 @@ def select_priority_internal_urls(
                 continue
             if _normalize_host(parsed.netloc) != base_host:
                 continue
-            path_lower = (parsed.path.rstrip("/") or "/").lower()
-            if path_lower in seen_paths:
+            path_lower, q_norm, page_key = _canonical_path_query_key(parsed)
+            if page_key in seen_keys:
                 continue
             if any(path_lower.endswith(ext) for ext in _SKIP_EXTENSIONS):
                 continue
+            if any(frag in (path_lower + "/") for frag in _SKIP_PATH_FRAGMENTS):
+                continue
 
-            # Match against priority groups (0 = highest priority)
+            # Strip tracking params cleanly from returned URL if present
+            out_url = defragged
+            if parsed.query:
+                kept_raw = [
+                    (k, v)
+                    for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+                    if k.lower() not in _TRACKING_QUERY_PARAMS
+                ]
+                if len(kept_raw) != len(parse_qsl(parsed.query, keep_blank_values=False)):
+                    q_str = urlencode(kept_raw)
+                    out_url = parsed._replace(query=q_str).geturl()
+
+            # Match against multilingual priority groups across both path and query
+            match_surface = f"{path_lower} {unquote(q_norm).lower()}".strip()
             matched_rank = None
-            tokens = [t for t in re.split(r"[/\-_]+", path_lower) if t]
+            tokens = [t for t in re.split(r"[/\-_?=&+\s]+", match_surface) if t]
             for rank, kw_group in enumerate(PRIORITY_PAGE_GROUPS):
-                if any(kw in tokens or kw in path_lower for kw in kw_group):
+                if any(kw in tokens or kw in match_surface for kw in kw_group):
                     matched_rank = rank
                     break
 
+            seen_keys.add(page_key)
             if matched_rank is not None:
-                seen_paths.add(path_lower)
-                scored.append((matched_rank, idx, defragged))
+                scored.append((matched_rank, 0, idx, out_url))
+            else:
+                depth = len([seg for seg in path_lower.split("/") if seg])
+                scored.append((fallback_rank, depth, idx, out_url))
         except Exception:
             continue
 
-    scored.sort(key=lambda item: (item[0], item[1]))
-    return [item[2] for item in scored[:max_pages]]
+    scored.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [item[3] for item in scored[:max_pages]]
 
 
 def extract_internal_urls_from_markdown(
@@ -573,7 +679,7 @@ class WaterfallScraper:
                     if any(ctype.startswith(p) for p in _BINARY_CONTENT_PREFIXES):
                         return None, "", None
                     raw_bytes = await resp.content.read(MAX_HTTP_BODY_BYTES)
-                    text = raw_bytes.decode("utf-8", errors="replace") if raw_bytes else ""
+                    text = decode_html_bytes(raw_bytes, ctype) if raw_bytes else ""
                     if text and text.strip():
                         return text, "HTTP", None
         except Exception as e:
@@ -764,7 +870,7 @@ class WaterfallScraper:
         session: Optional[aiohttp.ClientSession],
         domain: str,
         scrape_subpages: bool = True,
-        max_subpages: int = 8,
+        max_subpages: int = 18,
     ) -> Tuple[str, str, str]:
         """Scrapes full domain (homepage + subpages) and also returns raw HTML."""
         self.last_html = ""
@@ -778,7 +884,7 @@ class WaterfallScraper:
         session: Optional[aiohttp.ClientSession],
         domain: str,
         scrape_subpages: bool = True,
-        max_subpages: int = 8,
+        max_subpages: int = 18,
     ) -> Tuple[str, str]:
         """
         Scrapes a domain's homepage and prioritized internal subpages using the
@@ -854,7 +960,7 @@ class WaterfallScraper:
         self,
         session: Optional[aiohttp.ClientSession],
         domain: str,
-        max_internal_pages: int = 10,
+        max_internal_pages: int = 18,
     ) -> Dict[str, Any]:
         """
         Pre-TC homepage probe:

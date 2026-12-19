@@ -276,6 +276,8 @@ function emptyAuditMetrics_() {
     completed: 0,
     tcResolved: 0,
     tcSuccess: 0,
+    tcPagesScraped: 0,
+    waterfallScraped: 0,
     sdLd: 0,
     industryPredicted: 0,
     feedPredicted: 0,
@@ -324,8 +326,9 @@ function auditFwdSheetDynamically(sheetId, tabName) {
       if (!dom) continue;
       m.total++;
 
-      // Col W (22): TC Status, Col AC (28): Raw Data
+      // Col W (22): TC Status, Col AB (27): TC Signals, Col AC (28): Raw Data
       var tcStatus = (lastCol > 22 && r[22]) ? String(r[22]).trim().toUpperCase() : '';
+      var tcSignals = (lastCol > 27 && r[27]) ? String(r[27]).trim().toUpperCase() : '';
       var rawData = (lastCol > 28 && r[28]) ? String(r[28]).trim() : '';
       var isTcSucc = (tcStatus.indexOf('SUCCESS') !== -1 || tcStatus === 'DONE' || tcStatus === 'WORKING' || (rawData !== '' && rawData.indexOf('Error') !== 0 && rawData.indexOf('FAILED') !== 0));
       var isTcTerm = Boolean(terminalTc[tcStatus]);
@@ -334,6 +337,17 @@ function auditFwdSheetDynamically(sheetId, tabName) {
         m.tcResolved++;
       } else if (isTcTerm) {
         m.tcResolved++;
+      }
+      var isWfPartial = tcSignals.indexOf('WATERFALL_PARTIAL') !== -1;
+      var isWfFull = tcSignals.indexOf('WATERFALL_') !== -1 && !isWfPartial && tcSignals.indexOf('WATERFALL_FAILED') === -1;
+      if (isWfFull || (isWfPartial && tcSignals.indexOf('WATERFALL_PARTIAL_FAILED') === -1 && tcSignals.indexOf('WATERFALL_PARTIAL_0/') === -1)) {
+        m.waterfallScraped++;
+      }
+      if (!isWfFull) {
+        var stLines = tcStatus ? tcStatus.split(/\r?\n/) : [];
+        for (var si = 0; si < stLines.length; si++) {
+          if (stLines[si].indexOf('SUCCESS') !== -1) m.tcPagesScraped++;
+        }
       }
 
       // Col AH (33): SD, Col AI (34): LD
@@ -465,6 +479,7 @@ function auditOrSheetDynamically(sheetId, tabName) {
       var isTcTerm = Boolean(terminalTc[tcStatus]);
       if (isTcSucc) {
         m.tcSuccess++;
+        m.tcPagesScraped++;
         m.tcResolved++;
       } else if (isTcTerm) {
         m.tcResolved++;
@@ -682,7 +697,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     sheet = ss.insertSheet(cfg.tabName);
   }
 
-  var TOTAL_COLS = 22;
+  var TOTAL_COLS = 24;
   // Ensure grid has at least 22 columns and enough rows before clearing/writing
   if (sheet.getMaxColumns() < TOTAL_COLS) {
     sheet.insertColumnsAfter(sheet.getMaxColumns(), TOTAL_COLS - sheet.getMaxColumns());
@@ -713,7 +728,9 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       totalNimKeys: cfg.keys.perHostNimKeys || cfg.keys.totalNimKeys,
       activeGeminiKeys: 0,
       totalGeminiKeys: cfg.keys.totalGeminiKeys,
-      activeWorkers: 0
+      activeWorkers: 0,
+      tcPagesScraped: 0,
+      waterfallScraped: 0
     };
   });
 
@@ -830,11 +847,19 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       maxActiveGeminiKeys = Math.max(maxActiveGeminiKeys, cfg.keys.totalGeminiKeys);
     }
 
+    // Accumulate per-device TC Pages & Waterfall counts (for Table 2 Cols H:I)
+    if (deviceMetrics[assignedHost]) {
+      deviceMetrics[assignedHost].tcPagesScraped += (audit.tcPagesScraped || 0);
+      deviceMetrics[assignedHost].waterfallScraped += (audit.waterfallScraped || 0);
+    }
+
     // Accumulate fleet totals
     totals.total += audit.total;
     totals.completed += audit.completed;
     totals.tcResolved += audit.tcResolved;
     totals.tcSuccess += audit.tcSuccess;
+    totals.tcPagesScraped += (audit.tcPagesScraped || 0);
+    totals.waterfallScraped += (audit.waterfallScraped || 0);
     totals.sdLd += audit.sdLd;
     totals.industryPredicted += audit.industryPredicted;
     totals.feedPredicted += audit.feedPredicted;
@@ -860,6 +885,8 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       total: tot,
       pct: pct,
       scraping: Utilities.formatString('%s / %s', audit.tcSuccess.toLocaleString(), tot.toLocaleString()),
+      tcPagesScraped: audit.tcPagesScraped || 0,
+      waterfallScraped: audit.waterfallScraped || 0,
       sdLd: Utilities.formatString('%s / %s', audit.sdLd.toLocaleString(), audit.tcSuccess.toLocaleString()),
       industryPredicted: Utilities.formatString('%s / %s', audit.industryPredicted.toLocaleString(), audit.sdLd.toLocaleString()),
       feedPredicted: Utilities.formatString('%s / %s', audit.feedPredicted.toLocaleString(), audit.sdLd.toLocaleString()),
@@ -941,7 +968,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       bg: '#EFF6FF'
     },
     {
-      rangeTitle: 'K4:V4', rangeVal: 'K5:V5',
+      rangeTitle: 'K4:X4', rangeVal: 'K5:X5',
       title: 'ACTIVE GEMINI KEYS',
       val: maxActiveGeminiKeys + ' / ' + cfg.keys.totalGeminiKeys + ' Active',
       bg: '#EFF6FF'
@@ -995,6 +1022,8 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     'Total Rows',
     'Progress %',
     'Scraping',
+    'TC Pages Scraped',
+    'Waterfall Scraper',
     'SD/LD',
     'Industry Predicted',
     'Feed Predicted',
@@ -1031,6 +1060,8 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       r.total,
       r.pct,
       r.scraping,
+      r.tcPagesScraped,
+      r.waterfallScraped,
       r.sdLd,
       r.industryPredicted,
       r.feedPredicted,
@@ -1092,6 +1123,8 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     totals.total,
     overallPct,
     Utilities.formatString('%s / %s', totals.tcSuccess.toLocaleString(), totals.total.toLocaleString()),
+    totals.tcPagesScraped,
+    totals.waterfallScraped,
     Utilities.formatString('%s / %s', totals.sdLd.toLocaleString(), totals.tcSuccess.toLocaleString()),
     Utilities.formatString('%s / %s', totals.industryPredicted.toLocaleString(), totals.sdLd.toLocaleString()),
     Utilities.formatString('%s / %s', totals.feedPredicted.toLocaleString(), totals.sdLd.toLocaleString()),
@@ -1152,13 +1185,15 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     'Workers in Phase',
     'CPU Usage',
     'RAM Usage',
+    'TC',
+    'BU',
     'Device Health State',
     'Active TC Tokens',
     'Active NIM Keys',
     'Active Gemini Keys'
   ];
 
-  sheet.getRange(t2HeaderRow, 1, 1, 11).setValues([t2LeftHeaders])
+  sheet.getRange(t2HeaderRow, 1, 1, 13).setValues([t2LeftHeaders])
     .setBackground('#334155')
     .setFontColor('#FFFFFF')
     .setFontFamily('Arial')
@@ -1166,7 +1201,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     .setFontSize(10)
     .setHorizontalAlignment('center')
     .setVerticalAlignment('middle');
-  sheet.getRange(t2HeaderRow, 12, 1, 10).merge().setValue('Network Route')
+  sheet.getRange(t2HeaderRow, 14, 1, 10).merge().setValue('Network Route')
     .setBackground('#334155')
     .setFontColor('#FFFFFF')
     .setFontFamily('Arial')
@@ -1174,7 +1209,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     .setFontSize(10)
     .setHorizontalAlignment('center')
     .setVerticalAlignment('middle');
-  sheet.getRange(t2HeaderRow, 22).setValue('Active IE')
+  sheet.getRange(t2HeaderRow, 24).setValue('Active IE')
     .setBackground('#334155')
     .setFontColor('#FFFFFF')
     .setFontFamily('Arial')
@@ -1220,19 +1255,21 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       workersStr,
       cpuVal,
       ramVal,
+      d.tcPagesScraped || 0,
+      d.waterfallScraped || 0,
       healthStr,
       tcTokensStr,
       nimKeysStr,
       gemKeysStr
     ];
 
-    sheet.getRange(rowNum, 1, 1, 11).setValues([rowValsLeft])
+    sheet.getRange(rowNum, 1, 1, 13).setValues([rowValsLeft])
       .setBackground('#FFFFFF')
       .setFontFamily('Arial')
       .setFontSize(10)
       .setHorizontalAlignment('center')
       .setVerticalAlignment('middle');
-    sheet.getRange(rowNum, 12, 1, 10).merge().setValue(d.networkRoute)
+    sheet.getRange(rowNum, 14, 1, 10).merge().setValue(d.networkRoute)
       .setBackground('#FFFFFF')
       .setFontColor('#475569')
       .setFontFamily('Arial')
@@ -1241,7 +1278,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       .setVerticalAlignment('middle');
 
     var activeIeCellVal = (dIdx === 0) ? mgrLabel : (dIdx === 1 ? ieLabel : '');
-    sheet.getRange(rowNum, 22).setValue(activeIeCellVal)
+    sheet.getRange(rowNum, 24).setValue(activeIeCellVal)
       .setBackground('#F8FAFC')
       .setFontColor('#0F172A')
       .setFontFamily('Arial')
@@ -1251,6 +1288,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       .setVerticalAlignment('middle');
 
     sheet.getRange(rowNum, 6, 1, 2).setNumberFormat('0.0%');
+    sheet.getRange(rowNum, 8, 1, 2).setNumberFormat('#,##0');
     sheet.setRowHeight(rowNum, 30);
 
     if (d.isOnline) {
@@ -1275,13 +1313,15 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     totalWorkersActive + ' Total Workers',
     avgCpu,
     avgRam,
+    totals.tcPagesScraped,
+    totals.waterfallScraped,
     fleetOverallHealth,
     maxActiveTcKeys + ' / ' + cfg.keys.totalTracxnTokens + ' Active',
     maxActiveNimKeys + ' / ' + cfg.keys.totalNimKeys + ' Active',
     maxActiveGeminiKeys + ' / ' + cfg.keys.totalGeminiKeys + ' Active'
   ];
 
-  sheet.getRange(t2TotalRow, 1, 1, 11).setValues([t2SummaryLeft])
+  sheet.getRange(t2TotalRow, 1, 1, 13).setValues([t2SummaryLeft])
     .setBackground('#0F172A')
     .setFontColor('#FFFFFF')
     .setFontFamily('Arial')
@@ -1289,7 +1329,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     .setFontSize(10)
     .setHorizontalAlignment('center')
     .setVerticalAlignment('middle');
-  sheet.getRange(t2TotalRow, 12, 1, 10).merge().setValue('Cloudflare Zero Trust Tunnel')
+  sheet.getRange(t2TotalRow, 14, 1, 10).merge().setValue('Cloudflare Zero Trust Tunnel')
     .setBackground('#0F172A')
     .setFontColor('#94A3B8')
     .setFontFamily('Arial')
@@ -1302,7 +1342,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     (rosterCounts.activeManagers + rosterCounts.activeIes) + '/' +
     (rosterCounts.totalManagers + rosterCounts.totalIes) + ' Active'
   );
-  sheet.getRange(t2TotalRow, 22).setValue(t2SummaryIe)
+  sheet.getRange(t2TotalRow, 24).setValue(t2SummaryIe)
     .setBackground('#0F172A')
     .setFontColor('#FFFFFF')
     .setFontFamily('Arial')
@@ -1312,6 +1352,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     .setVerticalAlignment('middle');
 
   sheet.getRange(t2TotalRow, 6, 1, 2).setNumberFormat('0.0%');
+  sheet.getRange(t2TotalRow, 8, 1, 2).setNumberFormat('#,##0');
   sheet.setRowHeight(t2TotalRow, 30);
 
   sheet.getRange(t2HeaderRow, 1, cfg.devices.length + 2, TOTAL_COLS)
@@ -1332,6 +1373,20 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
   }
   if (sheet.getMaxColumns() > TOTAL_COLS) {
     sheet.deleteColumns(TOTAL_COLS + 1, sheet.getMaxColumns() - TOTAL_COLS);
+  }
+
+  // Group and collapse Cols H:I ('TC Pages Scraped', 'Waterfall Scraper') idempotently
+  try {
+    var existingGrp = sheet.getColumnGroup(8, 1);
+    if (!existingGrp) {
+      sheet.getRange(1, 8, 1, 2).shiftColumnGroupDepth(1);
+      existingGrp = sheet.getColumnGroup(8, 1);
+    }
+    if (existingGrp) {
+      existingGrp.collapse();
+    }
+  } catch (grpErr) {
+    Logger.log('Column group warning (H:I): ' + grpErr);
   }
 }
 

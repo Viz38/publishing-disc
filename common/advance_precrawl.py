@@ -436,7 +436,7 @@ async def generate_job_ids_for_rows(
     rows: List[List[str]],
     concurrency: int = 25,
     save_folder: Optional[str] = None,
-    max_internal_pages: int = 10,
+    max_internal_pages: int = 18,
 ) -> List[List[str]]:
     """
     Pre-TC homepage classification + multi-page Tech Crawler job generation:
