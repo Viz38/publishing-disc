@@ -953,3 +953,132 @@ class WaterfallScraper:
             "home_html": html,
             "error_reason": "",
         }
+
+    async def scrape_urls(
+        self,
+        session: Optional[aiohttp.ClientSession],
+        urls: List[str],
+        max_concurrency: int = 4,
+    ) -> Tuple[str, str, str]:
+        """
+        Scrapes a specific list of URLs (e.g. Tech Crawler failed subpages) using the
+        progressive waterfall model. Returns (merged_sections_text, merged_html, method_summary).
+        """
+        clean_urls: List[str] = []
+        seen_urls = set()
+        for u in urls or []:
+            cu = str(u or "").strip()
+            if not cu:
+                continue
+            if not cu.startswith("http://") and not cu.startswith("https://"):
+                cu = f"https://{cu}"
+            key = cu.rstrip("/").lower()
+            if key not in seen_urls:
+                seen_urls.add(key)
+                clean_urls.append(cu)
+
+        if not clean_urls:
+            return "", "", "FAILED (0/0)"
+
+        sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+
+        async def _fetch_one(target_url: str) -> Tuple[str, str, str, str]:
+            async with sem:
+                try:
+                    html, method = await self.fetch(session, target_url)
+                except Exception as exc:
+                    logger.debug(f"Waterfall scrape_urls error for {target_url}: {exc}")
+                    return target_url, "", "", "FAILED"
+                if not html or method in ("FAILED_DNS", "Redirecting", "FAILED"):
+                    return target_url, "", "", method or "FAILED"
+                text, _ = await asyncio.to_thread(clean_html_to_text, html, target_url)
+                if not text or len(text.strip()) < 40 or is_parked_domain(html, text):
+                    return target_url, "", "", method or "EMPTY"
+                return target_url, text.strip(), html, method or "HTTP"
+
+        results = await asyncio.gather(*[_fetch_one(u) for u in clean_urls], return_exceptions=True)
+
+        sections: List[str] = []
+        html_sections: List[str] = []
+        seen_prefixes = set()
+        methods: List[str] = []
+        recovered = 0
+
+        for res in results:
+            if not isinstance(res, tuple):
+                continue
+            u, txt, raw_h, meth = res
+            if txt and len(txt) >= 40 and txt[:200] not in seen_prefixes:
+                seen_prefixes.add(txt[:200])
+                sections.append(f"--- PAGE: {u} ---\n{txt}")
+                if raw_h:
+                    html_sections.append(raw_h)
+                if meth:
+                    methods.append(meth)
+                recovered += 1
+
+        self.last_html = "\n".join(html_sections)
+        top_method = methods[0] if methods else "FAILED"
+        summary = f"{top_method} ({recovered}/{len(clean_urls)})"
+        return "\n\n".join(sections)[: self.max_chars], self.last_html, summary
+
+
+_PAGE_SECTION_RE = re.compile(r"(?=^--- PAGE:\s*[^\n]+---\s*$)", re.MULTILINE)
+
+
+def _split_page_sections(text: str) -> List[Tuple[str, str]]:
+    """Splits combined page text into (normalized_url_key, raw_block) tuples."""
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    parts = [p.strip() for p in _PAGE_SECTION_RE.split(raw) if p.strip()]
+    out: List[Tuple[str, str]] = []
+    for part in parts:
+        m = re.match(r"^--- PAGE:\s*([^\n]+?)\s*---\s*(.*)$", part, re.DOTALL)
+        if m:
+            url_key = m.group(1).strip().rstrip("/").lower()
+            body = m.group(2).strip()
+            if body:
+                out.append((url_key, f"--- PAGE: {m.group(1).strip()} ---\n{body}"))
+        else:
+            out.append(("", part))
+    return out
+
+
+def merge_page_sections(base_text: str, extra_text: str) -> str:
+    """
+    Merges TC multi-page markdown and Waterfall-recovered page sections while
+    deduplicating by normalized page URL and 200-char body prefix.
+    """
+    merged: List[str] = []
+    seen_urls = set()
+    seen_prefixes = set()
+
+    for url_key, block in _split_page_sections(base_text) + _split_page_sections(extra_text):
+        body = re.sub(r"^--- PAGE:\s*[^\n]+---\s*", "", block).strip()
+        if not body:
+            continue
+        prefix = body[:200]
+        if url_key and url_key in seen_urls:
+            continue
+        if prefix in seen_prefixes:
+            continue
+        if url_key:
+            seen_urls.add(url_key)
+        seen_prefixes.add(prefix)
+        merged.append(block)
+
+    return "\n\n".join(merged)
+
+
+def merge_html_sections(base_html: str, extra_html: str) -> str:
+    """Appends Waterfall-recovered HTML fragments to TC HTML when not already present."""
+    b = str(base_html or "").strip()
+    e = str(extra_html or "").strip()
+    if not b:
+        return e
+    if not e:
+        return b
+    if e[:200] in b:
+        return b
+    return f"{b}\n{e}"

@@ -176,6 +176,7 @@ class TechCrawlerClient:
     ) -> Dict[str, Any]:
         result = {
             "status": "",
+            "url": "",
             "final_url": "",
             "s3_html": "",
             "s3_markdown": "",
@@ -214,7 +215,15 @@ class TechCrawlerClient:
                         result["last_updated_at"] = data.get("lastUpdatedAt", "")
 
                         output = data.get("output") or {}
+                        inp = data.get("input") or {}
                         result["final_url"] = output.get("finalUrl", "")
+                        result["url"] = str(
+                            data.get("url")
+                            or (inp.get("url") if isinstance(inp, dict) else "")
+                            or output.get("url")
+                            or result["final_url"]
+                            or ""
+                        ).strip()
                         result["s3_html"] = output.get("html", "")
                         result["s3_markdown"] = output.get("markdown", "")
                         result["http_status"] = str(output.get("pageHttpStatus", "") or "")
@@ -494,16 +503,19 @@ class TechCrawlerClient:
         created_timestamp: Optional[float] = None,
         fetch_markdown: bool = True,
         fetch_html: bool = True,
+        raw_urls: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Tracks all newline-separated TC Job IDs for a domain (homepage + up to 10 internal pages).
         Fetches S3 Markdown (aggregated for SD/LD) and S3 HTML (aggregated for CDP) separately,
-        and returns newline-aligned per-job values for Cols U..AG.
+        returns newline-aligned per-job values for Cols U..AG, and records any terminal failed
+        page URLs (`failed_urls`) so callers can retry only those pages with WaterfallScraper.
         """
         job_ids = self.split_job_ids(raw_job_ids)
         if not job_ids:
             return {
                 "all_terminal": True,
+                "any_processing": False,
                 "any_success": False,
                 "status": "",
                 "job_id": "",
@@ -517,7 +529,19 @@ class TechCrawlerClient:
                 "error_reason": "",
                 "aggregated_markdown": "",
                 "aggregated_html": "",
+                "failed_urls": [],
+                "failed_count": 0,
+                "has_unknown_failed_url": False,
+                "total_jobs": 0,
             }
+
+        raw_url_lines = [u.strip() for u in str(raw_urls or "").splitlines()]
+        aligned_urls: List[str] = []
+        if len(raw_url_lines) == len(job_ids):
+            aligned_urls = raw_url_lines
+        else:
+            non_empty_urls = [u for u in raw_url_lines if u]
+            aligned_urls = [non_empty_urls[i] if i < len(non_empty_urls) else "" for i in range(len(job_ids))]
 
         sem = asyncio.Semaphore(6)
 
@@ -563,9 +587,26 @@ class TechCrawlerClient:
 
         any_processing = False
         any_success = False
+        failed_urls: List[str] = []
+        seen_failed_urls = set()
+        failed_count = 0
+        has_unknown_failed_url = False
+
+        def _record_failed_page(url_candidate: str) -> None:
+            nonlocal failed_count, has_unknown_failed_url
+            failed_count += 1
+            cand = str(url_candidate or "").strip()
+            if cand and (cand.startswith("http://") or cand.startswith("https://")):
+                norm = cand.rstrip("/").lower()
+                if norm not in seen_failed_urls:
+                    seen_failed_urls.add(norm)
+                    failed_urls.append(cand)
+            else:
+                has_unknown_failed_url = True
 
         for idx, res in enumerate(results):
             jid = job_ids[idx]
+            hint_url = aligned_urls[idx] if idx < len(aligned_urls) else ""
             if isinstance(res, Exception) or not isinstance(res, dict):
                 statuses.append("FAILED")
                 final_urls.append("")
@@ -573,31 +614,44 @@ class TechCrawlerClient:
                 s3_mds.append("")
                 http_codes.append("")
                 signals_list.append("")
-                urls_list.append("")
+                urls_list.append(hint_url)
                 err_codes.append("ERROR")
                 err_reasons.append(str(res)[:160])
+                _record_failed_page(hint_url)
                 continue
 
             st = str(res.get("status") or "").strip().upper()
             if st == "PROCESSING":
                 any_processing = True
-            if st == "SUCCESS":
-                any_success = True
             f_url = str(res.get("final_url") or "").strip()
+            res_url = str(res.get("url") or "").strip()
+            http_val = str(res.get("http_status") or "").strip()
+            md_txt = res.get("_md_text") or ""
+            is_http_err = False
+            try:
+                if http_val and int(http_val) >= 400:
+                    is_http_err = True
+            except Exception:
+                is_http_err = False
+            is_empty_md = bool(fetch_markdown and len(md_txt.strip()) < 50)
+            if st == "SUCCESS" and not is_http_err and not is_empty_md:
+                any_success = True
+            elif st != "PROCESSING":
+                _record_failed_page(hint_url or res_url or f_url)
+
             statuses.append(st or "FAILED")
             final_urls.append(f_url)
             s3_htmls.append(str(res.get("s3_html") or "").strip())
             s3_mds.append(str(res.get("s3_markdown") or "").strip())
-            http_codes.append(str(res.get("http_status") or "").strip())
+            http_codes.append(http_val)
             signals_list.append(str(res.get("signals") or "").strip())
-            urls_list.append(f_url or str(res.get("url") or "").strip())
+            urls_list.append(hint_url or f_url or res_url)
             err_codes.append(str(res.get("error_code") or "").strip())
             err_reasons.append(str(res.get("error_reason") or "").strip())
 
-            md_txt = res.get("_md_text") or ""
-            if md_txt and md_txt[:200] not in seen_md_prefix:
+            if md_txt and not is_empty_md and md_txt[:200] not in seen_md_prefix:
                 seen_md_prefix.add(md_txt[:200])
-                page_label = f_url or jid
+                page_label = f_url or hint_url or res_url or jid
                 md_sections.append(f"--- PAGE: {page_label} ---\n{md_txt}")
             h_txt = res.get("_html_text") or ""
             if h_txt:
@@ -640,4 +694,8 @@ class TechCrawlerClient:
             "tc_error_reason": joined_er,
             "aggregated_markdown": "\n\n".join(md_sections),
             "aggregated_html": "\n".join(html_sections),
+            "failed_urls": failed_urls,
+            "failed_count": failed_count,
+            "has_unknown_failed_url": has_unknown_failed_url,
+            "total_jobs": len(job_ids),
         }

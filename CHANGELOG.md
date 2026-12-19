@@ -1,6 +1,71 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-19] Standardize Daily MIS Email Spacing & Gmail-Safe Layout
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_5_emails.js` (added `emailSpacer_()`, `buildSectionLabel_()`, and `buildFourCardRow_()` using `border-collapse:collapse` + `2%` gutter cells; removed all negative margins and `border-spacing`; replaced double/inconsistent margins with uniform `16px` section spacers and `8px` CDP sub-table gap; standardized all table headers to `8px 10px`, data cells to `7px 10px`, borders to `#e2e8f0`/`#f1f5f9`, card padding to `16px 20px`; centered CTA buttons via spacer table; renamed top KPI card #2 from `Total Processed (FWD+OR)` to `Total Picked (FWD+OR)` to match `domains fetched`)
+- `Temp_Test/cxo_mis_preview.html` (regenerated UTF-8 standalone preview, `51,056` bytes)
+Reason:
+Fix missing bottom spacing beneath the Masthead and top executive KPI strip in Gmail/email clients and standardize spacing, alignment, padding, and borders across the entire email template.
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/mis_5_emails.js` (passed)
+- Node VM HTML assertions: `0` negative margins, `0` `border-spacing`, `0` mixed `#e5e7eb` borders, `11` uniform `16px` spacers, `Total Picked (FWD+OR)` and `Feed Rejection (No)` present (passed)
+- `clasp push -f` to `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC` (5 files pushed)
+
+## [2026-12-19] Add `Feed Rejection (No)` to Daily MIS Rejections Breakdown & Longlist
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (appended `'feed_rejected'` / `'Feed Rejected'` (`Col BS`) to `PROCESSING_V3_KEYS`/`PROCESSING_LONGLIST_HEADERS`; counted `r.feedRejected` outside the `isRejected`/`accepted` branch so all Feed Verification `'No'` rows are captured)
+- `Temp_Test/mis_email_clasp/mis_5_emails.js` (added `['Feed Rejection (No)', get('feed rejected')]` inside `REJECTIONS BREAKDOWN` right below `Not Publishable`)
+- `Temp_Test/cxo_mis_preview.html` (regenerated UTF-8 preview with live `4,199 (14.7%)` FWD `Feed Rejection (No)`)
+- Live Central MIS Workbook `1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0` (`Longlist (Processing)` `Col BS: Feed Rejected`, backfilled FWD `16-12: 1,752`, `17-12: 2,626`, `18-12: 4,199`)
+Reason:
+Surface exact counts of domains returning `No` in Feed Verification directly inside the Daily MIS `REJECTIONS BREAKDOWN` table and archive them daily in `Longlist (Processing)`.
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/{mis_data_sync,mis_5_emails}.js` (passed)
+- Node VM unit test verifying `feed_rejected=1` alongside `not_publishable=1` and `Feed Rejection (No)` rendering in `buildCxoMisEmailHtml_` (passed)
+- `clasp push -f` to `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC` (5 files pushed)
+- Live readback verification of `Longlist (Processing)` `Col BS`
+
+## [2026-12-19] Deduplicated Multi-Schema FWD Backfill for Central MIS Workbook
+Files changed:
+- `Temp_Test/backfill_central_mis_from_logs.py` (new reusable backfill script handling legacy `50-col`, old `36-col`, transition `61-col`, and new `64-col` `discovery_cache_*.csv` schemas)
+- `Temp_Test/cxo_mis_preview.html` (regenerated UTF-8 preview from clean live `Longlist (Processing)`)
+- Live Central MIS Workbook `1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0` (`Longlist (Processing)`, `FWD - Processing MIS` `gid=1771919855`, `FWD - MIS` `gid=106106883`)
+Reason:
+Re-backfill all 10 available FWD dates (`09-12-2026` through `18-12-2026`) strictly deduplicated by normalized domain across Sheets 1–4 using each rotated cache's true run date (`YYYY-MM-(DD-1)`), normalize legacy `MM-DD-YYYY` dates (`12-09..12-11` → `09-12..11-12`), eliminate prior cross-sheet double counting (e.g., `18-12` `IF` `23,838` → `13,118`, `Feed Accepted` `14,838` → `8,888`), preserve non-cache columns (`IE`, `OR SS`, `LLM`, `TAT`) and legacy `36-col` published counts, and recompute `FWD - Processing MIS` (`1d/7d/10d`) and `FWD - MIS`.
+Related tests:
+- `python3 Temp_Test/backfill_central_mis_from_logs.py` (completed: 10 FWD + 5 OR rows written)
+- Live readback verification of `FWD - Processing MIS` (`R1:R26`) and `FWD - MIS` (`R3:R23`)
+- Preview regeneration verification (`Temp_Test/cxo_mis_preview.html`, `Processed: 25,076 (87.9%)`, `Feed Accepted: 8,888`)
+
+## [2026-12-19] Retry Failed Multi-Page TC URLs via WaterfallScraper & Merge for SD/LD
+Files changed:
+- `common/tech_crawler.py` (`track_job_id` extracts requested URL fallback; `track_multi_jobs_and_aggregate` accepts optional newline-aligned `raw_urls` and returns `failed_urls`, `failed_count`, `has_unknown_failed_url`, `total_jobs` including HTTP >= 400 and `< 50`-char markdown pages)
+- `common/waterfall_scraper.py` (added `WaterfallScraper.scrape_urls`, `merge_page_sections`, `merge_html_sections` with normalized URL and 200-char prefix deduplication)
+- `common/pipeline_engine.py` (preserved aligned `tc_url` on on-the-fly multi-page Job ID generation; added `recover_partial_tc_failures_with_waterfall` gated on `all_terminal`, falling back to `scrape_domain` when a failed job URL is unknown, keeping original `tc_status` lines and annotating `tc_signals` with `WATERFALL_PARTIAL_<recovered>/<total>`; wired into all 4 `track_multi_jobs_and_aggregate` call sites)
+- `Temp_Test/test_tc_partial_waterfall_fallback.py` (6 TDD unit tests covering aligned failure detection, unknown-URL fallback, URL extraction, deduplicated merge, `all_terminal` gating, and signal annotation)
+Reason:
+Ensure partial Tech Crawler multi-page failures are retried with `WaterfallScraper` and merged into `aggregated_markdown` / `aggregated_html` so SD/LD generation and CDP receive all pages' data instead of silently dropping failed subpages.
+Related tests:
+- `python3 -m py_compile common/tech_crawler.py common/waterfall_scraper.py common/pipeline_engine.py` (passed)
+- `pytest -v Temp_Test/test_tc_partial_waterfall_fallback.py` (`6 passed`)
+
+## [2026-12-19] Add Daily `Processed` (Fleet Completed) Metric Across MIS, Longlist & Daily Email
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (added `FLEET_FWD_GID`/`FLEET_OR_GID`, `readFleetCompletedCounts_()` scanning forward to skip `TOTAL OR FLEET` / `TOTAL FLEET` rows, `'processed'`/`'Processed'` in `PROCESSING_V3_KEYS`/`PROCESSING_LONGLIST_HEADERS`, `isCompleted` counting, idempotent `ensureProcessedRowInProc_()` at `Row 5` inside `1. DOMAIN INTAKE & SCREENING` and `ensureProcessedRowInMis_()` at `Row 6`, shifted `Feed Accepted` to `Row 24`/`Row 15`, added `'Processed'` to `buildLiveMisSummaryMap_()`)
+- `Temp_Test/mis_email_clasp/mis_email.js` (updated MIS summary scan `r <= 23`, `llmUsageText` fallback `misVals[22]`, Processing MIS cap `60`)
+- `Temp_Test/mis_email_clasp/dashboard.html` (added `'Processed'` right after `'Domains Picked'` in `KPI_ORDER`)
+- `Temp_Test/mis_email_clasp/mis_5_emails.js` (renamed `OVERALL SUMMARY` & KPI card labels to `Domains Picked` vs `Processed` so input vs completed counts are unambiguous)
+- `Temp_Test/cxo_mis_preview.html` (regenerated UTF-8 standalone preview from live `Longlist (Processing)` & `Longlist (Processing Payload)`)
+- Live Central MIS Workbook `1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0` (added `Col BR` `Processed` in `Longlist (Processing)`, backfilled FWD `16-12: 24,496`, `17-12: 15,587`, `18-12: 24,974` from rotated discovery caches; inserted `Row 5: Processed` in `FWD - Processing MIS` (`gid=1771919855`) and `Row 6: Processed` in `FWD - MIS` (`gid=106106883`))
+Reason:
+Save live Fleet Dashboard `Completed` counts daily under the label `Processed` and expose them alongside input counts (`Domains Picked` / `Total Domains Fetched`) inside `1. DOMAIN INTAKE & SCREENING`, `FWD - MIS`, `Longlist (Processing)`, the dashboard, and the unified Daily MIS email.
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/{mis_data_sync,mis_email,mis_5_emails}.js` (passed)
+- Node VM unit test verifying `readFleetCompletedCounts_()` (`FWD: 10460/13753`, `OR: 1122/1122`), `aggregateMetricsForStream_` (`m.processed`), `buildLiveMisSummaryMap_` (`'1 (50.0%)'`), and `buildCxoMisEmailHtml_` (`Processed: 24,974 (88.7%)`, no stale `Total Completed` labels) (passed)
+- `clasp push -f` to `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC` (5 files pushed)
+- Live readback verification of `FWD - Processing MIS`, `FWD - MIS`, and `Longlist (Processing)`
+
 ## [2026-12-18] Align IE Router Escalation, Rejection, Failover & Col N 37-Col Standardization
 Files changed:
 - `common/ie_router.py` (`_open_by_key_with_failover`, `_ws_get_all_values`, `_ensure_agc`, `_load_roster_entries`, `_count_sheet_totals_from_rows`, `should_pause_ie_monitor_for_midnight_reset`, `_are_roster_rows_still_in`, `increment_ie_roster_counts`, `_normalize_manual_role_override`, `_record_needs_curation`, `_record_needs_company`, `dispatch_manual_curation_batches`, `_apply_escalations_to_managers`, `sync_ie_clear_times`, `sync_completed_ie_rows_to_main_sheet`, `dispatch_pending_ie_from_main_sheet`, `run_ie_clear_time_monitor`)
@@ -6224,3 +6289,141 @@ Temp_Test/test_credentials_env.py
 
 
 
+
+## [2026-12-19] Unified CXO Daily MIS Email & LLM Last-Month / FWD TAT Fixes
+Files changed:
+- Temp_Test/mis_email_clasp/mis_5_emails.js (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+- Temp_Test/mis_email_clasp/mis_data_sync.js (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+- Temp_Test/cxo_mis_preview.html (local preview generated)
+Reason:
+Replace the 5 separate FWD-only raw-sheet MIS emails with a single CXO-grade unified HTML email covering both FWD Engine and OR Engine (Published, Processed, Payloads, Rejections, Domain Type A/B/C, IE Assigned vs Completed & Avg TAT) plus shared Discovery LLM Costing (Last Day, 1 Week Avg/day, 1 Month Avg/day, Last Month Total & Avg/day). Fixed `readLlmUsageSummary_()` row truncation (50 -> 80) to capture `Last Month`, added `ROSTER_HISTORY_FWD_GID: 1457108387`, computed FWD Avg Processing TAT from live IE Console timestamps, and kept `sendAllMisEmails()` as a trigger-compatible alias calling `sendCxoMisEmail()`. Included `backfillFwdAssignmentHistory()` helper to idempotently backfill `IE - Assignment History - FWD`.
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/mis_5_emails.js Temp_Test/mis_email_clasp/mis_data_sync.js` (PASS)
+- Unit tests for `parseDaysFromLabel_`, `misFmtTat_`, `misFmtPct_` and preview render (`Temp_Test/cxo_mis_preview.html`, 25,061 bytes) (PASS)
+
+## [2026-12-19] Rename sendCxoMisEmail to sendEmails
+Files changed:
+- Temp_Test/mis_email_clasp/mis_5_emails.js (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+Reason:
+Renamed `sendCxoMisEmail` to `sendEmails` (and updated `sendAllMisEmails()` alias, subject prefix, masthead, and footer from `Daily CXO MIS` to `Daily MIS`).
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/mis_5_emails.js` (PASS)
+
+## [2026-12-19] Add CDP Details & Update Branding in Daily MIS Email
+Files changed:
+- Temp_Test/mis_email_clasp/mis_5_emails.js (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+- Temp_Test/cxo_mis_preview.html (local preview updated)
+Reason:
+Added CDP Details (4/4–0/4 DP distribution + individual Company Name, FY, Logo, Address/HQ, Social Media, Contact Details counts and % of accepted) for both FWD Engine and OR Engine. Updated header/footer branding to `Tracxn Discovery Team` and LLM costing label to `Process`.
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/mis_5_emails.js` (PASS)
+
+## [2026-12-19] Add Period Summary Cards, Yesterday Report Date & Clean Engine Titles
+Files changed:
+- Temp_Test/mis_email_clasp/mis_5_emails.js (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+- Temp_Test/cxo_mis_preview.html (local preview updated)
+Reason:
+Always set `reportDate` to `today - 1` (`getYesterdayDmy_()`), remove `(Sheets 1–4)` and `(Console)` from engine titles, and add dedicated `Period Summary (Last Day · Current Week · Current Month)` comparison cards inside both FWD Engine and OR Engine sections using `sumStreamWindow_()`.
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/mis_5_emails.js` (PASS)
+
+## [2026-12-19] Update Masthead to Tracxn Processing Team
+Files changed:
+- Temp_Test/mis_email_clasp/mis_5_emails.js (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+Reason:
+Replaced `Tracxn Discovery Team` and removed the `Unified Operations Snapshot · FWD Engine (1–4) & OR Engine` subtitle in the masthead (now `Tracxn Processing Team` / `Daily MIS`); updated footer to match.
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/mis_5_emails.js` (PASS)
+
+## [2026-12-19] Center-Align Counts & Declutter Daily MIS Email Layout
+Files changed:
+- Temp_Test/mis_email_clasp/mis_5_emails.js (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+- Temp_Test/cxo_mis_preview.html (local preview updated)
+Reason:
+Center-aligned all numeric/count columns across every table (Period Summary, LLM Costing, Rejections, Domain Type, CDP Coverage, Top Payloads), removed the redundant Funnel micro-bar and OR Payloads placeholder note, trimmed Period Summary to 6 core metrics, converted CDP Details into a compact 5-column DP strip + 2-column Data Point grid, and capped Top Payloads at 5 rows for cleaner visual hierarchy.
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/mis_5_emails.js` (PASS)
+
+## [2026-12-19] Add Others in Domain Type, Rename Overall Summary & Strict Report-Date FWD History
+Files changed:
+- Temp_Test/mis_email_clasp/mis_5_emails.js (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+Reason:
+Renamed `Period Summary` to `Overall Summary`, added `Others` row to `Domain Type` (`feedPred - (A+B+C)` and `totalPub - (A+B+C)`), and updated `backfillFwdAssignmentHistory()` and `sendEmails()` to target `getYesterdayDmy_()` (`18-12-2026`), showing `0 / 0` when no rows exist for that date.
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/mis_5_emails.js` (PASS)
+
+## [2026-12-19] Remove IE History Footnote & Render Live-Data Preview
+Files changed:
+- Temp_Test/mis_email_clasp/mis_5_emails.js (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+- Temp_Test/cxo_mis_preview.html (rendered from live Google Sheets data via `Temp_Test/real_mis_ctx.json`)
+Reason:
+Removed the `IE History: ...` footnote line under the Domain Type table and regenerated the local HTML preview using live `18-12-2026` data from `Longlist (Processing)`, `Longlist (Processing Payload)`, and `LLM Usage Summary`.
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/mis_5_emails.js` (PASS)
+
+## [2026-12-19] Split Daily Assignment History Logging for OR & FWD in Master_Manager.js
+Files changed:
+- Temp_Test/check_script_1MeN/Master_Manager.js (pushed to Apps Script `1MeNTtVLGSdtMCHVfFJha9CUD0mlWTJIRaKZFC2y57Q7cjcq7peOTA1NF`)
+Reason:
+Separated `runDailyResetAndHistory()` and `logDailyHistorySnapshot()` so `Col O` (OR Console) writes to `IE - Assignment History - OR` (`gid=94668863`) and `Col N` (FWD Console) writes to `IE - Assignment History - FWD` (`gid=1457108387`) instead of summing both into the single OR tab.
+Related tests:
+- `node --check Temp_Test/check_script_1MeN/Master_Manager.js` (PASS)
+
+## [2026-12-19] Wire Split OR & FWD Assignment History Tabs into Central MIS & Daily Email
+Files changed:
+- Temp_Test/mis_email_clasp/mis_data_sync.js (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+- Temp_Test/mis_email_clasp/mis_5_emails.js (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+- Temp_Test/mis_email_clasp/mis_email.js (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+Reason:
+Aligned Central MIS & Daily Email with the split `Master_Manager.js` history tabs:
+- Added `readSingleRosterHistory_()`, `readBothRosterHistories_()`, and `mergeManualStreamWithHistory_()` in `mis_data_sync.js` reading `IE - Assignment History - OR` (`gid=94668863`) and `IE - Assignment History - FWD` (`gid=1457108387`) separately (with header-based mapping and OR `14-12-2026` floor).
+- Updated `writeManualBothStreams_()` to merge prior-date history from both tabs into `Longlist (Manual Assignments)` while preserving existing `Avg TAT (min)` / `TAT Samples`, and updated `writeProcessingBothStreams_()` + `syncAllCentralMis()` to backfill prior-date `IE Domains Assigned` / `Completed` and hydrate `targetDateDmy` if live Console sheets were cleared by the midnight reset.
+- Wired `fwdProcTat` into `buildStreamOverviewSnapshot_('FWD', ...)` and removed the `OR`-only gate in `mis_email.js` so dashboard also reads FWD Processing TAT.
+- Replaced `getLatestStreamRow_` with `getStreamRowForDate_` (ignores future rows), replaced `readAssignmentHistorySummary_` with `readAssignmentHistoryMap_`, merged per-date history into `sumStreamWindow_()`, and fixed `sendEmails()` so BOTH `OR` and `FWD` pull daily/weekly/monthly IE Assigned & Completed directly from their respective history tabs (falling back to `Longlist (Processing)` only for matching dates).
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/mis_data_sync.js mis_5_emails.js mis_email.js` (PASS)
+- Unit tests for `getStreamRowForDate_`, `sumStreamWindow_`, `readSingleRosterHistory_`, OR floor vs FWD no floor, and `mergeManualStreamWithHistory_` (PASS)
+
+## [2026-12-19] Add Feed Accepted Column to OR & FWD Engine Fleet Dashboards
+Files changed:
+- status_dashboard.gs (pushed via `clasp push -f` to `11P99Kmn-Eg1m4dylSR924ekGcY0OMWcsVYiJrDo48ThEAZD4ynBsaqex`)
+Reason:
+Added `Feed Accepted` column (`Col L`) immediately after `Manual Domains` (`Col K`) in `renderFleetTab_()` (affecting both `OR Engine` `gid=2106361058` and `FWD Engine` `gid=1570465616`), displaying the existing `m.feedCheckYes` count (`hasIndustry && hasFeed && feedVer.indexOf('yes') === 0`) for domains cleared by the Feed Check prompt. Shifted `CDP Passed`..`Published` to `M..V` (`TOTAL_COLS: 21 -> 22`), updated number formats, KPI card 6 span (`K4:V4` / `K5:V5`), Table 2 `Network Route` merge (`12..21`) & `Active IE` col (`22`), and `colWidths`.
+Related tests:
+- `node --input-type=commonjs --check < status_dashboard.gs` (PASS)
+
+## [2026-12-19] Archive & Display Feed Accepted Across Central MIS, Dashboard & Daily Email
+Files changed:
+- Temp_Test/mis_email_clasp/mis_data_sync.js (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+- Temp_Test/mis_email_clasp/mis_email.js (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+- Temp_Test/mis_email_clasp/dashboard.html (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+- Temp_Test/mis_email_clasp/mis_5_emails.js (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+- Live Google Sheet `1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0` (`Longlist (Processing)` col `BQ`, `FWD - MIS` row 14, `OR - MIS` row 14, `FWD - Processing MIS` row 23, `OR - Processing MIS` row 23)
+- Temp_Test/cxo_mis_preview.html (regenerated from live sheets)
+Reason:
+Archived `Feed Accepted` (`hasIf && hasFeed && feedVerif.indexOf('yes') === 0`) in `Longlist (Processing)` (appended at end to prevent column shifts), inserted `Feed Accepted` rows idempotently into `FWD - MIS` / `OR - MIS` (row 14) and `FWD - Processing MIS` / `OR - Processing MIS` (row 23), updated `mis_email.js` & `dashboard.html` row limits and KPI order, and added `Feed Accepted` to `OVERALL SUMMARY` + `Domains Published` KPI card in `mis_5_emails.js`. Backfilled `OR` (`14-12..18-12`) from live `OR Console` (`screenBucket == 'accepted'`) and `FWD 16-12-2026` (`3,972`) from `Temp_Test/snapshot_2026_12_16.json`; left `FWD 18-12-2026` at `0` rather than mixing `19-12` live partial counts (`315`).
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/mis_data_sync.js mis_email.js mis_5_emails.js` (PASS)
+- Live sheet readback & `Temp_Test/cxo_mis_preview.html` render (PASS)
+
+## [2026-12-19] Update Daily MIS Email Footer Text
+Files changed:
+- Temp_Test/mis_email_clasp/mis_5_emails.js (pushed to Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`)
+- Temp_Test/cxo_mis_preview.html (regenerated)
+Reason:
+Replaced the footer line with `This is an automated MIS Email, Regards Vishnu Bhagirathan`.
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/mis_5_emails.js` (PASS)
+
+## [2026-12-19] Evaluate Downloaded Fleet Logs & Backfill Verified FWD Feed Accepted from Rotated Caches
+Files changed:
+- Live Google Sheet `1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0` (`Longlist (Processing)` FWD rows `16-12`, `17-12`, `18-12`; `FWD - MIS` `C14:E14`; `FWD - Processing MIS` `B23:D23`)
+- Temp_Test/cxo_mis_preview.html (regenerated from live sheets)
+Reason:
+Evaluated all 5 downloaded engine log directories (`Temp_Test/logs/*`) and discovered that `discovery_cache_YYYY-MM-DD.csv` is rotated at midnight for `YYYY-MM-(DD-1)` (verified via `updated_at`/`enginePickedTime` timestamps). Backfilled deduplicated, strict `feed_verification` (`Yes`) counts (no `output_data_if_validation` fallback):
+- `16-12-2026 FWD` (`discovery_cache_2026-12-17.csv`, all 4 sheets): `IF 4,710 -> 7,673`, `FP 4,710 -> 7,673`, `FA 3,972 -> 5,365 (69.9%)`
+- `17-12-2026 FWD` (`discovery_cache_2026-12-18.csv`, 3/4 sheets — `FWD-2` cache empty): `IF 3,322 -> 11,298`, `FP 3,322 -> 11,299`, `FA 0 -> 7,206 (63.8%)`
+- `18-12-2026 FWD` (`discovery_cache_2026-12-19.csv`, all 4 sheets): `IF 9,389 -> 23,838`, `FP 9,389 -> 23,837`, `FA 0 -> 14,838 (62.2%)`
+Related tests:
+- Verified zero real Python tracebacks/OOM across all 5 `stderr.log` tails.
+- Verified `Temp_Test/cxo_mis_preview.html` live render (`FWD day FA=14,838 (62.2%)`, `wk/mo=27,409`).

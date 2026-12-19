@@ -5475,6 +5475,72 @@ def should_fallback_to_waterfall_after_tc(
     return True
 
 
+async def recover_partial_tc_failures_with_waterfall(
+    session,
+    domain: str,
+    agg: dict,
+    waterfall_scraper=None,
+    wf_semaphore=None,
+) -> dict:
+    """
+    Retries failed Tech Crawler sibling pages with WaterfallScraper once ALL TC jobs
+    for a domain are terminal (`all_terminal=True`), merging recovered page text and HTML
+    with TC's successful pages for SD/LD generation and CDP extraction.
+    - Keeps original newline-aligned `tc_status` lines unchanged.
+    - Annotates `tc_signals` with `WATERFALL_PARTIAL_<recovered>/<failed>`.
+    - If a failed job has no known URL, falls back to `scrape_domain()` merge.
+    """
+    if not isinstance(agg, dict):
+        return agg
+    if not agg.get("all_terminal") or not agg.get("any_success"):
+        return agg
+
+    failed_urls = [u for u in (agg.get("failed_urls") or []) if str(u or "").strip()]
+    has_unknown = bool(agg.get("has_unknown_failed_url"))
+    if not failed_urls and not has_unknown:
+        return agg
+
+    from common.waterfall_scraper import merge_html_sections, merge_page_sections
+
+    wf = waterfall_scraper or WaterfallScraper()
+    sem = wf_semaphore or get_waterfall_semaphore()
+
+    wf_text = ""
+    wf_html = ""
+    note = ""
+    async with sem:
+        if failed_urls:
+            wf_text, wf_html, wf_method = await wf.scrape_urls(session, failed_urls)
+            m_cnt = wf_method.split("(")[-1].rstrip(")") if "(" in wf_method else f"0/{len(failed_urls)}"
+            note = f"WATERFALL_PARTIAL_{m_cnt}"
+        if has_unknown and not wf_text:
+            dom_text, dom_method = await wf.scrape_domain(session, domain)
+            if dom_text and len(dom_text.strip()) >= 50:
+                wf_text = dom_text
+                wf_html = getattr(wf, "last_html", "") or ""
+                note = f"WATERFALL_PARTIAL_{dom_method}"
+            elif not note:
+                note = f"WATERFALL_PARTIAL_FAILED_{dom_method}"
+
+    merged_md = merge_page_sections(agg.get("aggregated_markdown") or "", wf_text) if wf_text else (agg.get("aggregated_markdown") or "")
+    merged_html = merge_html_sections(agg.get("aggregated_html") or "", wf_html) if wf_html else (agg.get("aggregated_html") or "")
+
+    out = dict(agg)
+    out["aggregated_markdown"] = merged_md
+    out["aggregated_html"] = merged_html
+    if note:
+        existing_sig = str(out.get("tc_signals") or out.get("signals") or "").strip()
+        new_sig = f"{existing_sig}\n{note}".strip() if existing_sig else note
+        out["tc_signals"] = new_sig
+        out["signals"] = new_sig
+    if wf_text:
+        logging.info(
+            f"🌊 [Partial TC Recovery] {domain}: merged Waterfall pages ({note}) "
+            f"-> {len(merged_md)} chars total for SD/LD."
+        )
+    return out
+
+
 async def Integrated_Process_domain(
     session, domain, row, client, semaphore, rowData, SHEET_ID, 
     EXTRACTING_SHEET_NAME, cache_id_IF_Prediction, token_IF_Prediction, 
@@ -5762,11 +5828,17 @@ async def Integrated_Process_domain(
                             *(tc_client.generate_job_id(session, u_target) for u_target in urls_to_crawl),
                             return_exceptions=True,
                         )
-                        gen_jids = [j.strip() for j in raw_jids if isinstance(j, str) and j.strip()]
+                        gen_jids = []
+                        gen_urls = []
+                        for u_target, j in zip(urls_to_crawl, raw_jids):
+                            if isinstance(j, str) and j.strip():
+                                gen_jids.append(j.strip())
+                                gen_urls.append(u_target)
                         gen_ts_list = [now_gen] * len(gen_jids)
                         if gen_jids:
                             tc_job_id = "\n".join(gen_jids)
                             tc_job_gen_time = "\n".join(gen_ts_list)
+                            tc_done_url_val = "\n".join(gen_urls)
                             created_timestamp = time.time()
                             tc_status = "\n".join(["PROCESSING"] * len(gen_jids))
                             just_generated_tc = True
@@ -5776,9 +5848,13 @@ async def Integrated_Process_domain(
                     agg = await tc_client.track_multi_jobs_and_aggregate(
                         session,
                         tc_job_id,
+                        created_timestamp=created_timestamp,
                         fetch_markdown=True,
                         fetch_html=True,
+                        raw_urls=tc_done_url_val or tc_final_url,
                     )
+                    if agg.get("all_terminal") and agg.get("any_success") and (agg.get("failed_urls") or agg.get("has_unknown_failed_url")):
+                        agg = await recover_partial_tc_failures_with_waterfall(session, domain, agg)
                     if agg.get("tc_status"):
                         tc_status = agg["tc_status"]
                     if agg.get("tc_final_url"):
@@ -5824,6 +5900,7 @@ async def Integrated_Process_domain(
                     LOCAL_CACHE.save_record(domain, {
                         "tc_job_id": tc_job_id,
                         "tc_job_gen_time": tc_job_gen_time,
+                        "tc_url": tc_done_url_val,
                         "tc_status": tc_status or "PROCESSING",
                         "scraping_type": "Tech Crawler",
                         "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
@@ -6618,7 +6695,12 @@ async def reconcile_existing_tech_crawler_jobs(
                     })
                     # Track once in case it resolved instantaneously
                     try:
-                        agg = await tc_client.track_multi_jobs_and_aggregate(session, job_id, fetch_markdown=True, fetch_html=True)
+                        raw_u_poll = safe_str(row_data[COL_TC_DONE_URL]) if len(row_data) > COL_TC_DONE_URL else ""
+                        agg = await tc_client.track_multi_jobs_and_aggregate(
+                            session, job_id, fetch_markdown=True, fetch_html=True, raw_urls=raw_u_poll
+                        )
+                        if agg.get("all_terminal") and agg.get("any_success") and (agg.get("failed_urls") or agg.get("has_unknown_failed_url")):
+                            agg = await recover_partial_tc_failures_with_waterfall(session, domain, agg)
                         md = agg.get("aggregated_markdown") or ""
                         html_raw = agg.get("aggregated_html") or ""
                         if agg.get("any_success") and md:
@@ -6671,7 +6753,12 @@ async def reconcile_existing_tech_crawler_jobs(
                 is_over_3hr = age_sec >= (3 * 3600)
 
                 try:
-                    agg = await tc_client.track_multi_jobs_and_aggregate(session, job_id, fetch_markdown=True, fetch_html=True)
+                    raw_u_poll2 = safe_str(row_data[COL_TC_DONE_URL]) if len(row_data) > COL_TC_DONE_URL else ""
+                    agg = await tc_client.track_multi_jobs_and_aggregate(
+                        session, job_id, created_timestamp=c_ts, fetch_markdown=True, fetch_html=True, raw_urls=raw_u_poll2
+                    )
+                    if agg.get("all_terminal") and agg.get("any_success") and (agg.get("failed_urls") or agg.get("has_unknown_failed_url")):
+                        agg = await recover_partial_tc_failures_with_waterfall(session, domain, agg)
                     md = agg.get("aggregated_markdown") or ""
                     html_raw = agg.get("aggregated_html") or ""
 
@@ -6888,7 +6975,12 @@ async def recheck_unprocessed_tc_failed_candidates(
                 if not job_id:
                     return
                 try:
-                    agg = await tc_client.track_multi_jobs_and_aggregate(session, job_id, fetch_markdown=True, fetch_html=True)
+                    raw_u_30m = (safe_str(row_data[COL_TC_DONE_URL]) if len(row_data) > COL_TC_DONE_URL else "").strip() or str((rec_30m or {}).get("tc_url") or "").strip()
+                    agg = await tc_client.track_multi_jobs_and_aggregate(
+                        session, job_id, fetch_markdown=True, fetch_html=True, raw_urls=raw_u_30m
+                    )
+                    if agg.get("all_terminal") and agg.get("any_success") and (agg.get("failed_urls") or agg.get("has_unknown_failed_url")):
+                        agg = await recover_partial_tc_failures_with_waterfall(session, domain, agg)
                     md = agg.get("aggregated_markdown") or ""
                     html_raw = agg.get("aggregated_html") or ""
 

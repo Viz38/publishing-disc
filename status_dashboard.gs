@@ -682,8 +682,8 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     sheet = ss.insertSheet(cfg.tabName);
   }
 
-  var TOTAL_COLS = 21;
-  // Ensure grid has at least 21 columns and enough rows before clearing/writing
+  var TOTAL_COLS = 22;
+  // Ensure grid has at least 22 columns and enough rows before clearing/writing
   if (sheet.getMaxColumns() < TOTAL_COLS) {
     sheet.insertColumnsAfter(sheet.getMaxColumns(), TOTAL_COLS - sheet.getMaxColumns());
   }
@@ -864,6 +864,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       industryPredicted: Utilities.formatString('%s / %s', audit.industryPredicted.toLocaleString(), audit.sdLd.toLocaleString()),
       feedPredicted: Utilities.formatString('%s / %s', audit.feedPredicted.toLocaleString(), audit.sdLd.toLocaleString()),
       manualDomains: audit.manualDomains,
+      feedAccepted: audit.feedCheckYes,
       cdpPassed: Utilities.formatString('%s / %s', audit.cdpPassed.toLocaleString(), audit.feedCheckYes.toLocaleString()),
       companyName: audit.companyName,
       fy: audit.fy,
@@ -940,7 +941,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       bg: '#EFF6FF'
     },
     {
-      rangeTitle: 'K4:U4', rangeVal: 'K5:U5',
+      rangeTitle: 'K4:V4', rangeVal: 'K5:V5',
       title: 'ACTIVE GEMINI KEYS',
       val: maxActiveGeminiKeys + ' / ' + cfg.keys.totalGeminiKeys + ' Active',
       bg: '#EFF6FF'
@@ -998,6 +999,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     'Industry Predicted',
     'Feed Predicted',
     'Manual Domains',
+    'Feed Accepted',
     'CDP Passed',
     'Company Name',
     'FY',
@@ -1033,6 +1035,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       r.industryPredicted,
       r.feedPredicted,
       r.manualDomains,
+      r.feedAccepted,
       r.cdpPassed,
       r.companyName,
       r.fy,
@@ -1055,8 +1058,8 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
 
   sheet.getRange(dataStartRow, 4, engineRowValues.length, 2).setNumberFormat('#,##0');
   sheet.getRange(dataStartRow, 6, engineRowValues.length, 1).setNumberFormat('0.0%');
-  sheet.getRange(dataStartRow, 11, engineRowValues.length, 1).setNumberFormat('#,##0');
-  sheet.getRange(dataStartRow, 13, engineRowValues.length, 9).setNumberFormat('#,##0');
+  sheet.getRange(dataStartRow, 11, engineRowValues.length, 2).setNumberFormat('#,##0');
+  sheet.getRange(dataStartRow, 14, engineRowValues.length, 9).setNumberFormat('#,##0');
 
   for (var r = 0; r < engineRowValues.length; r++) {
     var rIdx = dataStartRow + r;
@@ -1093,6 +1096,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     Utilities.formatString('%s / %s', totals.industryPredicted.toLocaleString(), totals.sdLd.toLocaleString()),
     Utilities.formatString('%s / %s', totals.feedPredicted.toLocaleString(), totals.sdLd.toLocaleString()),
     totals.manualDomains,
+    totals.feedCheckYes,
     Utilities.formatString('%s / %s', totals.cdpPassed.toLocaleString(), totals.feedCheckYes.toLocaleString()),
     totals.companyName,
     totals.fy,
@@ -1116,8 +1120,8 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
 
   sheet.getRange(engineTotalIdx, 4, 1, 2).setNumberFormat('#,##0');
   sheet.getRange(engineTotalIdx, 6).setNumberFormat('0.0%');
-  sheet.getRange(engineTotalIdx, 11).setNumberFormat('#,##0');
-  sheet.getRange(engineTotalIdx, 13, 1, 9).setNumberFormat('#,##0');
+  sheet.getRange(engineTotalIdx, 11, 1, 2).setNumberFormat('#,##0');
+  sheet.getRange(engineTotalIdx, 14, 1, 9).setNumberFormat('#,##0');
   sheet.setRowHeight(engineTotalIdx, 30);
 
   sheet.getRange(8, 1, engineRowValues.length + 2, TOTAL_COLS)
@@ -1162,7 +1166,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     .setFontSize(10)
     .setHorizontalAlignment('center')
     .setVerticalAlignment('middle');
-  sheet.getRange(t2HeaderRow, 12, 1, 9).merge().setValue('Network Route')
+  sheet.getRange(t2HeaderRow, 12, 1, 10).merge().setValue('Network Route')
     .setBackground('#334155')
     .setFontColor('#FFFFFF')
     .setFontFamily('Arial')
@@ -1170,7 +1174,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     .setFontSize(10)
     .setHorizontalAlignment('center')
     .setVerticalAlignment('middle');
-  sheet.getRange(t2HeaderRow, 21).setValue('Active IE')
+  sheet.getRange(t2HeaderRow, 22).setValue('Active IE')
     .setBackground('#334155')
     .setFontColor('#FFFFFF')
     .setFontFamily('Arial')
@@ -1228,7 +1232,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       .setFontSize(10)
       .setHorizontalAlignment('center')
       .setVerticalAlignment('middle');
-    sheet.getRange(rowNum, 12, 1, 9).merge().setValue(d.networkRoute)
+    sheet.getRange(rowNum, 12, 1, 10).merge().setValue(d.networkRoute)
       .setBackground('#FFFFFF')
       .setFontColor('#475569')
       .setFontFamily('Arial')
@@ -1237,7 +1241,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       .setVerticalAlignment('middle');
 
     var activeIeCellVal = (dIdx === 0) ? mgrLabel : (dIdx === 1 ? ieLabel : '');
-    sheet.getRange(rowNum, 21).setValue(activeIeCellVal)
+    sheet.getRange(rowNum, 22).setValue(activeIeCellVal)
       .setBackground('#F8FAFC')
       .setFontColor('#0F172A')
       .setFontFamily('Arial')
@@ -1285,7 +1289,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     .setFontSize(10)
     .setHorizontalAlignment('center')
     .setVerticalAlignment('middle');
-  sheet.getRange(t2TotalRow, 12, 1, 9).merge().setValue('Cloudflare Zero Trust Tunnel')
+  sheet.getRange(t2TotalRow, 12, 1, 10).merge().setValue('Cloudflare Zero Trust Tunnel')
     .setBackground('#0F172A')
     .setFontColor('#94A3B8')
     .setFontFamily('Arial')
@@ -1298,7 +1302,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     (rosterCounts.activeManagers + rosterCounts.activeIes) + '/' +
     (rosterCounts.totalManagers + rosterCounts.totalIes) + ' Active'
   );
-  sheet.getRange(t2TotalRow, 21).setValue(t2SummaryIe)
+  sheet.getRange(t2TotalRow, 22).setValue(t2SummaryIe)
     .setBackground('#0F172A')
     .setFontColor('#FFFFFF')
     .setFontFamily('Arial')
@@ -1313,10 +1317,10 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
   sheet.getRange(t2HeaderRow, 1, cfg.devices.length + 2, TOTAL_COLS)
     .setBorder(true, true, true, true, true, true, '#CBD5E1', SpreadsheetApp.BorderStyle.SOLID);
 
-  // Clean 21 Column Widths
+  // Clean 22 Column Widths
   var colWidths = [
     220, 145, 130, 105, 105, 95, 125, 120, 135, 125,
-    125, 125, 120, 85, 85, 95, 95, 105, 85, 85, 125
+    125, 115, 125, 120, 85, 85, 95, 95, 105, 85, 85, 125
   ];
   for (var c = 0; c < colWidths.length; c++) {
     sheet.setColumnWidth(c + 1, colWidths[c]);
