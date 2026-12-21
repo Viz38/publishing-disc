@@ -1,6 +1,39 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-21] Fix MIS Snapshot `payload_stats` Parity, On-Demand Sheet Read & Strict API Validation
+Files changed:
+- `common/mis_snapshot_api.py` (keyed `payload_stats` by `Total` / `top_group` / `filter_group` / `filter_group||sub_filter` with all 21 fields including pending breakdown instead of raw JSON `COL_PAYLOAD`; updated `build_and_save_mis_snapshot_from_disk()` to reuse `_read_rows_for_snapshot()` and `load_cache_map()` so Google Sheet + `local_sheet.csv` are compared and the fuller source wins)
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (converted merged `payload_stats` dicts into 21-element arrays expected by `writePayloadAndProcessingPayloadMis_()`, added strict validation for all 71 `PROCESSING_V3_KEYS`, 9-element `auto_dp`, and `0 <= total_published <= processed <= fetched`, applied `readRedirectingCount_()` override in API mode, and aligned `isTcTerminal` with Python by including `irrelevant` and `not_publishable`)
+- `Temp_Test/test_mis_snapshot_api.py` (updated hierarchy/pending assertions + added `test_build_snapshot_prefers_fuller_google_sheet_over_local_csv`)
+- `Temp_Test/test_mis_integrity_v2.cjs` (added tests for 21-elem `payload_stats` conversion, invariant/schema validation failures, and `isTcTerminal` parity)
+Reason:
+Live probing across `FWD-1` and `OR-1` caught a `TypeError: s.slice is not a function` crash risk from mismatched `payload_stats` shape/keys, `POST /mis-snapshot/build` reading only a 1,250-row `local_sheet.csv` instead of the 41,462-row Google Sheet, and missing strict API invariant checks.
+Related tests:
+- `pytest -v Temp_Test/test_mis_snapshot_api.py Temp_Test/test_mis_reporter_guard.py` (`6 passed`)
+- `node Temp_Test/test_mis_integrity_v2.cjs` (`8/8 passed`)
+
+## [2026-12-21] Add Single Unified Morning Trigger (`runDailyMisSyncAndEmail`) & Morning History-Only Guard
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed to `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`: added `preferHistoryOnly` guard to `mergeManualStreamWithHistory_()` so morning runs for yesterday never mix today's live Roster counts; aborted instead of reading wiped live sheets when `isHistoricalRun && !apiSnap.ok`; added `runDailyMisSyncAndEmail()` and `installSingleDailyMisTrigger()` for daily `~08:50 AM IST`)
+- `Temp_Test/test_mis_integrity_v2.cjs` (added test for `preferHistoryOnly` guard)
+Reason:
+Allow collapsing legacy `syncAllCentralMis` + `patchDailyLlmCostToMis` + `sendEmails` triggers into ONE single morning trigger once all 5 engine APIs serve `/discovery/mis-snapshot`.
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/mis_data_sync.js` (PASS)
+- `node Temp_Test/test_mis_integrity_v2.cjs` (`6/6 passed`)
+- `clasp push -f` to `1hJh...` (5 files pushed)
+- Live endpoint probe: `FWD-1..4` all `HTTP 200`; `OR-1` returned `HTTP 502`
+
+## [2026-12-21] Auto-Clean Obsolete `MIS_SNAP_*` & Old `MIS_FINAL_*` Script Properties Daily
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed to `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`: added `cleanupOldSnapshotProperties(keepDays=7)` deleting obsolete `MIS_SNAP_*` keys other than the 4 active `V11` keys and `MIS_FINAL_*` markers older than 7 days; called automatically inside `syncAllCentralMis()`)
+Reason:
+Remove accumulated `V1`–`V10` dashboard snapshot clutter from Script Properties and keep properties clean automatically every day.
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/mis_data_sync.js` (PASS)
+- `clasp push -f` to `1hJh...` (PASS)
+
 ## [2026-12-21] Add Standardized `v1` MIS Snapshot Storage & REST API (`FWD-1..4`) + API-First Central MIS Sync
 Files changed:
 - `common/mis_snapshot_api.py` (new single-source-of-truth module defining `MIS_SCHEMA_VERSION = "v1"`, exact 71 `MIS_METRIC_KEYS` matching `PROCESSING_V3_KEYS`, `compute_fwd_mis_snapshot()`, atomic `save_mis_snapshot()` / `load_mis_snapshot()` / `list_mis_snapshot_dates()` / `build_and_save_mis_snapshot_from_disk()`, and `register_mis_snapshot_routes()` exposing `GET /discovery/mis-snapshot`, `/latest`, `/dates`, and `POST /build`)

@@ -36,13 +36,15 @@ from common.schema_constants import (
     COL_FEED_NAME,
     COL_FEED_NUM,
     COL_FEED_VERIFICATION,
+    COL_FILTER_GROUP_NAME,
+    COL_FILTER_NAME,
+    COL_FUNNEL_NAME,
     COL_FY,
     COL_IF_NAME,
     COL_IF_NUM,
     COL_LINKEDIN,
     COL_LOGO,
     COL_MANUAL_WORK,
-    COL_PAYLOAD,
     COL_PHONE,
     COL_PUBLISHED_STATUS,
     COL_SD,
@@ -116,6 +118,22 @@ def _parse_curation_bucket(raw: str) -> str:
     return "OTHER"
 
 
+def _classify_top_group(filter_group_name: str, is_or: bool = False) -> str:
+    """Matches classifyTopGroup_() in Central MIS mis_data_sync.js."""
+    if is_or:
+        return "P0 - ORs"
+    fgl = filter_group_name.strip().lower()
+    if "open request" in fgl:
+        return "P0 - ORs"
+    if "p0" in fgl or "p1  (others)" in fgl or "p1 (others)" in fgl:
+        return "P0 - Others"
+    if "mandate" in fgl:
+        return "Mandates"
+    if fgl.startswith("p1"):
+        return "P1"
+    return "Projects"
+
+
 def normalize_snapshot_date(date_str: Optional[str]) -> Tuple[str, str]:
     """Accepts YYYY-MM-DD, DD-MM-YYYY, or None (yesterday IST). Returns (iso_date, dmy_date)."""
     s = str(date_str or "").strip()
@@ -167,7 +185,8 @@ def _normalize_record(row: Sequence[Any]) -> Optional[Dict[str, Any]]:
     pub_st = _s(row, COL_PUBLISHED_STATUS).upper()
     cur_type = _parse_curation_bucket(_s(row, COL_CURATION_TYPE))
     manual_work = _s(row, COL_MANUAL_WORK)
-    payload = _s(row, COL_PAYLOAD) or "Other"
+    filter_group = _s(row, COL_FILTER_GROUP_NAME) or _s(row, COL_FUNNEL_NAME) or "Other"
+    sub_filter = _s(row, COL_FILTER_NAME)
 
     is_published = pub_st in ("PUBLISHED", "ALREADY_PUBLISHED")
     combined_err = f"{crawl_st} {scrap_st} {err_code} {err_reason}".lower()
@@ -225,7 +244,8 @@ def _normalize_record(row: Sequence[Any]) -> Optional[Dict[str, Any]]:
 
     return {
         "domain": domain,
-        "payload": payload,
+        "filter_group": filter_group,
+        "sub_filter": sub_filter,
         "bucket": bucket,
         "has_sd_ld": has_sd_ld,
         "has_if": has_if,
@@ -314,8 +334,17 @@ def compute_fwd_mis_snapshot(
                 "irrelevant": 0, "not_publishable": 0, "redirecting": 0,
                 "published": 0, "type_a": 0, "type_a1": 0, "type_a2": 0,
                 "type_b": 0, "type_c": 0, "others": 0,
+                "pending_reserved": 0, "pending_no_sd_ld": 0,
+                "pending_no_feed": 0, "pending_no_name": 0,
+                "pending_other": 0, "pending_total": 0,
             }
         return payload_stats[name]
+
+    is_or_stream = engine_name.upper() == "OR"
+    reject_buckets = (
+        "not_working", "unable_to_scrape", "parked",
+        "irrelevant", "not_publishable", "redirecting",
+    )
 
     for r in by_domain.values():
         m["fetched"] += 1
@@ -324,9 +353,13 @@ def compute_fwd_mis_snapshot(
         if r["is_completed"]:
             m["processed"] += 1
 
-        ps = _pstat(r["payload"])
-        if r["is_completed"]:
-            ps["processed"] += 1
+        fg = r["filter_group"]
+        sf = r["sub_filter"]
+        tg = _classify_top_group(fg, is_or=is_or_stream)
+        pkeys = ["Total", tg, fg]
+        if sf:
+            pkeys.append(f"{fg}||{sf}")
+        ps_list = [_pstat(k) for k in dict.fromkeys(pkeys)]
 
         if r["feed_verif"].startswith("yes") and r["has_if"] and r["has_feed"]:
             m["feed_accepted"] += 1
@@ -334,11 +367,41 @@ def compute_fwd_mis_snapshot(
             m["feed_rejected"] += 1
 
         b = r["bucket"]
-        if b in ("not_working", "unable_to_scrape", "parked", "irrelevant", "not_publishable", "redirecting"):
+        is_rejected = b in reject_buckets
+        for ps in ps_list:
+            ps["processed"] += 1
+            if is_rejected:
+                ps["rejected"] += 1
+                ps[b] += 1
+            elif r["is_published"]:
+                ps["published"] += 1
+                ct_p = r["curation_type"]
+                if ct_p == "A1":
+                    ps["type_a"] += 1
+                    ps["type_a1"] += 1
+                elif ct_p == "A2":
+                    ps["type_a"] += 1
+                    ps["type_a2"] += 1
+                elif ct_p == "B":
+                    ps["type_b"] += 1
+                elif ct_p == "C":
+                    ps["type_c"] += 1
+                else:
+                    ps["others"] += 1
+            else:
+                if not r["has_sd_ld"]:
+                    ps["pending_no_sd_ld"] += 1
+                elif not r["has_feed"]:
+                    ps["pending_no_feed"] += 1
+                elif not r["has_name"]:
+                    ps["pending_no_name"] += 1
+                else:
+                    ps["pending_other"] += 1
+                ps["pending_total"] += 1
+
+        if is_rejected:
             m["rejected"] += 1
             m[b] += 1
-            ps["rejected"] += 1
-            ps[b] += 1
             continue
 
         if b != "accepted":
@@ -414,21 +477,13 @@ def compute_fwd_mis_snapshot(
             else:
                 m["auto_published"] += 1
             m["total_published"] += 1
-            ps["published"] += 1
             ct = r["curation_type"]
             if ct in ("A1", "A2"):
                 m["pub_type_a"] += 1
-                ps["type_a"] += 1
-                if ct == "A1": ps["type_a1"] += 1
-                else: ps["type_a2"] += 1
             elif ct == "B":
                 m["pub_type_b"] += 1
-                ps["type_b"] += 1
             elif ct == "C":
                 m["pub_type_c"] += 1
-                ps["type_c"] += 1
-            else:
-                ps["others"] += 1
 
             auto_dp[0] += 1
             if hn: auto_dp[1] += 1
@@ -517,18 +572,45 @@ def build_and_save_mis_snapshot_from_disk(
     sheet_num: int = 1,
     sheet_id: str = "",
     engine_name: str = "FWD",
+    sync_gc: Any = None,
+    sheet_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Builds a snapshot on demand from local_sheet.csv (falling back to rotated discovery cache)."""
+    """
+    Builds a snapshot on demand from live Google Sheet + local_sheet.csv
+    (picking whichever has more rows, matching midnight _read_rows_for_snapshot()).
+    """
     iso_date, _ = normalize_snapshot_date(date_str)
-    from common.daily_lifecycle import load_local_sheet_rows
-    rows = load_local_sheet_rows(base_dir)
+    from common.daily_lifecycle import _read_rows_for_snapshot, is_csv_only_mode, load_cache_map
+
+    csv_only = is_csv_only_mode(base_dir)
+    if sync_gc is None and sheet_id and not csv_only:
+        try:
+            from common.advance_precrawl import get_gspread_client
+            sync_gc = get_gspread_client()
+        except Exception as ge:
+            logger.warning(f"Could not init gspread client for on-demand MIS snapshot: {ge}")
+
+    target_tab = (sheet_name or "").strip()
+    if not target_tab:
+        try:
+            from config import settings as _cfg
+            target_tab = getattr(_cfg, "CF_EXTRACTING_SHEET_NAME", "") or ""
+        except Exception:
+            target_tab = ""
+    if not target_tab:
+        target_tab = os.getenv("CF_EXTRACTING_SHEET_NAME", "") or "CF_IF_Engine_Database"
+
+    rows = _read_rows_for_snapshot(base_dir, sync_gc=sync_gc, sheet_id=sheet_id, sheet_name=target_tab)
+    cache_map = load_cache_map(base_dir=base_dir)
+    source = "google_sheet_or_local" if (sync_gc is not None and sheet_id and not csv_only) else "local_sheet_csv"
     snap = compute_fwd_mis_snapshot(
         rows=rows,
+        cache_map=cache_map,
         snapshot_date=iso_date,
         sheet_num=sheet_num,
         sheet_id=sheet_id,
         engine_name=engine_name,
-        source="local_sheet_csv",
+        source=source,
     )
     save_mis_snapshot(base_dir, snap)
     return snap
