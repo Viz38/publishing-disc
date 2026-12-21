@@ -679,16 +679,20 @@ def build_op_company_row(
     if any("bu_llm_sr_incorrectprediction" in t for t in raw_tags):
         detailed_desc = str(company.get("detailedDescription") or "").strip()
         if detailed_desc and len(detailed_desc) > 10:
-            ld_summary = (
-                detailed_desc
-                if detailed_desc.startswith("Domain URL :")
-                else f"Domain URL : {domain}\n\nCompany Description: \n{detailed_desc}"
+            from common.sr_integration import (
+                is_valid_sd_ld,
+                sanitize_sd_ld_pair,
+                strip_domain_url_prefix,
             )
-            row[COL_CRAWLING_STATUS] = "DONE"
-            row[COL_TC_JOB_ID] = ""
-            row[COL_TC_STATUS] = "SUCCESS"
-            row[COL_RAW_DATA] = "Raw Data Appended - csv only"
-            row[COL_LD] = ld_summary
+            clean_desc = strip_domain_url_prefix(detailed_desc)
+            sd_val, ld_val = sanitize_sd_ld_pair("", clean_desc)
+            if is_valid_sd_ld(sd_val, ld_val):
+                row[COL_CRAWLING_STATUS] = "DONE"
+                row[COL_TC_JOB_ID] = ""
+                row[COL_TC_STATUS] = "SUCCESS"
+                row[COL_RAW_DATA] = "Raw Data Appended - csv only"
+                row[COL_SD] = sd_val
+                row[COL_LD] = ld_val
 
     return row
 

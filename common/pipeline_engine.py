@@ -4609,6 +4609,13 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
         if is_valid_sd_ld(sr_sd, sr_ld):
             output_data_summery = sr_ld
             summary_status = "SUCCESS"
+            try:
+                from common.sr_integration import validate_sd_ld_format
+                fmt_ok, fmt_reason = validate_sd_ld_format(sr_sd, sr_ld)
+                if not fmt_ok:
+                    logging.warning(f"SD/LD format deviation for {domain}: {fmt_reason}")
+            except Exception:
+                pass
         elif sr_sd in ("NO_DATA", "PARKED_LLM"):
             output_data_summery = ""
             summary_status = "NO_CONTENT"

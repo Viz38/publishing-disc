@@ -93,7 +93,47 @@ _FALLBACK_SD_LD_PROMPT = (
 _CACHED_SD_LD_PROMPT: Optional[str] = None
 _CACHED_CONSOLIDATED_PROMPTS: Optional[Dict[str, Any]] = None
 
-INVALID_SR_VALUES = {"", "NO_DATA", "PARKED_LLM", "FAILED", "NONE", "NULL", "SUCCESS"}
+INVALID_SR_VALUES = {
+    "",
+    "NO_DATA",
+    "PARKED_LLM",
+    "FAILED",
+    "NONE",
+    "NULL",
+    "SUCCESS",
+    "N/A",
+    "CONTENT INSUFFICIENT",
+    "INSUFFICIENT CONTENT",
+    "CONTENT INSUFFICIENT FOR GENERATING SD OR LD",
+}
+
+_ABSTENTION_PHRASES = (
+    "content insufficient for generating sd or ld",
+    "content insufficient",
+    "insufficient content",
+    "insufficient information",
+    "this website is under construction",
+    "website is under construction",
+    "site is under construction",
+    "page is under construction",
+)
+
+_REFUSAL_SIGNALS = (
+    "i cannot",
+    "not available",
+    "no information",
+    "insufficient data",
+    "cannot provide",
+    "don't have access",
+    "does not contain",
+)
+
+_MAX_VALID_SD_WORDS = 20
+
+
+def _contains_abstention(text: Any) -> bool:
+    low = str(text or "").strip().lower()
+    return any(p in low for p in _ABSTENTION_PHRASES)
 
 
 def prep_summary_input(domain: str, nim_summary: str) -> str:
@@ -190,23 +230,19 @@ def extract_descriptions(text: str) -> Tuple[str, str]:
     sd = " ".join(sd.split()).rstrip(".")
     ld = " ".join(ld.split())
 
+    # Check abstentions/refusals BEFORE returning (sd, ld) so echoed lines like
+    # "SD: Content insufficient for generating SD or LD" map to NO_DATA instead of saved text.
+    if _contains_abstention(sd) or _contains_abstention(ld):
+        return "NO_DATA", "NO_DATA"
+
     if sd and ld:
         return sd, ld
 
     text_lower = text.strip().lower()
-    if "content insufficient for generating sd or ld" in text_lower[-500:]:
+    if _contains_abstention(text_lower[-500:]):
         return "NO_DATA", "NO_DATA"
 
-    refusal_signals = (
-        "i cannot",
-        "not available",
-        "no information",
-        "insufficient data",
-        "cannot provide",
-        "don't have access",
-        "does not contain",
-    )
-    if any(sig in text_lower[-300:] for sig in refusal_signals):
+    if any(sig in text_lower[-300:] for sig in _REFUSAL_SIGNALS):
         return "NO_DATA", "NO_DATA"
 
     if "parked" in text_lower[-500:] and any(
@@ -242,8 +278,8 @@ def _clean_strict_desc_text(text: Any) -> str:
 
 def is_valid_sd_ld(sd: Any, ld: Any) -> bool:
     """
-    Returns True strictly if both SD and LD are non-empty, not refusal tokens,
-    and distinct (SD is NOT a duplicate copy of the full LD).
+    Returns True strictly if both SD and LD are non-empty, not refusal/abstention tokens,
+    not run-on SDs (>20 words), and distinct (SD is NOT a duplicate copy of the full LD).
     """
     sd_s = _clean_strict_desc_text(sd).rstrip(".").strip()
     ld_s = _clean_strict_desc_text(ld).strip()
@@ -251,11 +287,58 @@ def is_valid_sd_ld(sd: Any, ld: Any) -> bool:
         return False
     if sd_s.upper() in INVALID_SR_VALUES or ld_s.upper() in INVALID_SR_VALUES:
         return False
+    if _contains_abstention(sd_s) or _contains_abstention(ld_s):
+        return False
+    if len(sd_s.split()) > _MAX_VALID_SD_WORDS:
+        return False
     if sd_s.lower() == ld_s.rstrip(".").strip().lower():
         return False
     if len(ld_s) <= len(sd_s):
         return False
     return True
+
+
+def validate_sd_ld_format(
+    sd: Any,
+    ld: Any,
+    min_sd_words: int = 10,
+    max_sd_words: int = 10,
+    min_ld_words: int = 35,
+    max_ld_words: int = 200,
+) -> Tuple[bool, str]:
+    """
+    Strictly validates an (SD, LD) pair against the official SD/LD prompt contract:
+      - Passes is_valid_sd_ld(sd, ld)
+      - SD word count within [min_sd_words, max_sd_words] (default exactly 10)
+      - SD does not end with a period
+      - LD word count within [min_ld_words, max_ld_words]
+      - LD ends with a period and starts with SD (case-insensitive)
+      - No leftover markdown emphasis/code fences or launching-soon stubs
+    Returns (is_ok, reason).
+    """
+    raw_sd = str(sd or "").strip()
+    sd_s = _clean_strict_desc_text(sd).rstrip(".").strip()
+    ld_s = _clean_strict_desc_text(ld).strip()
+    if not is_valid_sd_ld(sd_s, ld_s):
+        return False, "Invalid or empty SD/LD content"
+    if raw_sd.endswith("."):
+        return False, "SD must not end with a period"
+    sd_wc = len(sd_s.split())
+    if not (min_sd_words <= sd_wc <= max_sd_words):
+        return False, f"SD word count {sd_wc} outside [{min_sd_words}, {max_sd_words}]"
+    ld_wc = len(ld_s.split())
+    if not (min_ld_words <= ld_wc <= max_ld_words):
+        return False, f"LD word count {ld_wc} outside [{min_ld_words}, {max_ld_words}]"
+    if not ld_s.endswith("."):
+        return False, "LD must end with a period"
+    if not ld_s.lower().startswith(sd_s.lower()):
+        return False, "LD must start with exact SD text"
+    if "**" in ld_s or "```" in ld_s or "**" in sd_s or "```" in sd_s:
+        return False, "SD/LD contains disallowed markdown formatting"
+    ld_low = ld_s.lower()
+    if "launching soon" in ld_low or "coming soon" in ld_low:
+        return False, "LD contains placeholder launching/coming soon text"
+    return True, ""
 
 
 _DOMAIN_PREFIX_RE = re.compile(

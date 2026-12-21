@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-21] Fix `bu_llm_sr_incorrectprediction` Ingestion & Harden SD/LD Validation
+Files changed:
+- `common/schema_constants.py` (`build_op_company_row()` now strips `"Domain URL : ..."` prefixes from `detailedDescription`, derives both `SD` and `LD` via `sanitize_sd_ld_pair()`, and only bypasses TC when `is_valid_sd_ld(sd_val, ld_val)` holds — eliminating `LD-only` rows with blank `SD`)
+- `common/sr_integration.py` (expanded `INVALID_SR_VALUES` with `"N/A"`, `"CONTENT INSUFFICIENT"`, `"INSUFFICIENT CONTENT"`, and `"CONTENT INSUFFICIENT FOR GENERATING SD OR LD"`; added `_contains_abstention()` check BEFORE returning `(sd, ld)` in `extract_descriptions()`; hardened `is_valid_sd_ld()` against abstentions, `"under construction"`, and run-on SDs `>20` words; added `validate_sd_ld_format()` checking exact SD word count, no trailing period on SD, LD word count, trailing period on LD, SD-prefix match, disallowed markdown, and launching/coming-soon stubs)
+- `common/pipeline_engine.py` (logs a warning when a newly generated SD/LD fails `validate_sd_ld_format()` without falsely dropping valid near-target rows)
+- `Temp_Test/test_sd_ld_and_ingestion_hardening.py` (7 TDD tests covering both fixes)
+Reason:
+Eliminate future `LD-only` (`"Domain URL :"`) rows from `bu_llm_sr_incorrectprediction` ingestion (2,308 existing rows across `FWD-1`–`FWD-4`), prevent echoed `"Content insufficient..."` / `"under construction"` / run-on SD outputs from being saved as valid SD/LD, and surface SD/LD format deviations cleanly in logs.
+Related tests:
+- `python3 -m py_compile common/schema_constants.py common/sr_integration.py common/pipeline_engine.py` (PASS)
+- `pytest -v Temp_Test/test_sd_ld_and_ingestion_hardening.py Temp_Test/test_operations_sr_integration.py Temp_Test/test_sd_ld_cdp_borders.py Temp_Test/test_bulk_sync_batch.py` (`29 passed`)
+
 ## [2026-12-21] Batch `[Bulk Cache Sync]` Writes via `values.batchUpdate` (`batch_write_sheet_ranges`)
 Files changed:
 - `common/bulk_sync.py` (added `_group_chunks_into_batches()` packing contiguous row chunks by both `max_ranges_per_batch=500` and `max_chunk_bytes=8MB`; added optional `batch_write_ranges_fn` parameter to `bulk_sync_cache_to_sheet()` with circuit-breaker early stop, per-chunk fallback on batch error, and full backward compatibility when omitted)
