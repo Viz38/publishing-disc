@@ -1,6 +1,17 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-21] Batch `[Bulk Cache Sync]` Writes via `values.batchUpdate` (`batch_write_sheet_ranges`)
+Files changed:
+- `common/bulk_sync.py` (added `_group_chunks_into_batches()` packing contiguous row chunks by both `max_ranges_per_batch=500` and `max_chunk_bytes=8MB`; added optional `batch_write_ranges_fn` parameter to `bulk_sync_cache_to_sheet()` with circuit-breaker early stop, per-chunk fallback on batch error, and full backward compatibility when omitted)
+- `common/pipeline_engine.py` (wired `batch_write_ranges_fn=batch_write_sheet_ranges` and `max_ranges_per_batch=500` into the startup `bulk_sync_cache_to_sheet()` call)
+- `Temp_Test/test_bulk_sync_batch.py` (5 TDD unit tests covering range batching, byte-cap splitting, error fallback, circuit breaker stop, and legacy mode)
+Reason:
+Eliminate hour-long startup stalls where `[Bulk Cache Sync]` issued thousands of sequential 1–5 row `update()` calls (~1 API call/sec, e.g., `3,623` calls on `FWD-1`, `2,706` on `FWD-4`), packing up to 500 non-contiguous ranges per `values.batchUpdate` call (~8 calls total for 3,623 chunks).
+Related tests:
+- `python3 -m py_compile common/bulk_sync.py common/pipeline_engine.py` (PASS)
+- `pytest -v Temp_Test/test_bulk_sync_batch.py` (`5 passed`)
+
 ## [2026-12-21] Full OR-Parity Formatting, Conditional Formatting & Column Widths on All 15 FWD IE Sheets
 Files changed:
 - All 15 live FWD IE Console sheets linked in `Col N` of `IE - Assignment Schedule` (`1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU`, `gid=462483284`, rows `R2–R16`)

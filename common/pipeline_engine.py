@@ -7212,9 +7212,11 @@ async def Integrated_Extract_domains(
                 pf_data=pf_data,
                 local_cache=LOCAL_CACHE,
                 write_sheet_fn=write_sheet_data,
+                batch_write_ranges_fn=batch_write_sheet_ranges,
                 start_row_num=start_row_num,
                 max_chunk_rows=1000,
-                max_chunk_bytes=8 * 1024 * 1024
+                max_chunk_bytes=8 * 1024 * 1024,
+                max_ranges_per_batch=500,
             )
     except Exception as b_ex:
         logging.error(f"Error during startup bulk cache sync: {b_ex}")

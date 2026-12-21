@@ -49,6 +49,34 @@ def group_bulk_sync_chunks(
         
     return chunks
 
+def _group_chunks_into_batches(
+    chunks: List[List[Tuple[int, List[Any]]]],
+    max_ranges_per_batch: int = 500,
+    max_batch_bytes: int = 8 * 1024 * 1024,
+) -> List[List[List[Tuple[int, List[Any]]]]]:
+    """Packs contiguous row chunks into values.batchUpdate groups bounded by range count and payload bytes."""
+    if not chunks:
+        return []
+    batches: List[List[List[Tuple[int, List[Any]]]]] = []
+    cur_batch: List[List[Tuple[int, List[Any]]]] = []
+    cur_bytes = 0
+    for chunk in chunks:
+        c_bytes = sum(len(str(val)) for _, ws in chunk for val in ws)
+        if cur_batch and (
+            len(cur_batch) >= max_ranges_per_batch
+            or cur_bytes + c_bytes > max_batch_bytes
+        ):
+            batches.append(cur_batch)
+            cur_batch = [chunk]
+            cur_bytes = c_bytes
+        else:
+            cur_batch.append(chunk)
+            cur_bytes += c_bytes
+    if cur_batch:
+        batches.append(cur_batch)
+    return batches
+
+
 async def bulk_sync_cache_to_sheet(
     client,
     sheet_id: str,
@@ -58,13 +86,17 @@ async def bulk_sync_cache_to_sheet(
     write_sheet_fn: Any,
     start_row_num: int = 3,
     max_chunk_rows: int = 1000,
-    max_chunk_bytes: int = 8 * 1024 * 1024
+    max_chunk_bytes: int = 8 * 1024 * 1024,
+    batch_write_ranges_fn: Any = None,
+    max_ranges_per_batch: int = 500,
 ) -> int:
     """
     Scans pf_data against local_cache at startup/resume.
     Identifies all domains completed in local cache that have missing or partial data in the Google Sheet.
-    Writes them in bulk contiguous chunks of up to 500 rows (or 4 MB) in single API calls.
-    Updates pf_data in memory with the completed 57-column row so downstream checks see it immediately.
+    When batch_write_ranges_fn is provided, packs up to max_ranges_per_batch non-contiguous chunks
+    (bounded by max_chunk_bytes) into a single values.batchUpdate API call, falling back to per-chunk
+    writes only if a batch raises an exception.
+    Updates pf_data in memory with the completed 62-column row so downstream checks see it immediately.
     Returns total rows synced.
     """
     if not pf_data or not local_cache:
@@ -124,23 +156,76 @@ async def bulk_sync_cache_to_sheet(
         return 0
 
     chunks = group_bulk_sync_chunks(pending_updates, max_chunk_rows=max_chunk_rows, max_chunk_bytes=max_chunk_bytes)
-    logger.info(
-        f"🚀 [Bulk Cache Sync] Found {len(pending_updates)} cached domains needing sheet writeback! "
-        f"Flushing in {len(chunks)} bulk chunks (up to {max_chunk_rows} rows each) to Google Sheet..."
-    )
-
     synced_count = 0
-    for ci, chunk in enumerate(chunks, 1):
-        start_r = chunk[0][0]
-        end_r = chunk[-1][0]
-        chunk_rows = [x[1] for x in chunk]
-        try:
-            await write_sheet_fn(client, sheet_id, sheet_name, chunk_rows, start_r, start_col=18)
-            synced_count += len(chunk_rows)
-            logger.info(f"✨ [Bulk Cache Sync] Flushed chunk {ci}/{len(chunks)} ({len(chunk_rows)} rows: R{start_r}:BJ{end_r}) in 1 API call!")
-            await asyncio.sleep(0.5)
-        except Exception as ex:
-            logger.error(f"Error flushing bulk cache chunk {ci} (rows {start_r}-{end_r}): {ex}")
+
+    if batch_write_ranges_fn is not None:
+        batches = _group_chunks_into_batches(
+            chunks,
+            max_ranges_per_batch=max_ranges_per_batch,
+            max_batch_bytes=max_chunk_bytes,
+        )
+        logger.info(
+            f"🚀 [Bulk Cache Sync] Found {len(pending_updates)} cached domains needing sheet writeback! "
+            f"Flushing {len(chunks)} contiguous chunks in {len(batches)} values.batchUpdate calls "
+            f"(up to {max_ranges_per_batch} ranges/call)..."
+        )
+        for bi, batch in enumerate(batches, 1):
+            batch_ranges = [
+                (ch[0][0], 18, [x[1] for x in ch])
+                for ch in batch
+            ]
+            batch_row_count = sum(len(ch) for ch in batch)
+            try:
+                res = await batch_write_ranges_fn(
+                    client,
+                    sheet_id,
+                    sheet_name,
+                    batch_ranges,
+                    max_ranges_per_call=max_ranges_per_batch,
+                )
+                if res is False:
+                    logger.warning(
+                        f"⚠️ [Bulk Cache Sync] Batch {bi}/{len(batches)} skipped (circuit breaker). Stopping remaining flushes."
+                    )
+                    break
+                synced_count += batch_row_count
+                logger.info(
+                    f"✨ [Bulk Cache Sync] Flushed batch {bi}/{len(batches)} "
+                    f"({len(batch_ranges)} ranges, {batch_row_count} rows: R{batch[0][0][0]}:BJ{batch[-1][-1][0]}) in 1 API call!"
+                )
+                if bi < len(batches):
+                    await asyncio.sleep(0.5)
+            except Exception as ex:
+                logger.warning(
+                    f"Batch sync {bi}/{len(batches)} failed ({ex}). Falling back to per-chunk writes for {len(batch)} chunks..."
+                )
+                for ci, chunk in enumerate(batch, 1):
+                    start_r = chunk[0][0]
+                    end_r = chunk[-1][0]
+                    chunk_rows = [x[1] for x in chunk]
+                    try:
+                        await write_sheet_fn(client, sheet_id, sheet_name, chunk_rows, start_r, start_col=18)
+                        synced_count += len(chunk_rows)
+                        logger.info(f"✨ [Bulk Cache Sync] Fallback flushed chunk {ci}/{len(batch)} ({len(chunk_rows)} rows: R{start_r}:BJ{end_r}) in 1 API call!")
+                        await asyncio.sleep(0.5)
+                    except Exception as ch_ex:
+                        logger.error(f"Error flushing bulk cache fallback chunk {ci} (rows {start_r}-{end_r}): {ch_ex}")
+    else:
+        logger.info(
+            f"🚀 [Bulk Cache Sync] Found {len(pending_updates)} cached domains needing sheet writeback! "
+            f"Flushing in {len(chunks)} bulk chunks (up to {max_chunk_rows} rows each) to Google Sheet..."
+        )
+        for ci, chunk in enumerate(chunks, 1):
+            start_r = chunk[0][0]
+            end_r = chunk[-1][0]
+            chunk_rows = [x[1] for x in chunk]
+            try:
+                await write_sheet_fn(client, sheet_id, sheet_name, chunk_rows, start_r, start_col=18)
+                synced_count += len(chunk_rows)
+                logger.info(f"✨ [Bulk Cache Sync] Flushed chunk {ci}/{len(chunks)} ({len(chunk_rows)} rows: R{start_r}:BJ{end_r}) in 1 API call!")
+                await asyncio.sleep(0.5)
+            except Exception as ex:
+                logger.error(f"Error flushing bulk cache chunk {ci} (rows {start_r}-{end_r}): {ex}")
 
     logger.info(f"✅ [Bulk Cache Sync] Successfully synced {synced_count}/{len(pending_updates)} cached rows to Google Sheet!")
     return synced_count
