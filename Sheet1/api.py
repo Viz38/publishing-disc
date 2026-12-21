@@ -192,6 +192,40 @@ async def _tag_removal_daily_loop():
             await asyncio.sleep(60)
 
 
+async def _mis_snapshot_daily_loop():
+    """Daily 23:55 IST pre-midnight MIS snapshot writer (OR Console persists multi-day rows)."""
+    from common.tag_removal_runner import compute_seconds_until_next_ist_time
+    from common.mis_snapshot_api import build_and_save_or_mis_snapshot_live, _IST
+    last_snap_date = None
+    while True:
+        try:
+            wait_sec = compute_seconds_until_next_ist_time(23, 55)
+            logger.info(f"[MIS Snapshot Scheduler] Next 23:55 IST snapshot scheduled in {wait_sec:.0f}s.")
+            await asyncio.sleep(wait_sec)
+            today_iso = datetime.now(_IST).strftime("%Y-%m-%d")
+            if last_snap_date == today_iso:
+                await asyncio.sleep(65)
+                continue
+            last_snap_date = today_iso
+            snap = await asyncio.to_thread(
+                build_and_save_or_mis_snapshot_live,
+                BASE_DIR,
+                today_iso,
+                1,
+                settings.CF_SHEET_ID,
+                "OR",
+                "midnight_pre_clear",
+            )
+            logger.info(
+                f"✅ [MIS Snapshot Scheduler] Saved {today_iso}: "
+                f"fetched={snap['metrics']['fetched']}, processed={snap['metrics']['processed']}, "
+                f"published={snap['metrics']['total_published']}"
+            )
+        except Exception as e:
+            logger.error(f"❌ [MIS Snapshot Scheduler] Error: {e}", exc_info=True)
+            await asyncio.sleep(60)
+
+
 async def _continuous_24x7_loop():
     """24x7 continuous loop: at launch (after 5s) and every 15 minutes, append non-duplicate new domains and run pipeline if idle."""
     await asyncio.sleep(5)
@@ -217,6 +251,7 @@ async def startup_event():
     asyncio.create_task(_continuous_24x7_loop())
     asyncio.create_task(_ie_clear_time_monitor_loop())
     asyncio.create_task(_tag_removal_daily_loop())
+    asyncio.create_task(_mis_snapshot_daily_loop())
 
     # Check if previous execution died due to desktop shutdown / power cut / reboot
     should_resume, saved_state = EXEC_TRACKER.should_auto_resume()
@@ -683,6 +718,17 @@ for prefix in ["/discovery", "/sheet1"]:
     app.add_api_route(f"{prefix}/status", _get_status_response, methods=["GET"], dependencies=[Depends(verify_token)])
     app.add_api_route(f"{prefix}/logs", _get_logs_response, methods=["GET"], dependencies=[Depends(verify_token)])
     app.add_api_route(f"{prefix}/cancel", _cancel, methods=["POST"], dependencies=[Depends(verify_token)])
+
+from common.mis_snapshot_api import register_mis_snapshot_routes as _register_mis_snapshot_routes
+_register_mis_snapshot_routes(
+    app=app,
+    prefixes=["/discovery", "/sheet1"],
+    base_dir=BASE_DIR,
+    sheet_num=1,
+    sheet_id=settings.CF_SHEET_ID,
+    verify_token_dep=verify_token,
+    engine_name="OR",
+)
 
 @app.post("/discovery/start", dependencies=[Depends(verify_token)])
 @app.post("/sheet1/start", dependencies=[Depends(verify_token)])

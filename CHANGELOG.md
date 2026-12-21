@@ -1,6 +1,22 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-21] Standardized v1 Daily MIS Snapshot Storage & REST API in OR-Engine
+Files changed:
+- `common/mis_snapshot_api.py` (new)
+- `Sheet1/api.py`
+- `Temp_Test/test_or_mis_snapshot_api.py` (local test; gitignored under `Temp_Test/`)
+Reason:
+1. Added `common/mis_snapshot_api.py` implementing the exact `v1` Daily MIS Snapshot contract (71 canonical metric keys matching `Discovery-Engine` `39248fd` and Central MIS `PROCESSING_V3_KEYS`, 9-element `auto_dp`, `payload_stats`, and strict invariant `0 <= total_published <= processed <= fetched`).
+2. Reads OR Console (`SHEET1_ID` / `CF_EXTRACTING_SHEET_NAME`) and IE Roster/OR IE Sheets (`IE_ROSTER_SHEET_ID`) strictly from `.env` (zero hardcoded spreadsheet IDs or secrets), filters multi-day rows strictly by `rowDate == targetDate` from `Cols E..H`, handles OR `Col I`/`Col J` status/type labels, deduplicates keeping highest progress, and computes `avg_proc_tat_min`, `avg_ticket_tat_min`, `ie_assigned`, and `ie_completed`.
+3. Persists snapshots atomically (`*.tmp` -> `os.replace`) to `Sheet1/Logs/mis_snapshot_YYYY-MM-DD.json` and `Sheet1/Logs/mis_snapshot_latest.json`.
+4. Wired `/discovery/mis-snapshot*` and `/sheet1/mis-snapshot*` (`GET`, `/latest`, `/dates`, `POST /build`) with existing Bearer auth (`Depends(verify_token)`) plus a daily `23:55 IST` `_mis_snapshot_daily_loop()` in `Sheet1/api.py` with zero other architectural changes.
+Related tests:
+- `python3 -m py_compile common/mis_snapshot_api.py Sheet1/api.py Temp_Test/test_or_mis_snapshot_api.py` (PASS)
+- `python3 -m unittest Temp_Test/test_or_mis_snapshot_api.py -v` (2/2 PASS)
+- `python3 -m unittest Temp_Test/test_env_only_sheet_refs.py -v` (7/8 PASS; `test_no_hardcoded_sheet_ids_in_code_or_shell` PASS; pre-existing duplicate sheet ID in local `.env` under `EXTRA_DOMAINS_SHEET_ID` and `SECONDARY_TICKET_SHEET_ID` left untouched)
+- Live snapshot build for `2026-12-21` (`raw=278`, `fetched=278`, `processed=268`, `published=180`, `keys=71`, invariant PASS)
+
 ## [2026-12-21] Allow Col Q = 'Open' in Extra Domains Ticket Eligibility
 Files changed:
 - `common/tracxn_domain_ingestor.py`
