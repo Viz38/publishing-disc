@@ -342,8 +342,8 @@ async def _load_roster_entries(
             "sheet_id": sheet_id,
             "manager_email": manager_email,
             "is_manager": is_mgr,
-            "assigned_count": _to_int_safe(row[11] if len(row) > 11 else 0),
-            "completed_count": _to_int_safe(row[12] if len(row) > 12 else 0),
+            "assigned_count": _to_int_safe(row[18] if len(row) > 18 else 0),
+            "completed_count": _to_int_safe(row[19] if len(row) > 19 else 0),
         })
     return sh, ws, entries
 
@@ -454,7 +454,7 @@ async def increment_ie_roster_counts(
     roster_sheet_id: str = IE_ROSTER_SHEET_ID,
     absolute_counts_by_row: Optional[Dict[int, Tuple[int, int]]] = None,
 ) -> None:
-    """Update Col L (#Domains - Assigned) and Col M (#Domains - Completed) on Roster."""
+    """Update Col S (FWD - Assigned) and Col T (FWD - Completed) on Roster (never touches OR Col L/M)."""
     completed_delta_by_row = completed_delta_by_row or {}
     absolute_counts_by_row = absolute_counts_by_row or {}
     target_rows = (
@@ -477,11 +477,11 @@ async def increment_ie_roster_counts(
             new_assigned, new_completed = absolute_counts_by_row[r_num]
         else:
             row = all_rows[r_num - 1] if r_num - 1 < len(all_rows) else []
-            cur_assigned = _to_int_safe(row[11] if len(row) > 11 else 0)
-            cur_completed = _to_int_safe(row[12] if len(row) > 12 else 0)
+            cur_assigned = _to_int_safe(row[18] if len(row) > 18 else 0)
+            cur_completed = _to_int_safe(row[19] if len(row) > 19 else 0)
             new_assigned = cur_assigned + assigned_delta_by_row.get(r_num, 0)
             new_completed = cur_completed + completed_delta_by_row.get(r_num, 0)
-        updates.append({"range": f"L{r_num}:M{r_num}", "values": [[int(new_assigned), int(new_completed)]]})
+        updates.append({"range": f"S{r_num}:T{r_num}", "values": [[int(new_assigned), int(new_completed)]]})
 
     if updates:
         await ws.batch_update(updates, value_input_option="USER_ENTERED")

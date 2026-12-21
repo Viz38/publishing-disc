@@ -1,6 +1,51 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-21] Correct `IE - Assignment History - OR` (19–20 Dec) & Backfill `IE - Assignment History - FWD` (18 Dec)
+Files changed:
+- Live `IE - Assignment History - OR` (`1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU`, `gid=94668863`): populated missing `#Domains - Assigned` (`Col O`) for `19-12-2026` (`premlata.kumari`: `8`, `sangeeta.koli`: `34`) and `20-12-2026` (`divya.pk`: `6`, `aman.srivastava`: `12`) from `Longlist (Manual Assignments)`; left `completed` honestly at `0` where post-reset exact values are unavailable.
+- Live `IE - Assignment History - FWD` (`1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU`, `gid=1457108387`): backfilled `15` rows for `18-12-2026` from `Longlist (Manual Assignments)` (`sangeeta.koli`: `31` assigned / `25` completed + all field sums; `aman.srivastava`: `7` assigned / `0` completed), preserving exact sums on paired columns (`SD/LD`, `Social Media`, `Contact`) without fabricating sub-splits.
+Reason:
+Reconcile both split Assignment History tabs against verified `Longlist (Manual Assignments)` data without inventing missing counts or altering `14-12`–`18-12` OR field counts.
+Related tests:
+- Live readback verification of `IE - Assignment History - OR` (`19-12` & `20-12`) and `IE - Assignment History - FWD` (`18-12`)
+
+## [2026-12-21] Update Central MIS Sync to Read Split Roster `L:M` (OR) & `S:T` (FWD) + Fix `m.completed` Bug
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (expanded `readManualRosterMetrics_()` read from 15 cols `A..O` to 20 cols `A..T`; read OR counts from `Col L:M` and FWD counts from `Col S:T` with strict per-stream fallback when a console scan returns `0/0`; fixed `scanIeConsole()` incrementing `m.processed++` instead of `m.completed++`, which had caused live `Domains Completed` to stay `0` across both `OR - Manual Assignments MIS` and `FWD - Manual Assignments MIS`)
+- Live Roster Sheet `1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU` (`IE - Assignment Schedule`, `gid=462483284`): backfilled all 15 IE rows across `Col L:M` (OR: `73 / 66`) and `Col S:T` (FWD: `28 / 0`)
+- Live Central MIS Workbook `1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0`: updated `FWD - Manual Assignments MIS` (`D4:E18`, `28 / 0`) and `OR - Manual Assignments MIS` (`D4:E18`, `73 / 66`)
+Reason:
+Ensure Central MIS (`syncAllCentralMis`, `FWD/OR - Manual Assignments MIS`, `Longlist (Processing)`) references the separated OR (`Col L:M`) and FWD (`Col S:T`) Roster columns and accurately records `Domains Completed`.
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/{mis_data_sync,daily_mis_email,dashboard_api}.js` (passed)
+- Node VM unit test verifying `m.completed` increment, live console precedence, and strict per-stream fallback to `Col S:T` (FWD) vs `Col L:M` (OR) with zero cross-stream leakage (passed)
+- `clasp push -f` to `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC` (5 files pushed)
+- Live readback of `FWD - Manual Assignments MIS` and `OR - Manual Assignments MIS`
+
+## [2026-12-21] Update Central MIS Sync to Read Split Roster `L:M` (OR) & `S:T` (FWD) + Fix `m.completed` Bug
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (expanded `readManualRosterMetrics_()` read from 15 cols `A..O` to 20 cols `A..T`; read OR counts from `Col L:M` and FWD counts from `Col S:T` with strict per-stream fallback when a console scan returns `0/0`; fixed `scanIeConsole()` incrementing `m.processed++` instead of `m.completed++`, which had caused live `Domains Completed` to stay `0` across both `OR - Manual Assignments MIS` and `FWD - Manual Assignments MIS`)
+- Live Roster Sheet `1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU` (`IE - Assignment Schedule`, `gid=462483284`): backfilled all 15 IE rows across `Col L:M` (OR: `73 / 66`) and `Col S:T` (FWD: `28 / 0`)
+- Live Central MIS Workbook `1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0`: updated `FWD - Manual Assignments MIS` (`D4:E18`, `28 / 0`) and `OR - Manual Assignments MIS` (`D4:E18`, `73 / 66`)
+Reason:
+Ensure Central MIS (`syncAllCentralMis`, `FWD/OR - Manual Assignments MIS`, `Longlist (Processing)`) references the separated OR (`Col L:M`) and FWD (`Col S:T`) Roster columns and accurately records `Domains Completed`.
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/{mis_data_sync,daily_mis_email,dashboard_api}.js` (passed)
+- Node VM unit test verifying `m.completed` increment, live console precedence, and strict per-stream fallback to `Col S:T` (FWD) vs `Col L:M` (OR) with zero cross-stream leakage (passed)
+- `clasp push -f` to `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC` (5 files pushed)
+- Live readback of `FWD - Manual Assignments MIS` and `OR - Manual Assignments MIS`
+
+## [2026-12-21] Separate FWD (`Col S:T`) and OR (`Col L:M`) Roster Counts in `ie_router.py` & `Master_Manager.js`
+Files changed:
+- `common/ie_router.py` (`_load_roster_entries` reads `row[18]`/`row[19]` (`Col S`/`Col T`); `increment_ie_roster_counts` reads/writes `S{r}:T{r}` instead of `L{r}:M{r}` so FWD never overwrites OR counts)
+- `Temp_Test/check_script_1MeN/Master_Manager.js` (added `MM_R_COL_FWD_ASSIGNED = 19` / `MM_R_COL_FWD_COMPLETED = 20`; `mmLoadRosterEntries_` loads `fwdAssignedCount`/`fwdCompletedCount` from `Col S:T`; `IE - Assignment History - OR` logs `Col L:M` and `IE - Assignment History - FWD` logs `Col S:T`; midnight reset clears both `Col L:M` and `Col S:T`)
+Reason:
+Track OR (`Col L:M`) and FWD (`Col S:T`) assigned/completed IE counts separately on `IE - Assignment Schedule` (`gid=462483284`) and in both Assignment History tabs / MIS reports.
+Related tests:
+- `python3 -m py_compile common/ie_router.py && pytest -v Temp_Test/test_ie_router_or_alignment.py` (`8 passed`)
+- `node --check Temp_Test/check_script_1MeN/Master_Manager.js && clasp push -f` (3 files pushed)
+
 ## [2026-12-19] Harden Global Encoding, Query-String Page Dedup & Post-TC Subpage Follow-Up
 Files changed:
 - `common/waterfall_scraper.py` (added `decode_html_bytes()` honoring `Content-Type` header and `<meta charset>` for `Shift_JIS`/`EUC-JP`/`GBK`/`Big5`/`Windows-1252`/UTF-8; added `_canonical_path_query_key()` keeping distinct query-string pages while stripping tracking params `utm_*`/`fbclid`/`gclid`/`msclkid`/`yclid`/`_ga`/`ref`; matched priority keywords across both path and query)
