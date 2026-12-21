@@ -1,0 +1,613 @@
+"""
+Standardized Daily MIS Snapshot Storage & REST API Module.
+
+Shared contract for BOTH FWD Engine (Sheets 1-4) and OR Engine (Console):
+  - Persists an immutable JSON snapshot (`Logs/mis_snapshot_YYYY-MM-DD.json`) right before
+    midnight clearing (`00:00 IST`) so Central MIS never has to scrape 90k+ rows from Google Sheets.
+  - Exposes standardized FastAPI endpoints:
+      GET  {prefix}/mis-snapshot?date=YYYY-MM-DD   (accepts YYYY-MM-DD or DD-MM-YYYY; defaults to yesterday IST)
+      GET  {prefix}/mis-snapshot/latest
+      GET  {prefix}/mis-snapshot/dates
+      POST {prefix}/mis-snapshot/build?date=YYYY-MM-DD
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import json
+import logging
+import os
+import re
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from fastapi import Depends, HTTPException
+from fastapi.responses import JSONResponse
+
+from common.schema_constants import (
+    COL_ADDRESS,
+    COL_COMPANY_NAME,
+    COL_CRAWLING_STATUS,
+    COL_CURATION_TYPE,
+    COL_DOMAIN,
+    COL_EMAIL,
+    COL_ERROR_CODE,
+    COL_ERROR_REASON,
+    COL_FEED_NAME,
+    COL_FEED_NUM,
+    COL_FEED_VERIFICATION,
+    COL_FY,
+    COL_IF_NAME,
+    COL_IF_NUM,
+    COL_LINKEDIN,
+    COL_LOGO,
+    COL_MANUAL_WORK,
+    COL_PAYLOAD,
+    COL_PHONE,
+    COL_PUBLISHED_STATUS,
+    COL_SD,
+    COL_SOCIAL_MEDIA,
+    COL_TC_SIGNALS,
+    COL_TC_STATUS,
+    COL_WRITE_API_PF_STATUS,
+    COL_WRITE_API_STATUS,
+    TOTAL_SCHEMA_COLUMNS,
+)
+
+logger = logging.getLogger("MisSnapshotAPI")
+
+MIS_SCHEMA_VERSION = "v1"
+_IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+
+# Exact 71 canonical keys matching PROCESSING_V3_KEYS in Central MIS mis_data_sync.js
+MIS_METRIC_KEYS: Tuple[str, ...] = (
+    "fetched", "rejected", "not_working", "unable_to_scrape", "parked",
+    "irrelevant", "not_publishable", "redirecting", "accepted",
+    "sd_ld_gen", "sd_ld_fail", "if_pred", "if_fail", "feed_pred",
+    "feed_type_a", "feed_type_b", "feed_type_c", "feed_fail",
+    "dp_4", "dp_4_nfhl",
+    "dp_3", "dp_3_nfh", "dp_3_nfl", "dp_3_nhl", "dp_3_fhl",
+    "dp_2", "dp_2_nf", "dp_2_nh", "dp_2_nl", "dp_2_fh", "dp_2_fl", "dp_2_hl",
+    "dp_1", "dp_1_n", "dp_1_f", "dp_1_h", "dp_1_l",
+    "dp_0",
+    "opt_any_unique", "opt_linkedin", "opt_facebook", "opt_twitter", "opt_email", "opt_phone",
+    "auto_published", "sent_to_manual", "pub_after_manual", "not_published", "total_published",
+    "pub_type_a", "pub_type_b", "pub_type_c",
+    "company_name_found", "fy_found", "logo_found", "address_found", "social_found", "contact_found",
+    "ie_assigned", "ie_completed", "or_ss_done", "llm_cost_inr",
+    "avg_ticket_tat_min", "ticket_tat_samples",
+    "avg_proc_tat_min", "proc_tat_samples",
+    "feed_accepted",
+    "processed",
+    "feed_rejected",
+    "tc_pages_scraped",
+    "waterfall_scraped",
+)
+
+_SKIP_CDP = {"", "-", "NOT FOUND", "MISMATCH", "NO_DATA", "PARKED_LLM", "N/A", "NONE", "NULL"}
+_DONE_MOVES = {
+    "DONE", "TRUE", "YES", "MOVED", "MOVED_OUT", "SNOOZED",
+    "MARKED_IRRELEVANT", "MARKED_FOR_LATER", "ESCALATED", "SKIPPED_UNASSIGNABLE",
+}
+
+
+def _s(row: Sequence[Any], idx: int) -> str:
+    if idx < 0 or idx >= len(row) or row[idx] is None:
+        return ""
+    return str(row[idx]).strip()
+
+
+def _valid_cdp(val: str) -> bool:
+    return val.strip().upper() not in _SKIP_CDP
+
+
+def _parse_curation_bucket(raw: str) -> str:
+    up = raw.strip().upper()
+    if "A1" in up:
+        return "A1"
+    if "A2" in up:
+        return "A2"
+    if up in ("A", "TYPE A") or up.startswith("TYPE A"):
+        return "A1"
+    if up in ("B", "TYPE B") or "TYPE B" in up:
+        return "B"
+    if up in ("C", "TYPE C") or "TYPE C" in up:
+        return "C"
+    return "OTHER"
+
+
+def normalize_snapshot_date(date_str: Optional[str]) -> Tuple[str, str]:
+    """Accepts YYYY-MM-DD, DD-MM-YYYY, or None (yesterday IST). Returns (iso_date, dmy_date)."""
+    s = str(date_str or "").strip()
+    if not s:
+        dt = (datetime.datetime.now(_IST) - datetime.timedelta(days=1)).date()
+        return dt.strftime("%Y-%m-%d"), dt.strftime("%d-%m-%Y")
+    m_iso = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", s)
+    if m_iso:
+        dt = datetime.date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+        return dt.strftime("%Y-%m-%d"), dt.strftime("%d-%m-%Y")
+    m_dmy = re.match(r"^(\d{1,2})-(\d{1,2})-(\d{4})$", s)
+    if m_dmy:
+        dt = datetime.date(int(m_dmy.group(3)), int(m_dmy.group(2)), int(m_dmy.group(1)))
+        return dt.strftime("%Y-%m-%d"), dt.strftime("%d-%m-%Y")
+    raise ValueError(f"Unsupported date format: {date_str!r} (use YYYY-MM-DD or DD-MM-YYYY)")
+
+
+def _normalize_record(row: Sequence[Any]) -> Optional[Dict[str, Any]]:
+    domain = _s(row, COL_DOMAIN).lower()
+    if not domain or domain in ("domain", "url"):
+        return None
+
+    crawl_st = _s(row, COL_CRAWLING_STATUS).upper()
+    tc_raw = _s(row, COL_TC_STATUS)
+    tc_lines = [ln.strip().upper() for ln in tc_raw.splitlines() if ln.strip()]
+    scrap_st = tc_lines[0] if tc_lines else ""
+    tc_pages_ok = sum(1 for ln in tc_lines if "SUCCESS" in ln)
+    tc_sig = _s(row, COL_TC_SIGNALS).upper()
+    err_code = _s(row, COL_ERROR_CODE)
+    err_reason = _s(row, COL_ERROR_REASON)
+    sd = _s(row, COL_SD)
+    if_num = _s(row, COL_IF_NUM).upper()
+    if_name = _s(row, COL_IF_NAME)
+    feed_num = _s(row, COL_FEED_NUM)
+    feed_name = _s(row, COL_FEED_NAME)
+    feed_verif = _s(row, COL_FEED_VERIFICATION).lower()
+    cf_st = _s(row, COL_WRITE_API_STATUS).upper()
+    pf_st = _s(row, COL_WRITE_API_PF_STATUS).upper()
+
+    comp_name = _s(row, COL_COMPANY_NAME) if _valid_cdp(_s(row, COL_COMPANY_NAME)) else ""
+    fy = _s(row, COL_FY) if _valid_cdp(_s(row, COL_FY)) else ""
+    logo = _s(row, COL_LOGO) if _valid_cdp(_s(row, COL_LOGO)) else ""
+    address = _s(row, COL_ADDRESS) if _valid_cdp(_s(row, COL_ADDRESS)) else ""
+    li_raw = _s(row, COL_LINKEDIN) if _valid_cdp(_s(row, COL_LINKEDIN)) else ""
+    sm_raw = _s(row, COL_SOCIAL_MEDIA) if _valid_cdp(_s(row, COL_SOCIAL_MEDIA)) else ""
+    email_raw = _s(row, COL_EMAIL) if _valid_cdp(_s(row, COL_EMAIL)) else ""
+    phone_raw = _s(row, COL_PHONE) if _valid_cdp(_s(row, COL_PHONE)) else ""
+
+    pub_st = _s(row, COL_PUBLISHED_STATUS).upper()
+    cur_type = _parse_curation_bucket(_s(row, COL_CURATION_TYPE))
+    manual_work = _s(row, COL_MANUAL_WORK)
+    payload = _s(row, COL_PAYLOAD) or "Other"
+
+    is_published = pub_st in ("PUBLISHED", "ALREADY_PUBLISHED")
+    combined_err = f"{crawl_st} {scrap_st} {err_code} {err_reason}".lower()
+    if is_published:
+        bucket = "accepted"
+    elif crawl_st == "REDIRECTION" or "redirect" in combined_err:
+        bucket = "redirecting"
+    elif crawl_st == "PARKED" or "parked" in combined_err:
+        bucket = "parked"
+    elif crawl_st == "NOT WORKING" or any(k in combined_err for k in ("not working", "nxdomain", "dns")):
+        bucket = "not_working"
+    elif scrap_st in ("FAILED", "FAILED_SCRAPE"):
+        bucket = "unable_to_scrape"
+    elif if_num == "22" or "IRRELEVANT" in if_num or "irrelevant" in if_name.lower():
+        bucket = "irrelevant"
+    elif pub_st == "REJECTED" or feed_verif.startswith("no") or if_num == "23" or "ESCALATED" in if_num:
+        bucket = "not_publishable"
+    elif "SUCCESS" not in scrap_st and not sd and not comp_name:
+        bucket = "pending"
+    else:
+        bucket = "accepted"
+
+    has_sd_ld = bool(sd and sd.upper() != "NO_DATA")
+    has_if = bool(
+        (if_num or if_name)
+        and if_num not in ("22", "23")
+        and "IRRELEVANT" not in if_num
+        and "ESCALATED" not in if_num
+        and "IRRELEVANT" not in if_name.upper()
+        and "ESCALATED" not in if_name.upper()
+    )
+    has_feed = bool(feed_num or feed_name)
+    is_sent_to_manual = bool(manual_work and manual_work.lower() not in ("done", "no", "-"))
+    is_manual_done = bool(manual_work and manual_work.lower() == "done")
+    is_tc_term = bucket in ("not_working", "unable_to_scrape", "parked", "redirecting", "irrelevant", "not_publishable")
+    is_completed = bool(
+        is_published
+        or pub_st == "REJECTED"
+        or is_sent_to_manual
+        or is_manual_done
+        or is_tc_term
+        or (cf_st in _DONE_MOVES and (pf_st in _DONE_MOVES or cf_st != "DONE"))
+    )
+
+    sm_low = f"{li_raw} {sm_raw}".lower()
+    has_li = bool(li_raw or "linkedin.com" in sm_low)
+    has_fb = "facebook.com" in sm_low or "fb.com" in sm_low
+    has_tw = "twitter.com" in sm_low or "x.com" in sm_low
+    has_other_sm = has_fb or has_tw or "instagram.com" in sm_low or "youtube.com" in sm_low
+    has_email = "@" in email_raw
+    has_phone = any(ch.isdigit() for ch in phone_raw)
+
+    is_wf_partial = "WATERFALL_PARTIAL" in tc_sig
+    is_wf_full = "WATERFALL_" in tc_sig and not is_wf_partial and "WATERFALL_FAILED" not in tc_sig
+
+    return {
+        "domain": domain,
+        "payload": payload,
+        "bucket": bucket,
+        "has_sd_ld": has_sd_ld,
+        "has_if": has_if,
+        "has_feed": has_feed,
+        "feed_verif": feed_verif,
+        "cf_done": cf_st == "DONE",
+        "pf_done": pf_st == "DONE",
+        "has_name": bool(comp_name),
+        "has_fy": bool(fy),
+        "has_logo": bool(logo),
+        "has_hq": bool(address),
+        "has_li": has_li,
+        "has_fb": has_fb,
+        "has_tw": has_tw,
+        "has_other_sm": has_other_sm,
+        "has_email": has_email,
+        "has_phone": has_phone,
+        "is_published": is_published,
+        "is_sent_to_manual": is_sent_to_manual,
+        "is_manual_done": is_manual_done,
+        "is_completed": is_completed,
+        "curation_type": cur_type,
+        "tc_pages_ok": tc_pages_ok,
+        "wf_hit": 1 if (is_wf_partial or is_wf_full) else 0,
+    }
+
+
+def _progress_score(rec: Dict[str, Any]) -> int:
+    sc = 0
+    if rec["is_published"]:
+        sc += 1000
+    if rec["pf_done"]:
+        sc += 200
+    if rec["cf_done"]:
+        sc += 100
+    if rec["has_feed"]:
+        sc += 50
+    if rec["has_if"]:
+        sc += 30
+    if rec["has_sd_ld"]:
+        sc += 20
+    if rec["has_name"]:
+        sc += 10
+    if rec["bucket"] == "accepted":
+        sc += 5
+    elif rec["bucket"] != "pending":
+        sc += 2
+    return sc
+
+
+def compute_fwd_mis_snapshot(
+    rows: Sequence[Sequence[Any]],
+    cache_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    snapshot_date: Optional[str] = None,
+    sheet_num: int = 1,
+    sheet_id: str = "",
+    engine_name: str = "FWD",
+    raw_row_count: Optional[int] = None,
+    source: str = "engine_memory",
+) -> Dict[str, Any]:
+    """Computes the canonical v1 MIS JSON snapshot from 62-col FWD rows (deduped by domain)."""
+    iso_date, dmy_date = normalize_snapshot_date(snapshot_date)
+    by_domain: Dict[str, Dict[str, Any]] = {}
+    raw_cnt = 0
+
+    for row in rows or []:
+        if not row:
+            continue
+        raw_cnt += 1
+        rec = _normalize_record(row)
+        if not rec:
+            continue
+        prev = by_domain.get(rec["domain"])
+        if prev is None or _progress_score(rec) > _progress_score(prev):
+            by_domain[rec["domain"]] = rec
+
+    m: Dict[str, Any] = {k: 0 for k in MIS_METRIC_KEYS}
+    auto_dp = [0] * 9
+    payload_stats: Dict[str, Dict[str, int]] = {}
+
+    def _pstat(name: str) -> Dict[str, int]:
+        if name not in payload_stats:
+            payload_stats[name] = {
+                "processed": 0, "rejected": 0,
+                "not_working": 0, "unable_to_scrape": 0, "parked": 0,
+                "irrelevant": 0, "not_publishable": 0, "redirecting": 0,
+                "published": 0, "type_a": 0, "type_a1": 0, "type_a2": 0,
+                "type_b": 0, "type_c": 0, "others": 0,
+            }
+        return payload_stats[name]
+
+    for r in by_domain.values():
+        m["fetched"] += 1
+        m["tc_pages_scraped"] += r["tc_pages_ok"]
+        m["waterfall_scraped"] += r["wf_hit"]
+        if r["is_completed"]:
+            m["processed"] += 1
+
+        ps = _pstat(r["payload"])
+        if r["is_completed"]:
+            ps["processed"] += 1
+
+        if r["feed_verif"].startswith("yes") and r["has_if"] and r["has_feed"]:
+            m["feed_accepted"] += 1
+        elif r["feed_verif"].startswith("no") and r["has_if"] and r["has_feed"]:
+            m["feed_rejected"] += 1
+
+        b = r["bucket"]
+        if b in ("not_working", "unable_to_scrape", "parked", "irrelevant", "not_publishable", "redirecting"):
+            m["rejected"] += 1
+            m[b] += 1
+            ps["rejected"] += 1
+            ps[b] += 1
+            continue
+
+        if b != "accepted":
+            continue
+
+        m["accepted"] += 1
+        if r["has_sd_ld"]:
+            m["sd_ld_gen"] += 1
+        else:
+            m["sd_ld_fail"] += 1
+
+        if r["has_if"]:
+            m["if_pred"] += 1
+        else:
+            m["if_fail"] += 1
+
+        if r["has_feed"]:
+            m["feed_pred"] += 1
+            if r["curation_type"] in ("A1", "A2"):
+                m["feed_type_a"] += 1
+            elif r["curation_type"] == "B":
+                m["feed_type_b"] += 1
+            elif r["curation_type"] == "C":
+                m["feed_type_c"] += 1
+        else:
+            m["feed_fail"] += 1
+
+        hn, hf, hh, hl = r["has_name"], r["has_fy"], r["has_hq"], r["has_logo"]
+        dp_cnt = int(hn) + int(hf) + int(hh) + int(hl)
+        if dp_cnt == 4:
+            m["dp_4"] += 1; m["dp_4_nfhl"] += 1
+        elif dp_cnt == 3:
+            m["dp_3"] += 1
+            if hn and hf and hh: m["dp_3_nfh"] += 1
+            elif hn and hf and hl: m["dp_3_nfl"] += 1
+            elif hn and hh and hl: m["dp_3_nhl"] += 1
+            else: m["dp_3_fhl"] += 1
+        elif dp_cnt == 2:
+            m["dp_2"] += 1
+            if hn and hf: m["dp_2_nf"] += 1
+            elif hn and hh: m["dp_2_nh"] += 1
+            elif hn and hl: m["dp_2_nl"] += 1
+            elif hf and hh: m["dp_2_fh"] += 1
+            elif hf and hl: m["dp_2_fl"] += 1
+            else: m["dp_2_hl"] += 1
+        elif dp_cnt == 1:
+            m["dp_1"] += 1
+            if hn: m["dp_1_n"] += 1
+            elif hf: m["dp_1_f"] += 1
+            elif hh: m["dp_1_h"] += 1
+            else: m["dp_1_l"] += 1
+        else:
+            m["dp_0"] += 1
+
+        if r["has_li"] or r["has_other_sm"] or r["has_email"] or r["has_phone"]:
+            m["opt_any_unique"] += 1
+        if r["has_li"]: m["opt_linkedin"] += 1
+        if r["has_fb"]: m["opt_facebook"] += 1
+        if r["has_tw"]: m["opt_twitter"] += 1
+        if r["has_email"]: m["opt_email"] += 1
+        if r["has_phone"]: m["opt_phone"] += 1
+
+        if hn: m["company_name_found"] += 1
+        if hf: m["fy_found"] += 1
+        if hl: m["logo_found"] += 1
+        if hh: m["address_found"] += 1
+        if r["has_li"] or r["has_other_sm"]: m["social_found"] += 1
+        if r["has_email"] or r["has_phone"]: m["contact_found"] += 1
+
+        if r["is_published"]:
+            if r["is_manual_done"]:
+                m["pub_after_manual"] += 1
+            else:
+                m["auto_published"] += 1
+            m["total_published"] += 1
+            ps["published"] += 1
+            ct = r["curation_type"]
+            if ct in ("A1", "A2"):
+                m["pub_type_a"] += 1
+                ps["type_a"] += 1
+                if ct == "A1": ps["type_a1"] += 1
+                else: ps["type_a2"] += 1
+            elif ct == "B":
+                m["pub_type_b"] += 1
+                ps["type_b"] += 1
+            elif ct == "C":
+                m["pub_type_c"] += 1
+                ps["type_c"] += 1
+            else:
+                ps["others"] += 1
+
+            auto_dp[0] += 1
+            if hn: auto_dp[1] += 1
+            if hl: auto_dp[2] += 1
+            if hf: auto_dp[3] += 1
+            if hh: auto_dp[4] += 1
+            if r["has_li"]: auto_dp[5] += 1
+            if r["has_other_sm"]: auto_dp[6] += 1
+            if r["has_email"]: auto_dp[7] += 1
+            if r["has_phone"]: auto_dp[8] += 1
+        elif r["is_sent_to_manual"]:
+            m["sent_to_manual"] += 1
+        else:
+            m["not_published"] += 1
+
+    now_ist = datetime.datetime.now(_IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    return {
+        "meta": {
+            "schema_version": MIS_SCHEMA_VERSION,
+            "stream": engine_name.upper(),
+            "engine": f"{engine_name.upper()}-{sheet_num}",
+            "sheet_num": int(sheet_num),
+            "sheet_id": str(sheet_id or ""),
+            "snapshot_date_iso": iso_date,
+            "snapshot_date_dmy": dmy_date,
+            "snapshot_status": "FINAL_DOMAIN",
+            "finalized_at_ist": now_ist,
+            "raw_row_count": raw_row_count if raw_row_count is not None else raw_cnt,
+            "unique_domain_count": len(by_domain),
+            "source": source,
+        },
+        "metrics": m,
+        "data_points": {"auto_dp": auto_dp},
+        "payload_stats": payload_stats,
+    }
+
+
+def _logs_dir(base_dir: str) -> str:
+    d = os.path.join(base_dir, "Logs")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def save_mis_snapshot(base_dir: str, snapshot: Dict[str, Any]) -> str:
+    iso_date = snapshot["meta"]["snapshot_date_iso"]
+    ldir = _logs_dir(base_dir)
+    target = os.path.join(ldir, f"mis_snapshot_{iso_date}.json")
+    latest = os.path.join(ldir, "mis_snapshot_latest.json")
+    payload = json.dumps(snapshot, ensure_ascii=False, indent=2)
+    for path in (target, latest):
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp, path)
+    return target
+
+
+def load_mis_snapshot(base_dir: str, date_str: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    ldir = os.path.join(base_dir, "Logs")
+    if date_str:
+        iso_date, _ = normalize_snapshot_date(date_str)
+        path = os.path.join(ldir, f"mis_snapshot_{iso_date}.json")
+    else:
+        path = os.path.join(ldir, "mis_snapshot_latest.json")
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def list_mis_snapshot_dates(base_dir: str) -> List[str]:
+    ldir = os.path.join(base_dir, "Logs")
+    if not os.path.isdir(ldir):
+        return []
+    dates = []
+    for fn in os.listdir(ldir):
+        m = re.match(r"^mis_snapshot_(\d{4}-\d{2}-\d{2})\.json$", fn)
+        if m:
+            dates.append(m.group(1))
+    return sorted(dates, reverse=True)
+
+
+def build_and_save_mis_snapshot_from_disk(
+    base_dir: str,
+    date_str: Optional[str] = None,
+    sheet_num: int = 1,
+    sheet_id: str = "",
+    engine_name: str = "FWD",
+) -> Dict[str, Any]:
+    """Builds a snapshot on demand from local_sheet.csv (falling back to rotated discovery cache)."""
+    iso_date, _ = normalize_snapshot_date(date_str)
+    from common.daily_lifecycle import load_local_sheet_rows
+    rows = load_local_sheet_rows(base_dir)
+    snap = compute_fwd_mis_snapshot(
+        rows=rows,
+        snapshot_date=iso_date,
+        sheet_num=sheet_num,
+        sheet_id=sheet_id,
+        engine_name=engine_name,
+        source="local_sheet_csv",
+    )
+    save_mis_snapshot(base_dir, snap)
+    return snap
+
+
+def register_mis_snapshot_routes(
+    app: Any,
+    prefixes: Sequence[str],
+    base_dir: str,
+    sheet_num: int,
+    sheet_id: str,
+    verify_token_dep: Callable[..., Any],
+    engine_name: str = "FWD",
+) -> None:
+    """Registers standardized /mis-snapshot endpoints across all provided route prefixes."""
+
+    async def _get_snapshot(date: Optional[str] = None):
+        try:
+            iso_date, _ = normalize_snapshot_date(date)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        snap = await asyncio.to_thread(load_mis_snapshot, base_dir, iso_date)
+        if snap is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"MIS snapshot not found for {iso_date} on {engine_name}-{sheet_num}",
+            )
+        return JSONResponse(content=snap)
+
+    async def _get_latest():
+        snap = await asyncio.to_thread(load_mis_snapshot, base_dir, None)
+        if snap is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No MIS snapshots available on {engine_name}-{sheet_num}",
+            )
+        return JSONResponse(content=snap)
+
+    async def _get_dates():
+        dates = await asyncio.to_thread(list_mis_snapshot_dates, base_dir)
+        return {"engine": f"{engine_name}-{sheet_num}", "sheet_id": sheet_id, "dates": dates}
+
+    async def _build_snapshot(date: Optional[str] = None):
+        try:
+            iso_date, _ = normalize_snapshot_date(date)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        snap = await asyncio.to_thread(
+            build_and_save_mis_snapshot_from_disk,
+            base_dir,
+            iso_date,
+            sheet_num,
+            sheet_id,
+            engine_name,
+        )
+        return JSONResponse(content=snap)
+
+    for prefix in prefixes:
+        app.add_api_route(
+            f"{prefix}/mis-snapshot",
+            _get_snapshot,
+            methods=["GET"],
+            dependencies=[Depends(verify_token_dep)],
+        )
+        app.add_api_route(
+            f"{prefix}/mis-snapshot/latest",
+            _get_latest,
+            methods=["GET"],
+            dependencies=[Depends(verify_token_dep)],
+        )
+        app.add_api_route(
+            f"{prefix}/mis-snapshot/dates",
+            _get_dates,
+            methods=["GET"],
+            dependencies=[Depends(verify_token_dep)],
+        )
+        app.add_api_route(
+            f"{prefix}/mis-snapshot/build",
+            _build_snapshot,
+            methods=["POST"],
+            dependencies=[Depends(verify_token_dep)],
+        )

@@ -4,12 +4,15 @@ Reads the previous day's processed rows from `SHEET1_ID` (`CF_EXTRACTING_SHEET_N
 and appends/updates the daily summary row in `MIS_SHEET_ID` (`MIS_LONGLIST_TAB`).
 """
 
+import logging
 import os
 from datetime import datetime, timedelta
 from typing import List
 import requests
 from common.pipeline_engine import get_gspread_client_General
 from common.sheet_registry import get_sheet_id, get_sheet_int, get_sheet_str
+
+logger = logging.getLogger(__name__)
 
 OPERATIONS_SHEET_ID = get_sheet_id("SHEET1_ID")
 OPERATIONS_TAB = get_sheet_str("CF_EXTRACTING_SHEET_NAME")
@@ -531,6 +534,16 @@ def sync_processing_payload_mis(date_str: str | None = None) -> dict:
 
 def run_all_daily_mis_updates(date_str: str | None = None) -> dict:
     """Run all 5 daily MIS & Longlist updates once before the engine resets for the next day."""
+    if (
+        os.getenv("ENABLE_PYTHON_LEGACY_MIS_WRITER", "false").strip().lower() != "true"
+        or os.getenv("MIS_WRITER_ROLE", "").strip().lower() != "aggregator"
+    ):
+        logger.warning(
+            "Skipping legacy common.mis_reporter writes to MIS_SHEET_ID "
+            "(requires ENABLE_PYTHON_LEGACY_MIS_WRITER=true and MIS_WRITER_ROLE=aggregator)."
+        )
+        return {"status": "skipped", "reason": "multi_desktop_overwrite_guard"}
+
     from common.manual_router import sync_manual_mis_and_history
 
     results = {}

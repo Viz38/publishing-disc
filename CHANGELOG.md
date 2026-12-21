@@ -1,6 +1,40 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-21] Add Standardized `v1` MIS Snapshot Storage & REST API (`FWD-1..4`) + API-First Central MIS Sync
+Files changed:
+- `common/mis_snapshot_api.py` (new single-source-of-truth module defining `MIS_SCHEMA_VERSION = "v1"`, exact 71 `MIS_METRIC_KEYS` matching `PROCESSING_V3_KEYS`, `compute_fwd_mis_snapshot()`, atomic `save_mis_snapshot()` / `load_mis_snapshot()` / `list_mis_snapshot_dates()` / `build_and_save_mis_snapshot_from_disk()`, and `register_mis_snapshot_routes()` exposing `GET /discovery/mis-snapshot`, `/latest`, `/dates`, and `POST /build`)
+- `common/daily_lifecycle.py` (hooked `compute_fwd_mis_snapshot()` + `save_mis_snapshot()` into `snapshot_sheet_before_clear()` before midnight `00:00 IST` wipe; added `common.mis_snapshot_api` to `MODULES_TO_RELOAD`)
+- `Sheet1/api.py`, `Sheet2/api.py`, `Sheet3/api.py`, `Sheet4/api.py` (registered standardized `/discovery/mis-snapshot*` and `/sheet{N}/mis-snapshot*` routes guarded by `verify_token`)
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed to `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`: added `fetchMisSnapshotsViaApi_()` reading `SERVICE_AUTH_TOKEN` / `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` from Script Properties; wired API-first snapshot aggregation into `syncAllCentralMis()` with automatic fallback to fail-loud sheet reads until all 5 engines return HTTP 200)
+- `Temp_Test/test_mis_snapshot_api.py` (3 TDD tests covering canonical metrics/invariants, atomic save/load/list, and FastAPI auth/routes)
+Reason:
+Replace slow, timeout-prone 90k-row Apps Script sheet scraping with instant (`< 2s`) immutable pre-clear JSON snapshots served directly by each engine API across a standardized `v1` contract shared between FWD and OR engines.
+Related tests:
+- `python3 -m py_compile common/mis_snapshot_api.py common/daily_lifecycle.py Sheet{1,2,3,4}/api.py && node --check Temp_Test/mis_email_clasp/mis_data_sync.js` (PASS)
+- `pytest -v Temp_Test/test_mis_snapshot_api.py Temp_Test/test_mis_reporter_guard.py` (`5 passed`)
+- `node Temp_Test/test_mis_integrity_v2.cjs` (`5/5 passed`)
+- `clasp push -f` to `1hJh...` (5 files pushed)
+
+## [2026-12-21] Implement Data Integrity Plan v2 Across Central MIS, LLM Usage & Python Guard + Backfill Verified LLM Costs
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (pushed to `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC`: added `normalizeAnyDateToDmy_()`, `notifyMisAlert_()`, `safeUpsertLonglistRows_()` with `LockService` and zero `clearContents()`, `patchDailyLlmCostToMis()` at `00:45 IST`, `MIS_FINAL_{date}` finalize guard; made `readAllProductionDomainRows_()` fail-loud with `readErrors` & `270s` runtime guard; added `Summary!B2` date check to `readLlmUsageSummary_()`; removed mismatched `fleetCompleted` overwrite of `Processed`; moved `syncAllCentralMis` trigger from `23:15` -> `23:50 IST`)
+- `Temp_Test/mis_email_clasp/daily_mis_email.js` (pushed to `1hJh...`: added Monday-safe `computeRollingLlmWindowFromLonglist_()` and `validatePreFlightForEmail_()` blocking CXO sends & alerting owner on any invariant failure)
+- `Temp_Test/llm_usage_clasp/Summary.js` (pushed to `1nI3XqKzFvlgKmk1KxeUNdtg9sUGjKdhvcjoBxQrxW004KOd-BAVocaJX`: excluded `Non-LLM / Standard GCP` consistently across all 4 tables, stamped `Summary!C2` compilation time, added total self-check log)
+- `Temp_Test/llm_usage_clasp/DB_Fetcher.js` (pushed to `1nI3...`: added `installDailyLlmPipelineTrigger()` for `00:15 IST`)
+- `common/mis_reporter.py` (added `logging`/`logger` and explicit `ENABLE_PYTHON_LEGACY_MIS_WRITER=true` + `MIS_WRITER_ROLE=aggregator` guard)
+- Live `Longlist (Processing)` (`1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0`, `gid=1790464874`, `Col BL`): backfilled all 12 FWD rows (`09-12..20-12-2026`) from `Central LLM` (`1thq5baWiAkHIn-1vvN5p-L-khSQU02CeMBxC8mAHwK4`, `Discovery 1 + Discovery 2` LLM-only), fixing both `09-12..15-12` zeros and the `+1 day` shift bug on `16-12..20-12`
+- Live `FWD - MIS` & `OR - MIS` (`C23:E23`): updated to `['INR 2,802 (295 calls)', 'INR 65,618 (2,378 calls)', 'INR 138,510 (4,889 calls)']`
+- `Temp_Test/test_mis_integrity_v2.cjs` & `Temp_Test/test_mis_reporter_guard.py` (TDD suites)
+Reason:
+Eliminate the `+1 day` LLM cost shift caused by `23:15 IST` runs, prevent reading wiped `00:00-00:05 IST` sheets, stop silent per-sheet read failures and `clearContents()` data-loss risk, prevent Monday `₹0` weekly LLM averages, guarantee `0 <= Published <= Processed <= Domains Picked`, block corrupted CXO emails with owner alerts, and guard against multi-desktop `MIS_SHEET_ID` overwrites.
+Related tests:
+- `node --check Temp_Test/mis_email_clasp/*.js Temp_Test/llm_usage_clasp/*.js` (PASS)
+- `node Temp_Test/test_mis_integrity_v2.cjs` (`5/5 passed`)
+- `python3 -m py_compile common/mis_reporter.py && pytest -v Temp_Test/test_mis_reporter_guard.py` (`2/2 passed`)
+- `clasp push -f` to `1hJh...` (5 files) & `1nI3...` (4 files) (PASS)
+- Live readback of `Longlist (Processing)` `Col BL` (`09-12..20-12 FWD`) & `FWD/OR - MIS C23:E23` (PASS)
+
 ## [2026-12-21] Fix `bu_llm_sr_incorrectprediction` Ingestion & Harden SD/LD Validation
 Files changed:
 - `common/schema_constants.py` (`build_op_company_row()` now strips `"Domain URL : ..."` prefixes from `detailedDescription`, derives both `SD` and `LD` via `sanitize_sd_ld_pair()`, and only bypasses TC when `is_valid_sd_ld(sd_val, ld_val)` holds — eliminating `LD-only` rows with blank `SD`)

@@ -192,6 +192,7 @@ def reload_all_common_modules() -> List[str]:
         "common.bulk_pusher",
         "common.daily_eligible_exporter",
         "common.dashboard_metrics",
+        "common.mis_snapshot_api",
     ]
     for mod_name in MODULES_TO_RELOAD:
         if mod_name in sys.modules:
@@ -289,6 +290,27 @@ def snapshot_sheet_before_clear(
             )
     except Exception as be:
         logger.error(f"Error saving uncompleted carryover backlog: {be}")
+
+    try:
+        from common.mis_snapshot_api import compute_fwd_mis_snapshot, save_mis_snapshot
+        sn = get_sheet_num_from_dir(base_dir)
+        mis_snap = compute_fwd_mis_snapshot(
+            rows=rows,
+            cache_map=cache_map,
+            snapshot_date=snapshot_date,
+            sheet_num=sn,
+            sheet_id=str(sheet_id or ""),
+            engine_name="FWD",
+            source="midnight_pre_clear",
+        )
+        snap_path = save_mis_snapshot(base_dir, mis_snap)
+        logger.info(
+            f"📊 [12:00 AM MIS Snapshot] Saved {snap_path} "
+            f"(fetched={mis_snap['metrics']['fetched']}, processed={mis_snap['metrics']['processed']}, "
+            f"published={mis_snap['metrics']['total_published']})."
+        )
+    except Exception as mse:
+        logger.error(f"Error saving midnight MIS snapshot: {mse}")
 
     return eligible_recs
 

@@ -872,6 +872,19 @@ for prefix in ["/discovery", "/sheet1"]:
     app.add_api_route(f"{prefix}/logs", _get_logs_response, methods=["GET"], dependencies=[Depends(verify_token)])
     app.add_api_route(f"{prefix}/cancel", _cancel, methods=["POST"], dependencies=[Depends(verify_token)])
 
+from common.mis_snapshot_api import register_mis_snapshot_routes as _register_mis_snapshot_routes
+from common.daily_lifecycle import get_sheet_num_from_dir as _get_sheet_num_from_dir
+_mis_sheet_num = _get_sheet_num_from_dir(BASE_DIR)
+_register_mis_snapshot_routes(
+    app=app,
+    prefixes=["/discovery", f"/sheet{_mis_sheet_num}"],
+    base_dir=BASE_DIR,
+    sheet_num=_mis_sheet_num,
+    sheet_id=settings.CF_SHEET_ID,
+    verify_token_dep=verify_token,
+    engine_name="FWD",
+)
+
 @app.post("/discovery/start", dependencies=[Depends(verify_token)])
 @app.post("/sheet1/start", dependencies=[Depends(verify_token)])
 async def start_pipeline(req: RunRequest, background_tasks: BackgroundTasks):
