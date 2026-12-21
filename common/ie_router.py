@@ -44,7 +44,7 @@ def get_ist_now_str() -> str:
 _INITIAL_IE_ROSTER_SHEET_ID = os.getenv("IE_ROSTER_SHEET_ID", "").strip()
 IE_ROSTER_SHEET_ID = _INITIAL_IE_ROSTER_SHEET_ID
 IE_ROSTER_TAB_NAME = "IE - Assignment Schedule"
-IE_HISTORY_TAB_NAME = "IE - Assignment History"
+IE_HISTORY_TAB_NAME = "IE - Assignment History - OR"
 IE_HISTORY_GID = 94668863
 IE_CONSOLE_TAB_NAME = "Console"
 MAIN_CONSOLE_TAB_NAME = "Console"
@@ -407,7 +407,7 @@ def _normalize_history_date_token(raw_val: Any) -> str:
     s = _clean(raw_val)
     if not s:
         return ""
-    for fmt in ("%Y-%m-%d", "%d %b %Y", "%d-%b-%Y", "%d/%b/%Y", "%m/%d/%Y", "%d/%m/%Y"):
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d %b %Y", "%d-%b-%Y", "%d/%b/%Y", "%m/%d/%Y", "%d/%m/%Y"):
         try:
             return datetime.datetime.strptime(s[:16].strip(), fmt).strftime("%Y-%m-%d")
         except ValueError:

@@ -697,13 +697,37 @@ def _open_sync_gspread_clients() -> List[Any]:
 
     ensure_env_loaded()
     clients: List[Any] = []
+    # Reuse OR-Engine's shared credential loaders first (handles quoted JSON, \\n, and CREDENTIALS_FILE)
+    try:
+        from common.pipeline_engine import (
+            get_gspread_client_General,
+            get_gspread_client_General_Backup,
+        )
+        for getter in (get_gspread_client_General, get_gspread_client_General_Backup):
+            try:
+                gc = getter()
+                if gc is not None:
+                    clients.append(gc)
+            except Exception as exc:
+                logger.warning(f"MIS Snapshot: {getter.__name__} failed: {exc}")
+    except Exception as imp_exc:
+        logger.warning(f"MIS Snapshot: Could not import pipeline_engine gspread helpers: {imp_exc}")
+
+    if clients:
+        return clients
+
     for key in ("GOOGLE_SERVICE_ACCOUNT_JSON", "GOOGLE_BACKUP_SERVICE_ACCOUNT_JSON"):
         raw = os.getenv(key, "").strip()
         if not raw:
             continue
+        if (raw.startswith("'") and raw.endswith("'")) or (raw.startswith('"') and raw.endswith('"')):
+            raw = raw[1:-1].strip()
         try:
             if raw.startswith("{"):
-                clients.append(gspread.service_account_from_dict(json.loads(raw)))
+                key_dict = json.loads(raw)
+                if isinstance(key_dict.get("private_key"), str):
+                    key_dict["private_key"] = key_dict["private_key"].replace("\\n", "\n")
+                clients.append(gspread.service_account_from_dict(key_dict))
             elif os.path.exists(raw):
                 clients.append(gspread.service_account(filename=raw))
         except Exception as exc:

@@ -1,6 +1,19 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-21] Fix OR History Tab/Date Parsing & Reuse Shared GSpread Creds in MIS Snapshot API
+Files changed:
+- `common/ie_router.py`
+- `common/mis_snapshot_api.py`
+- `Temp_Test/test_history_date_norm.py` (local test; gitignored under `Temp_Test/`)
+- `Temp_Test/test_or_mis_snapshot_api.py` (local test; gitignored under `Temp_Test/`)
+Reason:
+1. Updated `IE_HISTORY_TAB_NAME` to `"IE - Assignment History - OR"` and added `"%d-%m-%Y"` to `_normalize_history_date_token()` in `common/ie_router.py` to match the updated `Master_Manager.js` Apps Script format (preventing the midnight guard from staying paused during `00:00–00:59 IST`).
+2. Updated `_open_sync_gspread_clients()` in `common/mis_snapshot_api.py` to reuse `common.pipeline_engine.get_gspread_client_General()` / `get_gspread_client_General_Backup()` (plus quoted-JSON / `\\n` normalization fallback), fixing `HTTP 500 RuntimeError: No Google Sheets service account credentials configured in .env` observed on live `POST /discovery/mis-snapshot/build` on Desktop-9493.
+Related tests:
+- `python3 -m py_compile common/ie_router.py common/mis_snapshot_api.py Temp_Test/test_history_date_norm.py Temp_Test/test_or_mis_snapshot_api.py`
+- `python3 -m unittest Temp_Test/test_history_date_norm.py Temp_Test/test_or_mis_snapshot_api.py Temp_Test/test_tag_removal_runner.py -v`
+
 ## [2026-12-21] Standardized v1 Daily MIS Snapshot Storage & REST API in OR-Engine
 Files changed:
 - `common/mis_snapshot_api.py` (new)
