@@ -1,6 +1,31 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-21] Full OR-Parity Formatting, Conditional Formatting & Column Widths on All 15 FWD IE Sheets
+Files changed:
+- All 15 live FWD IE Console sheets linked in `Col N` of `IE - Assignment Schedule` (`1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU`, `gid=462483284`, rows `R2–R16`)
+- `Temp_Test/standardize_fwd_ie_full.py` (gitignored reusable script)
+Reason:
+Eliminated remaining discrepancies vs OR IE Console sheets: replaced leaked/split CF ranges on FWD IE sheets (`AJ3:AK...` -> strictly `AJ3:AJ{end}` + `Manual - Pending` on `T3:AG{end}`) using exact OR RGB palettes; cleared leftover light-blue `#eff7ff` backgrounds on data rows `A3:AK{end}`; unset `wrapStrategy` (`None` / default = Overflow) on all data rows; enforced `frozenRowCount: 2`; aligned column widths to OR (`R:S=[116,110]`, `T:AG=[100,100,156,124,100,100,145,100,100,100,100,100,108,108]`, `AH:AI=[135,162]`, `AJ=162`, `AK=220`); enforced `LEFT` align on `SD` (`T`), `LD` (`U`), and `Comments` (`AK`), `CENTER`/`MIDDLE`/`Arial 10`/`bold=False` on other data cells; enforced `SOLID_MEDIUM` black section divider borders (`R, T, Z, AH, AJ, AK` left + `AK` right); and enabled `strict=True` + `showCustomUi=True` on `AJ` dropdowns matching OR (`AK` cleared).
+Related tests:
+- `python3 -m py_compile Temp_Test/standardize_fwd_ie_full.py && python3 Temp_Test/standardize_fwd_ie_full.py`: `15/15 PASS` post-write readback verification (`frozenRowCount`, widths, `SD`/`LD` left align, unset wrap/bg, `bold=False`, `AJ` borders & strict dropdown, `AK` cleared validation, 5 CF rules with exact `AJ`/`T:AG` ranges)
+
+## [2026-12-21] Remove Bold Formatting from All Non-Header Rows in All 15 FWD IE Console Sheets
+Files changed:
+- All 15 live FWD IE Console sheets linked in `Col N` of `IE - Assignment Schedule` (`1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU`, `gid=462483284`, rows `R2–R16`)
+Reason:
+Ensure all non-header data rows (`Row 3` to `rowCount`, columns `1..37`) have `userEnteredFormat.textFormat.bold = False` while leaving header rows (`Row 1–2`) unchanged.
+Related tests:
+- Live batch update across all 15/15 FWD IE Console sheets completed with exit code `0` (`task-58959`)
+
+## [2026-12-21] Standardize All 15 FWD IE Console Sheets (`Col AJ` Dropdowns & `A3:AK` Formatting)
+Files changed:
+- All 15 live FWD IE Console sheets linked in `Col N` of `IE - Assignment Schedule` (`1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU`, `gid=462483284`, rows `R2–R16`)
+Reason:
+`FWD R10 — T Muruga Arul Balan (IE)` was missing dropdown validation on `AJ3` (with `wrap=CLIP`), and all 15 FWD IE sheets lacked uniform `CENTER`/`MIDDLE`/`WRAP` formatting and `SOLID_MEDIUM` left borders matching the OR IE sheets' `Col W`. Applied OR-matching `ONE_OF_LIST` dropdown validation across `AJ3:AJ{end_row}` (`['Pending', 'WIP', 'Done', 'Reject']` for Managers `R2–R8`, `['Pending', 'WIP', 'Done', 'Escalated']` for IEs `R9–R16`, `showCustomUi=True`, `strict=False`), cleared any stray validation on `AK3:AK{end_row}`, and standardized `AJ` (`CENTER`/`MIDDLE`/`WRAP`, `Arial 10`, left `SOLID_MEDIUM` border), `AK` (`LEFT`/`MIDDLE`/`WRAP`, `Arial 10`), and `A3:AI` (`MIDDLE`/`WRAP`, `Arial 10`).
+Related tests:
+- Live readback verification across all 15/15 FWD IE Console sheets (`AJ3:AK4` + `A3` validation, alignment, wrap, font, and border checks): `15/15 PASS`
+
 ## [2026-12-21] Correct `IE - Assignment History - OR` (19–20 Dec) & Backfill `IE - Assignment History - FWD` (18 Dec)
 Files changed:
 - Live `IE - Assignment History - OR` (`1zdO4IhMNUNCVVA2P5fWKAHqKLsJfQvRXV2p-L7T7BRU`, `gid=94668863`): populated missing `#Domains - Assigned` (`Col O`) for `19-12-2026` (`premlata.kumari`: `8`, `sangeeta.koli`: `34`) and `20-12-2026` (`divya.pk`: `6`, `aman.srivastava`: `12`) from `Longlist (Manual Assignments)`; left `completed` honestly at `0` where post-reset exact values are unavailable.
