@@ -491,9 +491,9 @@ class TracxnDomainIngestor:
         is_ts1: bool,
         is_secondary: bool,
     ) -> bool:
-        """Check Col Q blank AND TS1 Cols J/K/L or TS2 Col I are empty/'open' (case-insensitive)."""
+        """Check Col Q blank/'open' AND TS1 Cols J/K/L or TS2 Col I are empty/'open' (case-insensitive)."""
         col_q = str(er[16] if len(er) > 16 else "").strip()
-        if col_q:
+        if not cls._is_open_or_blank_status(col_q):
             return False
         if is_ts1:
             return all(cls._is_open_or_blank_status(er[c] if len(er) > c else "") for c in (9, 10, 11))

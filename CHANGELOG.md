@@ -1,6 +1,16 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-21] Allow Col Q = 'Open' in Extra Domains Ticket Eligibility
+Files changed:
+- `common/tracxn_domain_ingestor.py`
+- `Temp_Test/test_ticket_col_q_open.py` (local test; gitignored under `Temp_Test/`)
+Reason:
+1. Updated `TracxnDomainIngestor._is_ticket_row_eligible()` to accept `Col Q` (`DB-8 Status`) when blank OR `"open"` (case-insensitive) via `_is_open_or_blank_status(col_q)`, keeping `WIP`, `Closed`, `Dropped*`, and non-open `Cols J/K/L` (e.g. `"wip - automation"`) excluded.
+Related tests:
+- `python3 -m py_compile common/tracxn_domain_ingestor.py Temp_Test/test_ticket_col_q_open.py`
+- `python3 -m unittest Temp_Test/test_ticket_col_q_open.py -v`
+
 ## [2026-12-18] Automated Python 00:30 IST Tag Removal & Pruning Scheduler in OR Engine
 Files changed:
 - `common/tag_removal_runner.py` (new)
