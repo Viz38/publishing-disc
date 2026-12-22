@@ -361,22 +361,37 @@ class DailyProcessedRegistry:
             logger.debug(f"Error during registry pruning: {pe}")
 
 
+def build_fleet_peer_headers() -> Dict[str, str]:
+    """Builds authenticated Bearer + Cloudflare Access headers for cross-desktop peer calls."""
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Authorization": f"Bearer {os.getenv('SERVICE_AUTH_TOKEN', '').strip()}",
+    }
+    cf_id = os.getenv("CF_ACCESS_CLIENT_ID", "").strip()
+    cf_sec = os.getenv("CF_ACCESS_CLIENT_SECRET", "").strip()
+    if cf_id and cf_sec:
+        headers["CF-Access-Client-Id"] = cf_id
+        headers["CF-Access-Client-Secret"] = cf_sec
+    return headers
+
+
 def fetch_fleet_peer_historical_domains(days: int = 7) -> Set[str]:
     """
     Queries peer endpoints across Desktop-5080 and Desktop-5321 for their historical processed domains.
     """
+    fleet_domain = os.getenv("FLEET_DOMAIN", "rajath.world").strip() or "rajath.world"
     fleet_endpoints = [
-        "https://5080-sheet1.rajath.world/fleet/historical-domains",
-        "https://5080-sheet2.rajath.world/fleet/historical-domains",
-        "https://5321-sheet3.rajath.world/fleet/historical-domains",
-        "https://5321-sheet4.rajath.world/fleet/historical-domains",
+        f"https://5080-sheet1.{fleet_domain}/fleet/historical-domains",
+        f"https://5080-sheet2.{fleet_domain}/fleet/historical-domains",
+        f"https://5321-sheet3.{fleet_domain}/fleet/historical-domains",
+        f"https://5321-sheet4.{fleet_domain}/fleet/historical-domains",
     ]
-    auth_header = {"Authorization": f"Bearer {os.getenv('SERVICE_AUTH_TOKEN', '')}"}
+    auth_header = build_fleet_peer_headers()
     peer_domains: Set[str] = set()
 
     for ep in fleet_endpoints:
         try:
-            resp = requests.get(ep, params={"days": days}, headers=auth_header, timeout=4)
+            resp = requests.get(ep, params={"days": days}, headers=auth_header, timeout=10)
             if resp.status_code == 200:
                 data = resp.json()
                 doms = data.get("domains", [])
@@ -384,8 +399,10 @@ def fetch_fleet_peer_historical_domains(days: int = 7) -> Set[str]:
                     for d in doms:
                         if d and isinstance(d, str):
                             peer_domains.add(d.strip().lower())
-        except Exception:
-            continue
+            else:
+                logger.warning(f"Peer historical-domains {ep} returned HTTP {resp.status_code}")
+        except Exception as pe:
+            logger.warning(f"Peer historical-domains {ep} failed: {pe}")
 
     return peer_domains
 

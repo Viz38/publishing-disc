@@ -210,6 +210,18 @@ def get_sheet_num_from_dir(base_dir: str) -> int:
     return int(m.group(1)) if m else 1
 
 
+def resolve_mis_snapshot_date(snapshot_date: str, now_ist: Optional[datetime.datetime] = None) -> str:
+    """
+    During the 00:00-05:59 IST rollover window, the sheet being snapshotted contains the
+    just-finished PREVIOUS calendar day's run. Shift date back 1 day to match OR-1 & Central MIS.
+    """
+    dt_now = now_ist or get_now_ist()
+    d = datetime.date.fromisoformat(snapshot_date)
+    if dt_now.hour < 6:
+        d = d - datetime.timedelta(days=1)
+    return d.isoformat()
+
+
 def _read_rows_for_snapshot(
     base_dir: str,
     sync_gc: Any,
@@ -294,10 +306,11 @@ def snapshot_sheet_before_clear(
     try:
         from common.mis_snapshot_api import compute_fwd_mis_snapshot, save_mis_snapshot
         sn = get_sheet_num_from_dir(base_dir)
+        mis_date = resolve_mis_snapshot_date(snapshot_date)
         mis_snap = compute_fwd_mis_snapshot(
             rows=rows,
             cache_map=cache_map,
-            snapshot_date=snapshot_date,
+            snapshot_date=mis_date,
             sheet_num=sn,
             sheet_id=str(sheet_id or ""),
             engine_name="FWD",

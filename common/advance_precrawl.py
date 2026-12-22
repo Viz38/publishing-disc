@@ -124,14 +124,26 @@ parse_company_to_57col = parse_company_to_62col
 parse_company_to_67col = parse_company_to_62col
 
 def initialize_fleet_exclusion_pool(gc=None) -> Set[str]:
-    from common.fleet_deduplicator import DailyProcessedRegistry, TARGET_SHEETS as FLEET_TARGET_SHEETS, load_or_sheet_domains
+    from common.fleet_deduplicator import (
+        DailyProcessedRegistry,
+        TARGET_SHEETS as FLEET_TARGET_SHEETS,
+        fetch_fleet_peer_historical_domains,
+        load_or_sheet_domains,
+    )
     pool = set()
     try:
         registry = DailyProcessedRegistry()
-        pool.update(registry.get_daily_processed())
-        logger.info(f"Loaded {len(pool)} domains from today's daily registry to exclude (7-day historical exclusion disabled)")
+        today_doms = registry.get_daily_processed()
+        pool.update(today_doms)
+        tomorrow_str = (get_now_ist() + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+        tomorrow_doms = registry.get_daily_processed(date_str=tomorrow_str, allow_bootstrap=False)
+        pool.update(tomorrow_doms)
+        logger.info(
+            f"Loaded {len(today_doms)} today + {len(tomorrow_doms)} tomorrow ({tomorrow_str}) "
+            "domains from daily registry to exclude (7-day historical exclusion disabled)"
+        )
     except Exception as re:
-        logger.warning(f"Could not load today's daily registry: {re}")
+        logger.warning(f"Could not load daily registry (today/tomorrow): {re}")
 
     if gc is None:
         try:
@@ -176,23 +188,36 @@ def initialize_fleet_exclusion_pool(gc=None) -> Set[str]:
             except Exception as pe:
                 logger.warning(f"Could not read local precrawl for {s_target['folder']}: {pe}")
 
+    fleet_domain = os.getenv("FLEET_DOMAIN", "rajath.world").strip() or "rajath.world"
     fleet_staged_endpoints = [
-        "https://5080-sheet1.rajath.world/fleet/staged-domains",
-        "https://5080-sheet2.rajath.world/fleet/staged-domains",
-        "https://5321-sheet3.rajath.world/fleet/staged-domains",
-        "https://5321-sheet4.rajath.world/fleet/staged-domains",
+        f"https://5080-sheet1.{fleet_domain}/fleet/staged-domains",
+        f"https://5080-sheet2.{fleet_domain}/fleet/staged-domains",
+        f"https://5321-sheet3.{fleet_domain}/fleet/staged-domains",
+        f"https://5321-sheet4.{fleet_domain}/fleet/staged-domains",
     ]
-    auth_header = {"Authorization": f"Bearer {os.getenv('SERVICE_AUTH_TOKEN', '')}"}
+    auth_header = build_fleet_relay_headers()
     for ep in fleet_staged_endpoints:
         try:
-            resp = requests.get(ep, headers=auth_header, timeout=5)
+            resp = requests.get(ep, headers=auth_header, timeout=10)
             if resp.status_code == 200:
                 doms = resp.json().get("domains", [])
                 for d in doms:
                     if d and isinstance(d, str):
                         pool.add(d.strip().lower())
+            else:
+                logger.warning(f"Peer staged-domains {ep} returned HTTP {resp.status_code}")
         except Exception as ee:
-            logger.debug(f"Could not fetch staged domains from {ep}: {ee}")
+            logger.warning(f"Could not fetch staged domains from {ep}: {ee}")
+
+    # Also merge peer desktop today/yesterday historical registries (days=1) so
+    # Desktop-5080 and Desktop-5321 never pick up overlapping domains across hosts.
+    try:
+        peer_hist = fetch_fleet_peer_historical_domains(days=1)
+        if peer_hist:
+            pool.update(peer_hist)
+            logger.info(f"Merged {len(peer_hist)} peer historical domains (days=1) into pre-crawl exclusion pool.")
+    except Exception as phe:
+        logger.warning(f"Could not merge peer historical domains into exclusion pool: {phe}")
 
     logger.info(f"Total {len(pool)} active fleet + daily + tomorrow staged domains in exclusion pool")
     return pool

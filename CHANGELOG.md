@@ -1,6 +1,21 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-22] Fix Cross-Desktop Fleet Dedup CF Headers, Midnight Snapshot Date & Speed Up HTML Dashboard
+Files changed:
+- `common/fleet_deduplicator.py` (added `build_fleet_peer_headers()` sending `Authorization`, `User-Agent`, `CF-Access-Client-Id`, and `CF-Access-Client-Secret`; used in `fetch_fleet_peer_historical_domains()` and upgraded silent failures to warnings)
+- `common/advance_precrawl.py` (`initialize_fleet_exclusion_pool()` now loads BOTH `today` and `tomorrow` from `DailyProcessedRegistry`, sends Cloudflare Access headers via `build_fleet_relay_headers()` to `/fleet/staged-domains`, and merges peer `/fleet/historical-domains?days=1` across Desktop-5080 and Desktop-5321)
+- `common/daily_lifecycle.py` (added `resolve_mis_snapshot_date()` so midnight `00:00–05:59 IST` rollovers stamp snapshots with the previous calendar day matching `OR-1` and Central MIS)
+- `Temp_Test/mis_email_clasp/dashboard_api.js` (added parallel `getDashboardFastFleetStatus()` using `UrlFetchApp.fetchAll()` across all 5 engines with 60s `CacheService`; added `getDashboardAllPeriods()` reading `MIS!A1:E25` and both longlists once per stream with 300s `CacheService`)
+- `Temp_Test/mis_email_clasp/dashboard.html` (added compact Live Fleet API Status strip loaded in parallel on boot and cached all 4 periods client-side for 0ms tab/period switching)
+- `Temp_Test/test_fleet_dedup_cf_and_date.py` (3 TDD tests for CF headers, tomorrow registry + peer exclusion, and midnight date resolution)
+Reason:
+Live forensic audit showed `30,930` duplicate rows across `FWD-1..4` (`FWD-3 ∩ FWD-4 = 15,576`) and `8,007` extra TC scrapes / `1,634` extra SD/LD runs on `20-12-2026` because cross-desktop peer calls omitted Cloudflare Access headers and pre-crawl skipped `tomorrow`'s registry; midnight snapshots also stamped `2026-12-22` instead of `2026-12-21`.
+Related tests:
+- `pytest -v Temp_Test/test_fleet_dedup_cf_and_date.py Temp_Test/test_mis_snapshot_api.py Temp_Test/test_mis_reporter_guard.py`
+- `node --check Temp_Test/mis_email_clasp/dashboard_api.js`
+- `node Temp_Test/test_mis_integrity_v2.cjs`
+
 ## [2026-12-21] Fix MIS Snapshot `payload_stats` Parity, On-Demand Sheet Read & Strict API Validation
 Files changed:
 - `common/mis_snapshot_api.py` (keyed `payload_stats` by `Total` / `top_group` / `filter_group` / `filter_group||sub_filter` with all 21 fields including pending breakdown instead of raw JSON `COL_PAYLOAD`; updated `build_and_save_mis_snapshot_from_disk()` to reuse `_read_rows_for_snapshot()` and `load_cache_map()` so Google Sheet + `local_sheet.csv` are compared and the fuller source wins)
