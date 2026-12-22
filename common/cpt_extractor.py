@@ -2153,6 +2153,7 @@ async def extract_company_data_points(
     mismatched_li_keys: set = set()
     ext_contrib_by_li: Dict[str, List[str]] = {}
     trusted_html_fields: Dict[str, str] = {}
+    field_sources: Dict[str, str] = {}
 
     def _is_known_mismatched_li(li_url: str) -> bool:
         lk = _norm_linkedin_key(li_url)
@@ -2167,7 +2168,7 @@ async def extract_company_data_points(
                 return True
         return False
 
-    def _merge_external(source: Dict[str, Any]) -> None:
+    def _merge_external(source: Dict[str, Any], source_label: str = "downloaded_data") -> None:
         if not isinstance(source, dict) or not source:
             return
         src_li = str(source.get("linkedin") or "").strip()
@@ -2180,6 +2181,7 @@ async def extract_company_data_points(
                 val = str(source[k]).strip()
                 if val and val.lower() not in ("null", "none", "n/a", "na", "-"):
                     result[k] = val
+                    field_sources[k] = source_label
                     added_keys.append(k)
         if lk and added_keys:
             ext_contrib_by_li.setdefault(lk, []).extend(added_keys)
@@ -2193,22 +2195,32 @@ async def extract_company_data_points(
         st, rw_fields = await _validate_and_enrich_linkedin_via_railway(session, dom, cur_li)
         if st == "MISMATCH":
             result["linkedin"] = ""
+            field_sources.pop("linkedin", None)
             mismatched_li_keys.add(cur_key)
             for k in ext_contrib_by_li.pop(cur_key, ()):
                 result[k] = ""
+                field_sources.pop(k, None)
             _merge_cdp(result, trusted_html_fields)
+            for k, v in trusted_html_fields.items():
+                if v and not field_sources.get(k) and result.get(k):
+                    field_sources[k] = "website"
         elif st == "MATCH":
             verified_li_fields["linkedin"] = cur_li
+            before_vals = {k: result.get(k, "") for k in result}
             _apply_verified_li_fields(result, verified_li_fields, rw_fields)
+            for k in result:
+                if result.get(k) and result.get(k) != before_vals.get(k):
+                    field_sources[k] = "linkedin"
 
     # 1. Local SQLite (`smcp_lookup.sqlite3`)
-    _merge_external(_lookup_smcp_sqlite(dom))
+    _merge_external(_lookup_smcp_sqlite(dom), source_label="downloaded_data")
 
     # 2. `logo_picks.json` (domain-indexed)
     if not result["logo"]:
         lp = _get_logo_picks().get(dom, "")
         if lp:
             result["logo"] = lp
+            field_sources["logo"] = "downloaded_data"
 
     # 3. `ce_cache.json`
     ce_cache = _get_ce_cache()
@@ -2223,13 +2235,14 @@ async def extract_company_data_points(
             "social_media": ce_hit.get("social_media") or "",
             "email": ce_hit.get("email") or "",
             "phone": ce_hit.get("phone") or "",
-        })
+        }, source_label="third_party_enrichment")
 
     # 4. Candidate LinkedIn maps (`serper_candidates.json`, `ddgs_candidates.json`)
     if not result["linkedin"]:
         cand_li = _get_candidate_linkedin_map().get(dom, "")
         if cand_li and not _is_known_mismatched_li(cand_li):
             result["linkedin"] = cand_li
+            field_sources["linkedin"] = "serper" if Path(SERPER_CANDIDATES_PATH).exists() else "ddgs"
 
     # 5. Hydrate from untouched `raw_html` (capped at MAX_CDP_HTML_CHARS to bound RAM) + run HTML parser off the event loop
     effective_html = str(raw_html or "")[:MAX_CDP_HTML_CHARS]
@@ -2249,7 +2262,11 @@ async def extract_company_data_points(
     for k, v in (html_meta or {}).items():
         if v and k in result and k != "linkedin" and not trusted_html_fields.get(k):
             trusted_html_fields[k] = str(v).strip()
+    _before_html = {k: result.get(k, "") for k in result}
     _merge_cdp(result, html_meta)
+    for k in result:
+        if not _before_html.get(k) and result.get(k):
+            field_sources[k] = "website"
 
     # 5b. Internal About/Contact/Company subpages when core fields remain empty
     if session is not None and effective_html and any(not result[k] for k in ("fy", "address", "linkedin")):
@@ -2258,7 +2275,11 @@ async def extract_company_data_points(
             for k, v in (sm or {}).items():
                 if v and k in result and k != "linkedin" and not trusted_html_fields.get(k):
                     trusted_html_fields[k] = str(v).strip()
+            _b_sub = {k: result.get(k, "") for k in result}
             _merge_cdp(result, sm)
+            for k in result:
+                if not _b_sub.get(k) and result.get(k):
+                    field_sources[k] = "website"
         if sub_text:
             effective_text = f"{effective_text}\n\n{sub_text}".strip() if effective_text else sub_text
 
@@ -2270,9 +2291,9 @@ async def extract_company_data_points(
             return_exceptions=True,
         )
         if isinstance(smcp_live, dict):
-            _merge_external(smcp_live)
+            _merge_external(smcp_live, source_label="third_party_enrichment")
         if isinstance(ce_live, dict):
-            _merge_external(ce_live)
+            _merge_external(ce_live, source_label="third_party_enrichment")
 
     # Prepare compact LLM context first & release 250KB HTML before Railway/Serper async waits
     html_excerpt_for_llm = effective_html[:3500]
@@ -2297,6 +2318,7 @@ async def extract_company_data_points(
         serper_li = await _lookup_serper_linkedin(session, dom, result["company_name"])
         if serper_li and not _is_known_mismatched_li(serper_li):
             result["linkedin"] = serper_li
+            field_sources["linkedin"] = "serper"
             await _run_linkedin_validation_pass()
 
     # Final normalization & quality gates BEFORE single combined Extract+QA LLM call
@@ -2317,6 +2339,7 @@ async def extract_company_data_points(
     nim_qa_ran = False
     if session is not None and has_scraped_context:
         nim_qa_ran = True
+        _before_qa = {k: result.get(k, "") for k in result}
         result = await _verify_and_correct_cdp_with_nim(
             session,
             dom,
@@ -2324,6 +2347,9 @@ async def extract_company_data_points(
             llm_input,
             raw_html=html_excerpt_for_llm,
         )
+        for k in result:
+            if not _before_qa.get(k) and result.get(k):
+                field_sources[k] = "website"
 
     # Preserve LinkedIn/DB-verified fields against NIM QA clearing (while keeping NIM's clean address if non-empty)
     if verified_li_fields:
@@ -2352,6 +2378,11 @@ async def extract_company_data_points(
     if result["phone"]:
         result["phone"] = normalize_phone_e164(result["phone"], domain=dom, address=result["address"])
 
+    result["_field_sources"] = {
+        k: field_sources.get(k, "website")
+        for k in ("company_name", "fy", "logo", "address", "linkedin", "social_media", "email", "phone")
+        if result.get(k)
+    }
     return result
 
 

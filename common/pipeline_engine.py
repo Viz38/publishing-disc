@@ -57,6 +57,7 @@ from common.website_classifier import classify_website, TERMINAL_SKIP_STATUSES
 from common.cdp_integration import classify_manual_team_with_reason, is_cdp_ready_for_publish, publish_cdp_to_tracxn_async, run_cdp_for_domain_async
 from common.cpt_extractor import compute_cdp_needs_manual, execute_cpt_write_api, extract_company_data_points
 from common.daily_lifecycle import is_waterfall_only_today
+from common.cdp_source_tracker import init_cdp_source_tracker, record_cdp_sources
 from common.gemini_call_tracker import init_gemini_call_tracker, record_gemini_call
 from common.sheet_registry import get_main_sheet_ids, get_sheet_id, get_sheet_str
 from common.redirecting_exporter import push_redirecting_domains_to_sheet, resolve_or_create_primary_domain
@@ -379,6 +380,7 @@ def configure_engine(sheet_num: int = 1, sheet_dir: str = None, sheet_id: str = 
         f"Feed={len(NIM_FEED_KEY_MANAGER.keys)}, TotalNIM={len(NIM_KEY_MANAGER.keys)}"
     )
     init_gemini_call_tracker(_SHEET_DIR)
+    init_cdp_source_tracker(_SHEET_DIR)
 
     return {
         "sheet_num": sheet_num,
@@ -6301,6 +6303,8 @@ async def Integrated_Process_domain(
                     finally:
                         cdp_gate["company_name"] = (res or {}).get("company_name", "") if isinstance(res, dict) else ""
                         cdp_gate["cdp"] = res if isinstance(res, dict) else {}
+                        if isinstance(res, dict) and res.get("_field_sources"):
+                            record_cdp_sources(domain, res.get("_field_sources"))
                         cdp_gate["ready"].set()
                     return res
                 AI_Engine_Output_Result, cdp_res = await asyncio.gather(branch_a, _run_cdp_with_gate())

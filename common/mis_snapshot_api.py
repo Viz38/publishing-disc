@@ -113,9 +113,11 @@ def _parse_curation_bucket(raw: str) -> str:
         return "A2"
     if up in ("A", "TYPE A") or up.startswith("TYPE A"):
         return "A1"
-    if up in ("B", "TYPE B") or "TYPE B" in up:
-        return "B"
-    if up in ("C", "TYPE C") or "TYPE C" in up:
+    if "B1" in up or up in ("B", "TYPE B") or "TYPE B" in up:
+        return "B1"
+    if "E1" in up or up in ("E", "TYPE E") or up.startswith("TYPE E") or "RE-HASHED" in up:
+        return "E"
+    if up in ("C", "C1", "TYPE C") or "TYPE C" in up or "C1 -" in up:
         return "C"
     return "OTHER"
 
@@ -275,6 +277,7 @@ def _normalize_record(row: Sequence[Any]) -> Optional[Dict[str, Any]]:
         "has_email": has_email,
         "has_phone": has_phone,
         "has_min_cdp": has_min_cdp,
+        "feed_name": feed_name,
         "is_published": is_published,
         "is_sent_to_manual": is_sent_to_manual,
         "is_manual_done": is_manual_done,
@@ -351,8 +354,36 @@ def compute_fwd_mis_snapshot(
                 "pending_reserved": 0, "pending_no_sd_ld": 0,
                 "pending_no_feed": 0, "pending_no_name": 0,
                 "pending_other": 0, "pending_total": 0,
+                "stuck": 0, "sd_ld_not_pred": 0, "ind_not_pred": 0,
+                "feed_not_pred": 0, "feed_failed_validation": 0,
+                "cn_plus_1_dp_missing": 0, "type_e": 0,
             }
         return payload_stats[name]
+
+    def _mk_stuck():
+        return {"total": 0, "no_data": 0, "single_or_optional": 0, "no_company_name": 0}
+
+    stuck_stats: Dict[str, Any] = {
+        "total": 0,
+        "cdp_fail": _mk_stuck(),
+        "feed_fail": _mk_stuck(),
+        "industry_fail": _mk_stuck(),
+        "sd_ld_fail": _mk_stuck(),
+    }
+    published_breakdown: Dict[str, int] = {
+        "total": 0, "type_a1": 0, "type_a2": 0, "type_b1": 0, "type_c": 0, "type_e": 0, "others": 0,
+    }
+    feed_stats_map: Dict[str, Dict[str, Any]] = {}
+    specific_prompts_set = set()
+    try:
+        rc_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".run_cache.json")
+        if os.path.exists(rc_path):
+            with open(rc_path, "r", encoding="utf-8") as _rcf:
+                _rc = json.load(_rcf)
+            _fmap = ((_rc.get("centralised_prompts") or {}).get("feed_check_prompts_by_feed") or {})
+            specific_prompts_set = {str(k).strip().lower() for k, v in _fmap.items() if v}
+    except Exception:
+        specific_prompts_set = set()
 
     is_or_stream = engine_name.upper() == "OR"
     reject_buckets = (
@@ -382,6 +413,25 @@ def compute_fwd_mis_snapshot(
         elif r["feed_verif"].startswith("no") and r["has_if"] and r["has_feed"]:
             m["feed_rejected"] += 1
 
+        if r["has_feed"] and r.get("feed_name"):
+            fname = r["feed_name"]
+            fent = feed_stats_map.get(fname)
+            if fent is None:
+                fent = {
+                    "feed_name": fname,
+                    "curation_type": r["curation_type"] if r["curation_type"] != "OTHER" else "Others",
+                    "predicted": 0,
+                    "accepted": 0,
+                    "rejected": 0,
+                    "prompt_source": "SR" if fname.strip().lower() in specific_prompts_set else "SS",
+                }
+                feed_stats_map[fname] = fent
+            fent["predicted"] += 1
+            if r["feed_verif"].startswith("yes"):
+                fent["accepted"] += 1
+            elif r["feed_verif"].startswith("no"):
+                fent["rejected"] += 1
+
         b = r["bucket"]
         is_rejected = b in reject_buckets
         for ps in ps_list:
@@ -389,6 +439,8 @@ def compute_fwd_mis_snapshot(
             if is_rejected:
                 ps["rejected"] += 1
                 ps[b] += 1
+                if r["feed_verif"].startswith("no"):
+                    ps["feed_failed_validation"] += 1
             elif r["is_published"]:
                 ps["published"] += 1
                 ct_p = r["curation_type"]
@@ -398,20 +450,31 @@ def compute_fwd_mis_snapshot(
                 elif ct_p == "A2":
                     ps["type_a"] += 1
                     ps["type_a2"] += 1
-                elif ct_p == "B":
+                elif ct_p in ("B", "B1"):
                     ps["type_b"] += 1
                 elif ct_p == "C":
                     ps["type_c"] += 1
+                elif ct_p == "E":
+                    ps["type_e"] += 1
                 else:
                     ps["others"] += 1
             else:
+                ps["stuck"] += 1
                 if not r["has_sd_ld"]:
                     ps["pending_no_sd_ld"] += 1
+                    ps["sd_ld_not_pred"] += 1
+                elif not r["has_if"]:
+                    ps["ind_not_pred"] += 1
+                    ps["pending_other"] += 1
                 elif not r["has_feed"]:
                     ps["pending_no_feed"] += 1
+                    ps["feed_not_pred"] += 1
                 elif not r["has_name"]:
                     ps["pending_no_name"] += 1
+                    ps["cn_plus_1_dp_missing"] += 1
                 else:
+                    if not r.get("has_min_cdp", False):
+                        ps["cn_plus_1_dp_missing"] += 1
                     ps["pending_other"] += 1
                 ps["pending_total"] += 1
 
@@ -438,7 +501,7 @@ def compute_fwd_mis_snapshot(
             m["feed_pred"] += 1
             if r["curation_type"] in ("A1", "A2"):
                 m["feed_type_a"] += 1
-            elif r["curation_type"] == "B":
+            elif r["curation_type"] in ("B", "B1"):
                 m["feed_type_b"] += 1
             elif r["curation_type"] == "C":
                 m["feed_type_c"] += 1
@@ -493,13 +556,24 @@ def compute_fwd_mis_snapshot(
             else:
                 m["auto_published"] += 1
             m["total_published"] += 1
+            published_breakdown["total"] += 1
             ct = r["curation_type"]
-            if ct in ("A1", "A2"):
+            if ct == "A1":
                 m["pub_type_a"] += 1
-            elif ct == "B":
+                published_breakdown["type_a1"] += 1
+            elif ct == "A2":
+                m["pub_type_a"] += 1
+                published_breakdown["type_a2"] += 1
+            elif ct in ("B", "B1"):
                 m["pub_type_b"] += 1
+                published_breakdown["type_b1"] += 1
             elif ct == "C":
                 m["pub_type_c"] += 1
+                published_breakdown["type_c"] += 1
+            elif ct == "E":
+                published_breakdown["type_e"] += 1
+            else:
+                published_breakdown["others"] += 1
 
             auto_dp[0] += 1
             if hn: auto_dp[1] += 1
@@ -510,10 +584,30 @@ def compute_fwd_mis_snapshot(
             if r["has_other_sm"]: auto_dp[6] += 1
             if r["has_email"]: auto_dp[7] += 1
             if r["has_phone"]: auto_dp[8] += 1
-        elif r["is_sent_to_manual"]:
-            m["sent_to_manual"] += 1
         else:
-            m["not_published"] += 1
+            if r["is_sent_to_manual"]:
+                m["sent_to_manual"] += 1
+            else:
+                m["not_published"] += 1
+            # Mutually exclusive 4x3 Stuck Domains matrix
+            if not r["has_sd_ld"]:
+                st_key = "sd_ld_fail"
+            elif not r["has_if"]:
+                st_key = "industry_fail"
+            elif not r["has_feed"]:
+                st_key = "feed_fail"
+            else:
+                st_key = "cdp_fail"
+            any_dp = hn or hf or hh or hl or r["has_li"] or r["has_other_sm"] or r["has_email"] or r["has_phone"]
+            if not any_dp:
+                cdp_def = "no_data"
+            elif not hn:
+                cdp_def = "no_company_name"
+            else:
+                cdp_def = "single_or_optional"
+            stuck_stats["total"] += 1
+            stuck_stats[st_key]["total"] += 1
+            stuck_stats[st_key][cdp_def] += 1
 
     if gemini_call_stats is None and base_dir:
         try:
@@ -524,6 +618,16 @@ def compute_fwd_mis_snapshot(
     g_stats = gemini_call_stats if isinstance(gemini_call_stats, dict) else {}
     m["gemini_api_calls"] = int(g_stats.get("total_calls") or 0)
     g_by_type = dict(g_stats.get("by_type") or {})
+
+    cdp_source_stats: Dict[str, Dict[str, int]] = {}
+    if base_dir:
+        try:
+            from common.cdp_source_tracker import aggregate_cdp_sources
+            cdp_source_stats = aggregate_cdp_sources(date_iso=iso_date, base_dir=base_dir)
+        except Exception:
+            cdp_source_stats = {}
+
+    feed_stats_list = sorted(feed_stats_map.values(), key=lambda x: (-x["rejected"], -x["predicted"], x["feed_name"]))
 
     now_ist = datetime.datetime.now(_IST).strftime("%Y-%m-%d %H:%M:%S IST")
     return {
@@ -546,6 +650,10 @@ def compute_fwd_mis_snapshot(
             "total_calls": int(m["gemini_api_calls"]),
             "by_type": g_by_type,
         },
+        "cdp_source_stats": cdp_source_stats,
+        "feed_stats": feed_stats_list,
+        "stuck_stats": stuck_stats,
+        "published_breakdown": published_breakdown,
         "data_points": {"auto_dp": auto_dp},
         "payload_stats": payload_stats,
     }

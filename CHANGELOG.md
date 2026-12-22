@@ -1,6 +1,19 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-22] Central MIS Redesign (`144NmOh...` Template) & Upstream Telemetry
+Files changed:
+- `common/cdp_source_tracker.py` (new atomic daily per-sheet tracker `<base_dir>/Logs/cdp_sources_YYYY-MM-DD.json` normalizing 8 CDP fields × 6 sources)
+- `common/cpt_extractor.py`, `common/pipeline_engine.py`, `common/daily_lifecycle.py` (recorded winning source per CDP field as non-breaking `_field_sources`; flushed before midnight rollover snapshot)
+- `common/mis_snapshot_api.py` (mapped `E1` -> `E` with no `B2`; added `cdp_source_stats`, `feed_stats` w/ `SR`/`SS`, mutually exclusive 4×3 `stuck_stats`, `published_breakdown`, and expanded `payload_stats` with 22-col fields)
+- Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC` (`mis_template_layout.js`, `mis_template_writers.js`, `mis_data_sync.js`, `dashboard_api.js`, `dashboard.html`, `daily_mis_email.js`): exact `#3d85c6`/`#9fc5e8`/`#d9ead3`/`Arial` template styling, 6 visible tabs + 6 `1:1` hidden Longlists with automatic `Current Month + Last Month` pruning, parallel `UrlFetchApp.fetchAll()`, `FWD`/`OR` only (Projects inside `FWD`), Top-10 grouped/hidden feed rejections, `Main - MIS` §1–6 summary in Daily MIS email
+Reason:
+Implement the approved `144NmOh...` template redesign, simplify tab structure with automatic 2-month Longlist retention, maximize API-driven ground reality, and mirror categorizations across Sheets, Dashboard, and Email.
+Related tests:
+- `pytest -v Temp_Test/test_mis_template_telemetry.py Temp_Test/test_mis_snapshot_api.py Temp_Test/test_feed_check_retry_and_gemini_tracker.py Temp_Test/test_non_p0_feed_yes_cpt_routing.py Temp_Test/test_company_name_only_gate.py` (`21 passed`)
+- `node Temp_Test/test_mis_integrity_v2.cjs` (`8/8 passed`)
+- `node Temp_Test/test_mis_template_redesign.cjs` (`3/3 passed`)
+
 ## [2026-12-22] Feed Check 3-Try Retry, Gemini API Call Tracker, Per-Engine LLM Costing & Non-P0 Insufficient-CDP Routing
 Files changed:
 - `common/pipeline_stream.py` (removed unused `call_gemini_summary_fallback()` stub and `SUCCESS_GEMINI_FALLBACK` branch; failed NIM retries now return `FAILED` directly)
