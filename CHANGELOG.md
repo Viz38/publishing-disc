@@ -1,6 +1,28 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-22] Relax Publish Gate to `Company Name` Only & Gate Discovery Movements (Option B)
+Files changed:
+- `common/cdp_integration.py` (relaxed `is_cdp_ready_for_publish()` and `classify_manual_team_with_reason()` to require valid `Company Name` only; `FY`, `Address`, `LinkedIn` remain extracted/written when found)
+- `common/cpt_extractor.py` (aligned `compute_cdp_needs_manual()` to valid `Company Name` only)
+- `common/ie_router.py` (aligned `_record_needs_company()` to valid `Company Name` only)
+- `common/manual_router.py` (aligned `_is_cdp_rule7_complete()` to valid `Company Name` only)
+- `common/pipeline_engine.py` (added `is_valid_company_name()`, passed parallel `cdp_gate` Event into `Extract_AI_Engine_Output()` to skip `CF->IF`/`IF->PF` movements as `Skipped (No Company Name)` while preserving `SD/LD` in CF when `Company Name` is missing, excluded `SKIPPED (NO COMPANY NAME)` from 30-day snooze, and updated `build_non_p0_unable_to_publish_reason()`)
+- `Temp_Test/test_company_name_only_gate.py`, `Temp_Test/test_cdp_integration.py`, `Temp_Test/test_openrequest_or_snooze_p0.py`, `Temp_Test/test_operations_62col_e2e.py`, `Temp_Test/test_sd_ld_cdp_borders.py`
+Reason:
+On `21-12-2026`, `1,813` of `2,135` unpublished `Feed == Yes` domains already had `Company Name` (missing only `FY`/`Address`/`LinkedIn`), representing a `+46.5%` publish lift (`64.6% -> 94.7%`). Gating Discovery movements on `Company Name` ensures the remaining `~1.3%` stay untouched in CF with `SD/LD` saved instead of being moved and 30-day snoozed.
+Related tests:
+- `pytest -v Temp_Test/test_company_name_only_gate.py Temp_Test/test_cdp_integration.py Temp_Test/test_openrequest_or_snooze_p0.py Temp_Test/test_sd_ld_cdp_borders.py`
+
+## [2026-12-22] Backfill Deduplicated `20-12-2026` & `21-12-2026` MIS Rows & Build Disjoint `21-12-2026` API Snapshots
+Files changed:
+- `Temp_Test/build_dedup_snapshots_and_backfill.py` (gitignored script generating 4 strictly disjoint `mis_snapshot_2026-12-21.json` files under `Temp_Test/snapshots_2026-12-21/Sheet{1..4}/` from `discovery_cache_2026-12-22.csv` and upserting deduplicated rows into `Longlist (Processing)` `gid=1790464874` without `clearContents()`)
+- Live Sheet `1-uaHr9ngDRKHHJp66DkvaVbLYHVw-vkrXcLC3FvCes0` (`Longlist (Processing)`): appended `21-12-2026 FWD` (`48,732 / 27,716 / 3,903`, `LLM INR 547`), appended `21-12-2026 OR` (`297 / 297 / 185`), updated `20-12-2026 FWD` (`18,495 / 8,431 / 137`, `LLM INR 2,802`), updated `20-12-2026 OR` (`10 / 10 / 7`)
+Reason:
+Correct `20-12-2026`'s legacy `Processed > Fetched` rows and backfill `21-12-2026` after stripping `35,002` cross-sheet duplicates from pre-`d87f8ff` caches.
+Related tests:
+- Live Sheets readback verified (`20-12-2026` and `21-12-2026` invariants `0 <= pub <= proc <= fetched` all PASS)
+
 ## [2026-12-22] Fix Cross-Desktop Fleet Dedup CF Headers, Midnight Snapshot Date & Speed Up HTML Dashboard
 Files changed:
 - `common/fleet_deduplicator.py` (added `build_fleet_peer_headers()` sending `Authorization`, `User-Agent`, `CF-Access-Client-Id`, and `CF-Access-Client-Secret`; used in `fetch_fleet_peer_historical_domains()` and upgraded silent failures to warnings)

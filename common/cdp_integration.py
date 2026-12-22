@@ -181,7 +181,7 @@ def is_cdp_ready_for_publish(
       3. CF->IF Movement == DONE
       4. IF->PF Movement == DONE
       5. Hashtags Added non-empty
-      6. Company Name valid AND >= 1 of (Founded Year, Address, LinkedIn) valid
+      6. Valid Company Name present (FY, Address, LinkedIn written when found, not required to publish)
     """
     from common.sr_integration import is_valid_sd_ld
 
@@ -203,19 +203,9 @@ def is_cdp_ready_for_publish(
     if eligible_cpt and str(eligible_cpt).strip().lower() == "no":
         return False
 
-    invalid = {"", "-", VAL_NOT_FOUND, VAL_MISMATCH}
+    invalid = {"", "-", VAL_NOT_FOUND, VAL_MISMATCH, "NO_DATA", "PARKED_LLM", "N/A", "NONE", "NULL"}
     cn = str(cdp_res.get("company_name") or "").strip()
-    if cn.upper() in invalid:
-        return False
-    fy_val = str(cdp_res.get("fy") or "").strip()
-    addr_val = str(cdp_res.get("address") or "").strip()
-    li_val = str(cdp_res.get("linkedin") or "").strip()
-    other_valid = sum([
-        1 if (fy_val.upper() not in invalid and bool(_YEAR_RE.fullmatch(fy_val))) else 0,
-        1 if (addr_val.upper() not in invalid and len(addr_val) >= 3) else 0,
-        1 if (li_val.upper() not in invalid and "linkedin.com/" in li_val.lower()) else 0,
-    ])
-    return other_valid >= 1
+    return cn.upper() not in invalid
 
 
 def classify_manual_team_with_reason(
@@ -260,7 +250,7 @@ def classify_manual_team_with_reason(
     if not is_valid_sd_ld(sd, ld):
         return "SR - Manual", "SD/LD not generated"
 
-    invalid = {"", "-", VAL_NOT_FOUND, VAL_MISMATCH}
+    invalid = {"", "-", VAL_NOT_FOUND, VAL_MISMATCH, "NO_DATA", "PARKED_LLM", "N/A", "NONE", "NULL"}
     cn = str(cdp_res.get("company_name") or "").strip().upper()
     fy_val = str(cdp_res.get("fy") or "").strip()
     addr_val = str(cdp_res.get("address") or "").strip()
@@ -274,9 +264,7 @@ def classify_manual_team_with_reason(
         missing_core.append("Linkedin")
     found_core = 3 - len(missing_core)
     if cn in invalid:
-        return "CPT - Manual", f"Missing Company Name; missing core CDP: {', '.join(missing_core)}"
-    if found_core < 1:
-        return "CPT - Manual", f"Only {found_core}/3 core CDP fields found; missing: {', '.join(missing_core)}"
+        return "CPT - Manual", "Missing Company Name"
 
     return "", ""
 

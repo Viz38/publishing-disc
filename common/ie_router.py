@@ -669,10 +669,8 @@ def _record_needs_company(rec: Dict[str, Any]) -> bool:
         return True
     if role == "curation":
         return False
-    if not _clean(rec.get("company_name")):
-        return True
-    missing_sec = sum(1 for k in ("fy", "address", "linkedin") if not _clean(rec.get(k)))
-    return missing_sec >= 3
+    invalid = {"", "-", "NOT FOUND", "MISMATCH", "NO_DATA", "PARKED_LLM", "N/A", "NONE", "NULL"}
+    return _clean(rec.get("company_name")).upper() in invalid
 
 
 async def dispatch_manual_curation_batches(

@@ -158,14 +158,17 @@ def build_non_p0_unable_to_publish_reason(
     elif not both_movements_done:
         missing_parts.append("Discovery classification/movement incomplete")
 
-    if not str(cdp.get("company_name") or "").strip():
+    if not is_valid_company_name(cdp.get("company_name", "")):
         missing_parts.append("Company Name")
-    has_aux = any(str(cdp.get(k) or "").strip() for k in ("fy", "address", "linkedin"))
-    if not has_aux:
-        missing_parts.append("FY/Address/LinkedIn")
 
     detail = ", ".join(missing_parts) if missing_parts else "required publish data points missing"
     return f"Automation attempted (Non-P0) - unable to publish (missing: {detail}) - snoozed for 30 days"
+
+
+def is_valid_company_name(val: Any) -> bool:
+    """Returns True when Company Name is non-empty and not a sentinel/invalid token."""
+    s = str(val or "").strip().upper()
+    return s not in {"", "-", "NOT FOUND", "MISMATCH", "NO_DATA", "PARKED_LLM", "N/A", "NONE", "NULL"}
 
 
 def classify_scrape_snooze(
@@ -612,7 +615,7 @@ def is_row_fully_completed(row: list) -> bool:
         return False
 
     # If movements are DONE but domain is not yet published AND now qualifies under CDP rules
-    # (Company Name + >=1 of FY/Address/LinkedIn), reopen it so the engine publishes & hands off to SS.
+    # (valid Company Name), reopen it so the engine publishes & hands off to SS.
     if not pub_st and len(row) > COL_LINKEDIN:
         cdp_snapshot = {
             "company_name": str(row[COL_COMPANY_NAME] or "").strip(),
@@ -4435,7 +4438,7 @@ except Exception as _e:
 
 
 
-async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_SHEET_NAME,cache_id_IF_Prediction,token_IF_Prediction,date_IF_Prediction,status_IF_Prediction,exp_date_IF_Prediction,  config_funnel_prompt,config_funnel_id_prompt,config_funnel_name_prompt,config_funnel_name_Feed_Cached_prompt,config_funnel_name_Feed_Cached_API_Token,config_funnel_name_Feed_Cached_Model,config_funnel_name_Feed_Cached_Gen_Date,config_funnel_name_Feed_Cached_Final_Status,token_rotator,mode="full",session=None,precomputed_summary=None):
+async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_SHEET_NAME,cache_id_IF_Prediction,token_IF_Prediction,date_IF_Prediction,status_IF_Prediction,exp_date_IF_Prediction,  config_funnel_prompt,config_funnel_id_prompt,config_funnel_name_prompt,config_funnel_name_Feed_Cached_prompt,config_funnel_name_Feed_Cached_API_Token,config_funnel_name_Feed_Cached_Model,config_funnel_name_Feed_Cached_Gen_Date,config_funnel_name_Feed_Cached_Final_Status,token_rotator,mode="full",session=None,precomputed_summary=None,cdp_gate=None):
 
     start_time = datetime.datetime.now()
     today_date = datetime.datetime.now()
@@ -5178,8 +5181,31 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
 
     combined_hashtags_list = list(existing_bb_tags or existing_input_tags)
 
+    # Option B Company Name gate: do NOT perform Discovery movements (CF->IF, IF->PF) when
+    # Company Name is missing so the domain stays untouched in CF and can be re-picked later
+    # with SD/LD preserved (zero undo calls, zero 30-day snooze).
+    missing_company_name_skip = False
+    if (
+        cdp_gate is not None
+        and not is_feed_rejected
+        and has_all_four_discovery_fields
+        and not terminal_action_preview
+        and mode not in ("phase2", "phase3")
+        and safe_str(cf_if_status).strip().upper() != "DONE"
+    ):
+        await cdp_gate["ready"].wait()
+        if not is_valid_company_name(cdp_gate.get("company_name", "")):
+            missing_company_name_skip = True
+            cf_if_status = "Skipped (No Company Name)"
+            if_pf_status = "Skipped (No Company Name)"
+            logging.info(
+                f"🛡️ Bypassing Discovery movements for {domain} (Missing Company Name; keeping SD/LD and leaving in CF for repick)."
+            )
+
     if is_feed_rejected:
         logging.info(f"🛡️ Bypassing Discovery Actions for {domain} (Feed Check: {feed_check_result}).")
+    elif missing_company_name_skip:
+        pass
     elif not has_all_four_discovery_fields and not terminal_action_preview:
         logging.info(
             f"🛡️ Discovery Actions gated for {domain}: requires Industry ({bool(industry_funnel_id)}), "
@@ -6205,7 +6231,10 @@ async def Integrated_Process_domain(
             geminiRawDataInput = geminiRawDataInput[:49000]
             geminiRevQuerySum = geminiRevQuerySum[:49000]
 
-            # Parallel Fan-Out: Branch A (Discovery + SR) & Branch B (CDP) sharing scraped raw_data
+            # Parallel Fan-Out: Branch A (Discovery + SR) & Branch B (CDP) sharing scraped raw_data.
+            # Pass cdp_gate so Branch A waits ONLY right before Discovery movements (CF->IF / IF->PF)
+            # to verify Company Name exists without adding latency to LLM/SR steps.
+            cdp_gate = {"ready": asyncio.Event(), "company_name": ""} if mode == "full" else None
             branch_a = Extract_AI_Engine_Output(
                 rowData, scrappingBeautySoup, SHEET_ID, EXTRACTING_SHEET_NAME,
                 cache_id_IF_Prediction, token_IF_Prediction, date_IF_Prediction,
@@ -6216,17 +6245,25 @@ async def Integrated_Process_domain(
                 config_funnel_name_Feed_Cached_Final_Status, token_rotator,
                 mode=mode,
                 session=session,
-                precomputed_summary=precomputed_summary
+                precomputed_summary=precomputed_summary,
+                cdp_gate=cdp_gate,
             )
             if mode == "full":
-                branch_b = extract_company_data_points(
-                    session=session,
-                    domain=domain,
-                    cleaned_text=scrappingBeautySoup,
-                    raw_html=(tc_raw_html or wf_raw_html),
-                    tr_client=TRACXN_CLIENT if 'TRACXN_CLIENT' in globals() else None,
-                )
-                AI_Engine_Output_Result, cdp_res = await asyncio.gather(branch_a, branch_b)
+                async def _run_cdp_with_gate():
+                    res = {}
+                    try:
+                        res = await extract_company_data_points(
+                            session=session,
+                            domain=domain,
+                            cleaned_text=scrappingBeautySoup,
+                            raw_html=(tc_raw_html or wf_raw_html),
+                            tr_client=TRACXN_CLIENT if 'TRACXN_CLIENT' in globals() else None,
+                        )
+                    finally:
+                        cdp_gate["company_name"] = (res or {}).get("company_name", "") if isinstance(res, dict) else ""
+                        cdp_gate["ready"].set()
+                    return res
+                AI_Engine_Output_Result, cdp_res = await asyncio.gather(branch_a, _run_cdp_with_gate())
                 cdp_res = cdp_res if isinstance(cdp_res, dict) else {}
             else:
                 AI_Engine_Output_Result = await branch_a
@@ -6468,8 +6505,8 @@ async def Integrated_Process_domain(
                 not row_is_p0
                 and mode == "full"
                 and cdp_pub_status != "Published"
-                and str(cf_if_status).strip().upper() not in ("SNOOZED", "MARKED_IRRELEVANT", "ESCALATED", "SKIPPED_UNASSIGNABLE")
-                and str(if_pf_status).strip().upper() not in ("SNOOZED", "SKIPPED_UNASSIGNABLE")
+                and str(cf_if_status).strip().upper() not in ("SNOOZED", "MARKED_IRRELEVANT", "ESCALATED", "SKIPPED_UNASSIGNABLE", "SKIPPED (NO COMPANY NAME)")
+                and str(if_pf_status).strip().upper() not in ("SNOOZED", "SKIPPED_UNASSIGNABLE", "SKIPPED (NO COMPANY NAME)")
                 and os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() == "true"
                 and dpid
                 and 'TRACXN_CLIENT' in globals()
