@@ -96,6 +96,7 @@ MIS_METRIC_KEYS: Tuple[str, ...] = (
     "feed_rejected",
     "tc_pages_scraped",
     "waterfall_scraped",
+    "gemini_api_calls",
 )
 
 _SKIP_CDP = {"", "-", "NOT FOUND", "MISMATCH", "NO_DATA", "PARKED_LLM", "N/A", "NONE", "NULL"}
@@ -400,6 +401,8 @@ def compute_or_mis_snapshot(
     ie_rows: Optional[Sequence[Sequence[Any]]] = None,
     ie_assigned_override: Optional[int] = None,
     ie_completed_override: Optional[int] = None,
+    base_dir: Optional[str] = None,
+    gemini_call_stats: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Compute canonical v1 MIS snapshot strictly filtered to `rowDate == snapshot_date`."""
     iso_date, dmy_date = normalize_snapshot_date(snapshot_date)
@@ -625,6 +628,16 @@ def compute_or_mis_snapshot(
     if ie_completed_override is not None:
         m["ie_completed"] = int(ie_completed_override)
 
+    if gemini_call_stats is None and base_dir:
+        try:
+            from common.gemini_call_tracker import get_gemini_call_stats
+            gemini_call_stats = get_gemini_call_stats(date_iso=iso_date, base_dir=base_dir)
+        except Exception:
+            gemini_call_stats = None
+    g_stats = gemini_call_stats if isinstance(gemini_call_stats, dict) else {}
+    m["gemini_api_calls"] = int(g_stats.get("total_calls") or 0)
+    g_by_type = {str(k): int(v or 0) for k, v in (g_stats.get("by_type") or {}).items()}
+
     now_ist = datetime.datetime.now(_IST).strftime("%Y-%m-%d %H:%M:%S IST")
     return {
         "meta": {
@@ -642,6 +655,10 @@ def compute_or_mis_snapshot(
             "source": source,
         },
         "metrics": m,
+        "gemini_usage": {
+            "total_calls": int(m["gemini_api_calls"]),
+            "by_type": g_by_type,
+        },
         "data_points": {"auto_dp": auto_dp},
         "payload_stats": payload_stats,
     }
@@ -873,6 +890,7 @@ def build_and_save_or_mis_snapshot_live(
         ie_rows=ie_rows,
         ie_assigned_override=ie_assigned,
         ie_completed_override=ie_completed,
+        base_dir=base_dir,
     )
     save_mis_snapshot(base_dir, snap)
     return snap
@@ -931,7 +949,30 @@ def register_mis_snapshot_routes(
         )
         return JSONResponse(content=snap)
 
+    async def _get_gemini_calls(date: Optional[str] = None):
+        from common.gemini_call_tracker import get_gemini_call_stats
+        try:
+            iso_date, dmy_date = normalize_snapshot_date(date)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        stats = await asyncio.to_thread(get_gemini_call_stats, iso_date, base_dir)
+        return {
+            "engine": f"{engine_name}-{sheet_num}",
+            "sheet_id": sheet_id,
+            "date_iso": iso_date,
+            "date_dmy": dmy_date,
+            "total_calls": int(stats.get("total_calls") or 0),
+            "by_type": dict(stats.get("by_type") or {}),
+            "updated_at_ist": stats.get("updated_at_ist", ""),
+        }
+
     for prefix in prefixes:
+        app.add_api_route(
+            f"{prefix}/gemini-calls",
+            _get_gemini_calls,
+            methods=["GET"],
+            dependencies=[Depends(verify_token_dep)],
+        )
         app.add_api_route(
             f"{prefix}/mis-snapshot",
             _get_snapshot,

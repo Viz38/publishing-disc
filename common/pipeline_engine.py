@@ -65,6 +65,7 @@ from common.schema_constants import (
     is_sdld_insufficient,
     split_sd_ld,
 )
+from common.gemini_call_tracker import init_gemini_call_tracker, record_gemini_call
 
 import asyncio
 import aiohttp
@@ -108,6 +109,7 @@ max_threads = os.cpu_count()
 CURRENT_SHEET_NUM = 1
 _SHEET_DIR = os.path.join(_ROOT_DIR, "Sheet1")
 BASE_DIR = _SHEET_DIR
+init_gemini_call_tracker(_SHEET_DIR)
 LOGS_DIR = os.path.join(BASE_DIR, 'Logs')
 PROGRESS_FILE = os.path.join(BASE_DIR, '.progress.json')
 STOP_FILE = os.path.join(BASE_DIR, '.stop_requested')
@@ -529,6 +531,7 @@ async def _run_feed_verification_check(
             "generationConfig": {"temperature": 0.0, "maxOutputTokens": 512},
         }
         async with session.post(fc_url, json=fc_payload, timeout=30, ssl=False) as fc_resp:
+            record_gemini_call("feed_check")
             if fc_resp.status == 200:
                 fc_json = await fc_resp.json()
                 return (
@@ -1774,6 +1777,7 @@ def Gemini_API(promptMsg, Gemini_Token=GEMINI_TOKEN):
     }
 
     try:
+        record_gemini_call("direct")
         response = requests.post(url, headers=headers, data=json.dumps(formData))
         response.raise_for_status()
         json_response = response.json()
@@ -1810,6 +1814,7 @@ async def Gemini_API_ASYNC_Live_And_Working(promptMsg, Gemini_Token=GEMINI_TOKEN
 
     try:
         async with aiohttp.ClientSession() as session:
+            record_gemini_call("direct")
             async with session.post(url, headers=headers, json=formData) as response:
                 response.raise_for_status()
                 json_response = await response.json()
@@ -1822,7 +1827,7 @@ async def Gemini_API_ASYNC_Live_And_Working(promptMsg, Gemini_Token=GEMINI_TOKEN
         return ""
 
 # async def Gemini_API_WAIT_AND_HOLD(promptMsg, Gemini_Token="YOUR_TOKEN", timeout_limit=60):
-async def Gemini_API_ASYNC(promptMsg, Gemini_Token=GEMINI_TOKEN, timeout_limit=60, session: aiohttp.ClientSession = None, max_retries: int = 4):
+async def Gemini_API_ASYNC(promptMsg, Gemini_Token=GEMINI_TOKEN, timeout_limit=60, session: aiohttp.ClientSession = None, max_retries: int = 4, call_type: str = "other"):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key={Gemini_Token}"
 
     formData = {
@@ -1853,6 +1858,7 @@ async def Gemini_API_ASYNC(promptMsg, Gemini_Token=GEMINI_TOKEN, timeout_limit=6
         for attempt in range(1, max_retries + 1):
             try:
                 ssl_gemini = False if _nim_use_unverified_ssl else get_nim_ssl_context()
+                record_gemini_call(call_type)
                 async with active_sess.post(url, headers=headers, json=formData, timeout=timeout, ssl=ssl_gemini) as response:
                     if response.status == 200:
                         json_res = await response.json()
@@ -1901,7 +1907,7 @@ async def Gemini_API_ASYNC(promptMsg, Gemini_Token=GEMINI_TOKEN, timeout_limit=6
                 pass
     
 
-async def Gemini_API_WITH_CACHE(user_input_msg, Gemini_Token, cache_name, timeout_limit=60, session: aiohttp.ClientSession = None, max_retries: int = 3):
+async def Gemini_API_WITH_CACHE(user_input_msg, Gemini_Token, cache_name, timeout_limit=60, session: aiohttp.ClientSession = None, max_retries: int = 3, call_type: str = "other"):
     # Model must match the one used to create the cache
     model_id = "gemini-3.1-flash-lite"
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={Gemini_Token}"
@@ -1939,6 +1945,7 @@ async def Gemini_API_WITH_CACHE(user_input_msg, Gemini_Token, cache_name, timeou
         for attempt in range(1, max_retries + 1):
             try:
                 ssl_gemini = False if _nim_use_unverified_ssl else get_nim_ssl_context()
+                record_gemini_call(call_type)
                 async with active_sess.post(url, headers=headers, json=formData, timeout=timeout, ssl=ssl_gemini) as response:
                     if response.status == 200:
                         json_res = await response.json()

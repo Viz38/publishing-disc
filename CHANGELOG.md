@@ -1,6 +1,21 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-22] Track Daily Gemini API Calls in OR-Engine MIS Snapshot API (Parity with Operations)
+Files changed:
+- `common/gemini_call_tracker.py` (new, ported from `origin/Operations`)
+- `common/pipeline_engine.py`
+- `common/mis_snapshot_api.py`
+- `Temp_Test/test_or_mis_snapshot_api.py` (local test; gitignored under `Temp_Test/`)
+Reason:
+1. Ported `common/gemini_call_tracker.py` (atomic daily counter persisted to `<base_dir>/Logs/gemini_calls_YYYY-MM-DD.json`) from `origin/Operations`.
+2. Wired `init_gemini_call_tracker(_SHEET_DIR)` and `record_gemini_call()` into all Gemini `generateContent` call sites in `common/pipeline_engine.py` (feed verification, sync/async direct calls, `Gemini_API_ASYNC`, and `Gemini_API_WITH_CACHE`).
+3. Added `"gemini_api_calls"` metric key, `"gemini_usage": {"total_calls", "by_type"}` block, and `GET /discovery/gemini-calls` + `GET /sheet1/gemini-calls` endpoints to `common/mis_snapshot_api.py` matching `origin/Operations`.
+4. Confirmed local `.env` has only `GEMINI_API_KEY` and `GEMINI_TOKEN` set to the requested OR Gemini key.
+Related tests:
+- `python3 -m py_compile common/gemini_call_tracker.py common/pipeline_engine.py common/mis_snapshot_api.py` (PASS)
+- `python3 -m unittest Temp_Test/test_or_mis_snapshot_api.py -v` (PASS)
+
 ## [2026-12-22] Reject Parent-Domain Subdomains as "Already Published (single dot)", Reject Placeholder DP IDs & Clean Leading Commas
 Files changed:
 - `common/domain_creator.py`
