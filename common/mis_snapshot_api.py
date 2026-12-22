@@ -406,11 +406,8 @@ def compute_fwd_mis_snapshot(
             pkeys.append(f"{fg}||{sf}")
         ps_list = [_pstat(k) for k in dict.fromkeys(pkeys)]
 
-        if r["feed_verif"].startswith("yes") and r["has_if"] and r["has_feed"]:
-            m["feed_accepted"] += 1
-            if (not r["is_published"]) and (not r.get("has_min_cdp", False)):
-                m["feed_yes_insufficient_cdp"] += 1
-        elif r["feed_verif"].startswith("no") and r["has_if"] and r["has_feed"]:
+        b = r["bucket"]
+        if r["feed_verif"].startswith("no") and r["has_if"] and r["has_feed"]:
             m["feed_rejected"] += 1
 
         if r["has_feed"] and r.get("feed_name"):
@@ -427,12 +424,11 @@ def compute_fwd_mis_snapshot(
                 }
                 feed_stats_map[fname] = fent
             fent["predicted"] += 1
-            if r["feed_verif"].startswith("yes"):
+            if b == "accepted" and r["feed_verif"].startswith("yes"):
                 fent["accepted"] += 1
             elif r["feed_verif"].startswith("no"):
                 fent["rejected"] += 1
 
-        b = r["bucket"]
         is_rejected = b in reject_buckets
         for ps in ps_list:
             ps["processed"] += 1
@@ -505,6 +501,10 @@ def compute_fwd_mis_snapshot(
                 m["feed_type_b"] += 1
             elif r["curation_type"] == "C":
                 m["feed_type_c"] += 1
+            if r["feed_verif"].startswith("yes") and r["has_if"]:
+                m["feed_accepted"] += 1
+                if (not r["is_published"]) and (not r.get("has_min_cdp", False)):
+                    m["feed_yes_insufficient_cdp"] += 1
         else:
             m["feed_fail"] += 1
 

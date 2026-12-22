@@ -1,6 +1,14 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-22] Fix `feed_accepted` / `feed_yes_insufficient_cdp` / `feed_stats.accepted` Filter Alignment
+Files changed:
+- `common/mis_snapshot_api.py` (moved `feed_accepted` and `feed_yes_insufficient_cdp` increments inside `b == "accepted"` and `has_feed`; gated `feed_stats.accepted` on `b == "accepted"`; kept `feed_rejected` and `feed_stats.rejected` for `feed_verif="no"` rows to match `mis_data_sync.js`)
+Reason:
+Prevent rejected/redirecting/irrelevant rows carrying stale `Feed Check = Yes` from inflating `feed_accepted` above `feed_pred` (fixing `>100%` ratios like `FWD-1: 4,041 > 3,861`).
+Related tests:
+- `pytest -v Temp_Test/test_mis_template_telemetry.py Temp_Test/test_mis_snapshot_api.py Temp_Test/test_feed_check_retry_and_gemini_tracker.py Temp_Test/test_non_p0_feed_yes_cpt_routing.py Temp_Test/test_company_name_only_gate.py` (`22 passed`, incl. new `test_feed_accepted_never_exceeds_feed_pred_on_rejected_rows`)
+
 ## [2026-12-22] Central MIS Redesign (`144NmOh...` Template) & Upstream Telemetry
 Files changed:
 - `common/cdp_source_tracker.py` (new atomic daily per-sheet tracker `<base_dir>/Logs/cdp_sources_YYYY-MM-DD.json` normalizing 8 CDP fields × 6 sources)
