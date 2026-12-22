@@ -57,6 +57,7 @@ from common.website_classifier import classify_website, TERMINAL_SKIP_STATUSES
 from common.cdp_integration import classify_manual_team_with_reason, is_cdp_ready_for_publish, publish_cdp_to_tracxn_async, run_cdp_for_domain_async
 from common.cpt_extractor import compute_cdp_needs_manual, execute_cpt_write_api, extract_company_data_points
 from common.daily_lifecycle import is_waterfall_only_today
+from common.gemini_call_tracker import init_gemini_call_tracker, record_gemini_call
 from common.sheet_registry import get_main_sheet_ids, get_sheet_id, get_sheet_str
 from common.redirecting_exporter import push_redirecting_domains_to_sheet, resolve_or_create_primary_domain
 from common.ss_handoff import push_published_domains_to_ss
@@ -377,6 +378,7 @@ def configure_engine(sheet_num: int = 1, sheet_dir: str = None, sheet_id: str = 
         f"NIM SD/LD={len(NIM_SD_LD_KEY_MANAGER.keys)}, IF={len(NIM_IF_KEY_MANAGER.keys)}, "
         f"Feed={len(NIM_FEED_KEY_MANAGER.keys)}, TotalNIM={len(NIM_KEY_MANAGER.keys)}"
     )
+    init_gemini_call_tracker(_SHEET_DIR)
 
     return {
         "sheet_num": sheet_num,
@@ -1642,6 +1644,7 @@ def Gemini_API(promptMsg, Gemini_Token=GEMINI_TOKEN):
     }
 
     try:
+        record_gemini_call("direct")
         response = requests.post(url, headers=headers, data=json.dumps(formData))
         response.raise_for_status()
         json_response = response.json()
@@ -1678,6 +1681,7 @@ async def Gemini_API_ASYNC_Live_And_Working(promptMsg, Gemini_Token=GEMINI_TOKEN
 
     try:
         async with aiohttp.ClientSession() as session:
+            record_gemini_call("direct")
             async with session.post(url, headers=headers, json=formData) as response:
                 response.raise_for_status()
                 json_response = await response.json()
@@ -1690,7 +1694,7 @@ async def Gemini_API_ASYNC_Live_And_Working(promptMsg, Gemini_Token=GEMINI_TOKEN
         return ""
 
 # async def Gemini_API_WAIT_AND_HOLD(promptMsg, Gemini_Token="YOUR_TOKEN", timeout_limit=60):
-async def Gemini_API_ASYNC(promptMsg, Gemini_Token=GEMINI_TOKEN, timeout_limit=60, session: aiohttp.ClientSession = None):
+async def Gemini_API_ASYNC(promptMsg, Gemini_Token=GEMINI_TOKEN, timeout_limit=60, session: aiohttp.ClientSession = None, call_type: str = "direct"):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key={Gemini_Token}"
 
     formData = {
@@ -1718,6 +1722,7 @@ async def Gemini_API_ASYNC(promptMsg, Gemini_Token=GEMINI_TOKEN, timeout_limit=6
         active_sess = aiohttp.ClientSession(timeout=timeout, connector=aiohttp.TCPConnector(ssl=get_nim_ssl_context()))
         close_sess = True
     try:
+        record_gemini_call(call_type)
         async with active_sess.post(url, headers=headers, json=formData, timeout=timeout, ssl=False) as response:
                 if response.status == 200:
                     json_res = await response.json()
@@ -1750,7 +1755,7 @@ async def Gemini_API_ASYNC(promptMsg, Gemini_Token=GEMINI_TOKEN, timeout_limit=6
                 pass
     
 
-async def Gemini_API_WITH_CACHE(user_input_msg, Gemini_Token, cache_name, timeout_limit=60, session: aiohttp.ClientSession = None, max_retries: int = 3):
+async def Gemini_API_WITH_CACHE(user_input_msg, Gemini_Token, cache_name, timeout_limit=60, session: aiohttp.ClientSession = None, max_retries: int = 3, call_type: str = "feed_pred"):
     # Model must match the one used to create the cache
     model_id = "gemini-3.1-flash-lite"
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={Gemini_Token}"
@@ -1787,6 +1792,7 @@ async def Gemini_API_WITH_CACHE(user_input_msg, Gemini_Token, cache_name, timeou
     try:
         for attempt in range(1, max_retries + 1):
             try:
+                record_gemini_call(call_type)
                 async with active_sess.post(url, headers=headers, json=formData, timeout=timeout, ssl=False) as response:
                     if response.status == 200:
                         json_res = await response.json()
@@ -4331,7 +4337,11 @@ async def run_feed_check_verification_async(
     centralised_prompts: Optional[dict] = None,
     gemini_token: str = GEMINI_TOKEN,
 ) -> str:
-    """Single-pass Feed Check via FEED_CHECK_SPECIFIC_MODEL / FEED_CHECK_GENERAL_MODEL using cleaned scraped raw data."""
+    """Feed Check via FEED_CHECK_SPECIFIC_MODEL / FEED_CHECK_GENERAL_MODEL.
+
+    Retries up to 2 additional times (max 3 total attempts including initial) when the verdict is
+    "No" (or empty/transient error), short-circuiting immediately on "Yes".
+    """
     if not feed_name or not summary or not gemini_token or session is None:
         return ""
     cp_fc = centralised_prompts if isinstance(centralised_prompts, dict) else {}
@@ -4368,28 +4378,54 @@ async def run_feed_check_verification_async(
         lambda m: _ph_map.get(m.group(0), m.group(0)),
         fc_prompt,
     )
-    fc_temp = float(os.getenv("GEMINI_FEED_CHECK_TEMP", "0") or 0.0)
+    base_temp = float(os.getenv("GEMINI_FEED_CHECK_TEMP", "0") or 0.0)
+    raw_temps = os.getenv("FEED_CHECK_RETRY_TEMPS", f"{base_temp},{base_temp},{base_temp}").strip()
     try:
-        fc_url = f"https://generativelanguage.googleapis.com/v1beta/models/{fc_model}:generateContent?key={gemini_token}"
-        fc_payload = {
-            "system_instruction": {"parts": [{"text": fc_prompt}]},
-            "contents": [{"parts": [{"text": f"Domain: {domain}\nFeed Name: {feed_name}\n\nWebsite Extract:\n{summary}"}]}],
-            "generationConfig": {"temperature": fc_temp, "maxOutputTokens": 2048},
-        }
-        async with session.post(fc_url, json=fc_payload, timeout=aiohttp.ClientTimeout(total=30), ssl=False) as fc_resp:
-            if fc_resp.status == 200:
-                fc_json = await fc_resp.json()
-                raw_fc = (
-                    (fc_json or {}).get("candidates", [{}])[0]
-                    .get("content", {})
-                    .get("parts", [{}])[0]
-                    .get("text", "")
-                    .strip()
-                )
-                return parse_feed_check_verdict(raw_fc)
-    except Exception as fc_err:
-        logging.warning(f"Feed Verification (Col AP) failed for {domain}: {fc_err}")
-    return ""
+        retry_temps = [float(x.strip()) for x in raw_temps.split(",") if x.strip()]
+    except Exception:
+        retry_temps = [base_temp, base_temp, base_temp]
+    if not retry_temps:
+        retry_temps = [base_temp]
+    try:
+        max_attempts = max(1, min(3, int(os.getenv("FEED_CHECK_MAX_ATTEMPTS", "3") or 3)))
+    except Exception:
+        max_attempts = 3
+
+    fc_url = f"https://generativelanguage.googleapis.com/v1beta/models/{fc_model}:generateContent?key={gemini_token}"
+    last_verdict = ""
+    for attempt in range(max_attempts):
+        fc_temp = retry_temps[min(attempt, len(retry_temps) - 1)]
+        try:
+            fc_payload = {
+                "system_instruction": {"parts": [{"text": fc_prompt}]},
+                "contents": [{"parts": [{"text": f"Domain: {domain}\nFeed Name: {feed_name}\n\nWebsite Extract:\n{summary}"}]}],
+                "generationConfig": {"temperature": fc_temp, "maxOutputTokens": 2048},
+            }
+            record_gemini_call("feed_check")
+            async with session.post(fc_url, json=fc_payload, timeout=aiohttp.ClientTimeout(total=30), ssl=False) as fc_resp:
+                if fc_resp.status == 200:
+                    fc_json = await fc_resp.json()
+                    raw_fc = (
+                        (fc_json or {}).get("candidates", [{}])[0]
+                        .get("content", {})
+                        .get("parts", [{}])[0]
+                        .get("text", "")
+                        .strip()
+                    )
+                    verdict = parse_feed_check_verdict(raw_fc)
+                    if verdict == "Yes":
+                        if attempt > 0:
+                            logging.info(f"Feed Verification recovered to Yes on retry {attempt + 1}/{max_attempts} for {domain} (temp={fc_temp})")
+                        return "Yes"
+                    if verdict == "No":
+                        last_verdict = "No"
+                        if attempt + 1 < max_attempts:
+                            logging.info(f"Feed Verification returned No (attempt {attempt + 1}/{max_attempts}, temp={fc_temp}) for {domain}; retrying...")
+                            continue
+                        return "No"
+        except Exception as fc_err:
+            logging.warning(f"Feed Verification (Col AP) attempt {attempt + 1}/{max_attempts} failed for {domain}: {fc_err}")
+    return last_verdict
 funnel_name_map, funnel_id_map, funnel_num_map = build_default_funnel_maps()
 config_funnel_prompt = {"FunnelIdPromptMap": {}, "FunnelNamePromptMap": {}, "Feed_cache_Id": {}, "Feed_cache_Info_API_Token": {}, "Feed_cache_Info_Model": {}, "Feed_cache_Info_Gen_Date": {}, "Feed_cache_Info_Final_Status": {}}
 config_funnel_id_prompt = {}
@@ -4745,7 +4781,7 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
                         output_data_if_llm_model = if_model
 
                 if not output_data_if and base_prompt_for_if and GEMINI_TOKEN:
-                    gem_if = await Gemini_API_ASYNC(input_data_for_if, GEMINI_TOKEN, session=session)
+                    gem_if = await Gemini_API_ASYNC(input_data_for_if, GEMINI_TOKEN, session=session, call_type="if_pred")
                     if isinstance(gem_if, dict):
                         output_data_if_input_Token = gem_if.get("input_Token", "")
                         output_data_if_thought_Token = gem_if.get("thinking_Token", "")
@@ -5020,16 +5056,16 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
                     )
                     if use_feed_cache:
                         try:
-                            output_data_feed = await Gemini_API_WITH_CACHE(input_sumry_for_feed, GEMINI_TOKEN, base_prompt_for_feed_cache_id, session=session)
+                            output_data_feed = await Gemini_API_WITH_CACHE(input_sumry_for_feed, GEMINI_TOKEN, base_prompt_for_feed_cache_id, session=session, call_type="feed_pred")
                         except Exception as e_fcache:
                             logging.warning(f"⚠️ Feed Prediction Cache failed ({e_fcache}). Seamlessly falling back to direct Gemini_API_ASYNC for {domain}...")
-                            output_data_feed = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
+                            output_data_feed = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session, call_type="feed_pred")
                     else:
-                        output_data_feed = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
+                        output_data_feed = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session, call_type="feed_pred")
 
                     if isinstance(output_data_feed, dict) and not output_data_feed.get("output"):
                         logging.warning(f"⚠️ Feed Prediction output empty. Retrying direct Gemini_API_ASYNC for {domain}...")
-                        output_data_feed = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
+                        output_data_feed = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session, call_type="feed_pred")
 
                     if isinstance(output_data_feed, dict):
                         output_data_feed_input_Token = output_data_feed.get("input_Token", "")
@@ -6504,9 +6540,19 @@ async def Integrated_Process_domain(
             else:
                 cdp_pub_status = ""
 
+            # Any domain with Feed Check == "Yes" that lacks min publish CDP goes to CPT - Manual
+            # irrespective of P0 vs Non-P0 (and skips the 30-day Non-P0 snooze).
+            from common.cdp_rules import missing_publish_cdp as _missing_pub_cdp
+            _feed_yes_flag = str(feed_check_result or "").strip().lower().startswith("yes")
+            _missing_cdp_list = _missing_pub_cdp(cdp_res)
+            is_feed_yes_insufficient_cdp = bool(
+                _feed_yes_flag and _missing_cdp_list and cdp_pub_status != "Published"
+            )
+
             # Automation attempted (Non-P0) - unable to publish (missing data points / Feed Check No) -> snooze 30 days
             if (
                 not row_is_p0
+                and not is_feed_yes_insufficient_cdp
                 and mode == "full"
                 and cdp_pub_status != "Published"
                 and str(cf_if_status).strip().upper() not in ("SNOOZED", "MARKED_IRRELEVANT", "ESCALATED", "SKIPPED_UNASSIGNABLE", "SKIPPED (NO COMPANY NAME)", "SKIPPED (INSUFFICIENT CDP)")
@@ -6548,8 +6594,13 @@ async def Integrated_Process_domain(
                 except Exception as sn30_err:
                     logging.warning(f"Non-P0 30d unable-to-publish snooze warning for {domain}: {sn30_err}")
 
-            # P0-only Manual Curation routing: non-P0 domains are dropped cleanly without manual assignment
-            if row_is_p0 and cdp_pub_status != "Published":
+            # Manual Curation routing:
+            #   - P0 failures route via classify_manual_team_with_reason()
+            #   - Feed Check == "Yes" + insufficient CDP routes to CPT - Manual irrespective of P0/Non-P0
+            if is_feed_yes_insufficient_cdp:
+                manual_team_str = "CPT - Manual"
+                manual_reason_str = "Missing: " + ", ".join(_missing_cdp_list)
+            elif row_is_p0 and cdp_pub_status != "Published":
                 manual_team_str, manual_reason_str = classify_manual_team_with_reason(
                     engineClearedStatus or "DONE",
                     tc_status,

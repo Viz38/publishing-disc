@@ -53,6 +53,7 @@ from common.schema_constants import (
     COL_FEED_ID,
     COL_FEED_NAME,
     COL_FEED_NUM,
+    COL_FEED_VERIFICATION,
     COL_FY,
     COL_HASHTAGS_ADDED,
     COL_IF_ID,
@@ -245,15 +246,21 @@ def route_manual_failures_to_ies(
         ]
         if _col(padded, COL_PUBLISHED_STATUS).upper() in ("PUBLISHED", "ALREADY_PUBLISHED"):
             continue
-        if not is_p0_payload(padded):
-            continue
+        _row_is_p0 = is_p0_payload(padded)
         team = _col(padded, COL_MANUAL_WORK)
-        if team in ("Discovery - Manual", "SR - Manual") and d_low not in seen_disc_cand:
+        _fv_yes = _col(padded, COL_FEED_VERIFICATION).lower().startswith("yes")
+        _non_p0_cpt = (not _row_is_p0) and _fv_yes and team == "CPT - Manual" and (not _is_cdp_rule7_complete(padded))
+        if not _row_is_p0 and not _non_p0_cpt:
+            continue
+        if _row_is_p0 and team in ("Discovery - Manual", "SR - Manual") and d_low not in seen_disc_cand:
             seen_disc_cand.add(d_low)
             disc_candidates.append(padded)
-        if (team == "CPT - Manual" or (team in ("Discovery - Manual", "SR - Manual") and not _is_cdp_rule7_complete(padded))) and d_low not in seen_cpt_cand:
+        if (team == "CPT - Manual" or (_row_is_p0 and team in ("Discovery - Manual", "SR - Manual") and not _is_cdp_rule7_complete(padded))) and d_low not in seen_cpt_cand:
             seen_cpt_cand.add(d_low)
             cpt_candidates.append(padded)
+
+    # Prioritize P0 rows ahead of Non-P0 Feed Check == "Yes" + Insufficient CDP rows
+    cpt_candidates.sort(key=lambda r: (0 if is_p0_payload(r) else 1))
 
     # 2. Source: Bulk Manual Cases - AutoAsign
     bulk_ws = config_ss.get_worksheet_by_id(BULK_TAB_GID) if BULK_TAB_GID is not None else None

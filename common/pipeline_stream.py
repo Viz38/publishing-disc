@@ -273,8 +273,8 @@ class PipelineCoordinator:
 
     async def execute_nim_with_10_retries(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Attempts Nvidia NIM up to 10 retry cycles.
-        ONLY after all 10 retries fail does it switch to Gemini fallback summarization.
+        Attempts Nvidia NIM retry cycles (no Gemini fallback).
+        Returns summary_status="FAILED" if all NIM attempts fail.
         """
         # If precomputed summary exists, skip
         if item.get("summary") and str(item.get("summary")).strip():
@@ -306,17 +306,6 @@ class PipelineCoordinator:
                 if key:
                     self.nim_keys.release_key(key)
 
-        # All NIM retries failed -> Fallback to Gemini
-        logger.warning(f"All NIM retries failed for {item.get('domain')}. Switching to Gemini fallback summarizer.")
-        try:
-            summary = await self.call_gemini_summary_fallback(prompt)
-            if summary and str(summary).strip():
-                item["summary"] = summary.strip()
-                item["summary_status"] = "SUCCESS_GEMINI_FALLBACK"
-                return item
-        except Exception as ge:
-            logger.error(f"Gemini fallback summarizer failed for {item.get('domain')}: {ge}")
-
         item["summary"] = ""
         item["summary_status"] = "FAILED"
         return item
@@ -341,9 +330,6 @@ class PipelineCoordinator:
         return True
 
     async def call_nim_api(self, prompt: str, token: str) -> str:
-        return ""
-
-    async def call_gemini_summary_fallback(self, prompt: str) -> str:
         return ""
 
     async def wait_completion(self, timeout_sec: float = 60.0) -> None:

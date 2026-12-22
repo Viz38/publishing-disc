@@ -1455,6 +1455,22 @@ async def sync_completed_ie_rows_to_main_sheet(
     return total_synced
 
 
+def _is_non_p0_feed_yes_cpt_eligible(row: List[str]) -> bool:
+    """Allows Non-P0 rows into CPT - Manual when Feed Check == Yes and min publish CDP is missing."""
+    from common.cdp_rules import has_min_publish_cdp
+    fv = _clean(row[OP_IDX_FEED_VERIFICATION] if len(row) > OP_IDX_FEED_VERIFICATION else "").lower()
+    mw = _clean(row[OP_IDX_MANUAL_WORK] if len(row) > OP_IDX_MANUAL_WORK else "").upper()
+    if not fv.startswith("yes") or mw != "CPT - MANUAL":
+        return False
+    return not has_min_publish_cdp({
+        "company_name": _clean(row[OP_IDX_COMPANY_NAME] if len(row) > OP_IDX_COMPANY_NAME else ""),
+        "logo": _clean(row[OP_IDX_LOGO] if len(row) > OP_IDX_LOGO else ""),
+        "fy": _clean(row[OP_IDX_FY] if len(row) > OP_IDX_FY else ""),
+        "address": _clean(row[OP_IDX_ADDRESS] if len(row) > OP_IDX_ADDRESS else ""),
+        "linkedin": _clean(row[OP_IDX_LINKEDIN] if len(row) > OP_IDX_LINKEDIN else ""),
+    })
+
+
 async def dispatch_pending_ie_from_main_sheet(
     agc: Any,
     main_sheet_id: str = "",
@@ -1499,8 +1515,9 @@ async def dispatch_pending_ie_from_main_sheet(
             if not needs_dispatch or pub_st in ("published", "already_published", "rejected", "snoozed"):
                 continue
 
-            # P0-only gate: non-P0 payloads never go to IE manual curation
-            if not is_p0_payload(row):
+            # Allow P0 payloads OR Non-P0 Feed Check == "Yes" rows routed to CPT - Manual for missing CDP
+            _row_is_p0 = is_p0_payload(row)
+            if not _row_is_p0 and not _is_non_p0_feed_yes_cpt_eligible(row):
                 skip_updates.append({"range": f"{mw_col}{idx}", "values": [["Skipped (Non-P0)"]]})
                 continue
 
@@ -1534,6 +1551,7 @@ async def dispatch_pending_ie_from_main_sheet(
                 "curation_type": _clean(row[OP_IDX_CURATION_TYPE] if len(row) > OP_IDX_CURATION_TYPE else ""),
                 "existing_curation_sheet": existing_bi,
                 "existing_company_sheet": existing_bj,
+                "_is_p0": _row_is_p0,
             }
             candidates.append(rec)
             rec_by_dom[dkey] = rec
@@ -1548,6 +1566,8 @@ async def dispatch_pending_ie_from_main_sheet(
             await ws.batch_update(skip_updates, value_input_option="USER_ENTERED")
         if not candidates:
             continue
+        # Prioritize P0 rows strictly ahead of Non-P0 Feed Yes + Insufficient CDP rows
+        candidates.sort(key=lambda r: (0 if r.get("_is_p0") else 1))
 
         async def _on_assigned(
             details: Dict[str, Dict[str, str]],

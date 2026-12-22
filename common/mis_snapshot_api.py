@@ -84,6 +84,8 @@ MIS_METRIC_KEYS: Tuple[str, ...] = (
     "feed_rejected",
     "tc_pages_scraped",
     "waterfall_scraped",
+    "gemini_api_calls",
+    "feed_yes_insufficient_cdp",
 )
 
 _SKIP_CDP = {"", "-", "NOT FOUND", "MISMATCH", "NO_DATA", "PARKED_LLM", "N/A", "NONE", "NULL"}
@@ -242,6 +244,15 @@ def _normalize_record(row: Sequence[Any]) -> Optional[Dict[str, Any]]:
     is_wf_partial = "WATERFALL_PARTIAL" in tc_sig
     is_wf_full = "WATERFALL_" in tc_sig and not is_wf_partial and "WATERFALL_FAILED" not in tc_sig
 
+    from common.cdp_rules import has_min_publish_cdp
+    has_min_cdp = has_min_publish_cdp({
+        "company_name": comp_name,
+        "logo": logo,
+        "fy": fy,
+        "address": address,
+        "linkedin": li_raw,
+    })
+
     return {
         "domain": domain,
         "filter_group": filter_group,
@@ -263,6 +274,7 @@ def _normalize_record(row: Sequence[Any]) -> Optional[Dict[str, Any]]:
         "has_other_sm": has_other_sm,
         "has_email": has_email,
         "has_phone": has_phone,
+        "has_min_cdp": has_min_cdp,
         "is_published": is_published,
         "is_sent_to_manual": is_sent_to_manual,
         "is_manual_done": is_manual_done,
@@ -305,6 +317,8 @@ def compute_fwd_mis_snapshot(
     engine_name: str = "FWD",
     raw_row_count: Optional[int] = None,
     source: str = "engine_memory",
+    base_dir: str = "",
+    gemini_call_stats: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Computes the canonical v1 MIS JSON snapshot from 62-col FWD rows (deduped by domain)."""
     iso_date, dmy_date = normalize_snapshot_date(snapshot_date)
@@ -363,6 +377,8 @@ def compute_fwd_mis_snapshot(
 
         if r["feed_verif"].startswith("yes") and r["has_if"] and r["has_feed"]:
             m["feed_accepted"] += 1
+            if (not r["is_published"]) and (not r.get("has_min_cdp", False)):
+                m["feed_yes_insufficient_cdp"] += 1
         elif r["feed_verif"].startswith("no") and r["has_if"] and r["has_feed"]:
             m["feed_rejected"] += 1
 
@@ -499,6 +515,16 @@ def compute_fwd_mis_snapshot(
         else:
             m["not_published"] += 1
 
+    if gemini_call_stats is None and base_dir:
+        try:
+            from common.gemini_call_tracker import get_gemini_call_stats
+            gemini_call_stats = get_gemini_call_stats(date_iso=iso_date, base_dir=base_dir)
+        except Exception:
+            gemini_call_stats = None
+    g_stats = gemini_call_stats if isinstance(gemini_call_stats, dict) else {}
+    m["gemini_api_calls"] = int(g_stats.get("total_calls") or 0)
+    g_by_type = dict(g_stats.get("by_type") or {})
+
     now_ist = datetime.datetime.now(_IST).strftime("%Y-%m-%d %H:%M:%S IST")
     return {
         "meta": {
@@ -516,6 +542,10 @@ def compute_fwd_mis_snapshot(
             "source": source,
         },
         "metrics": m,
+        "gemini_usage": {
+            "total_calls": int(m["gemini_api_calls"]),
+            "by_type": g_by_type,
+        },
         "data_points": {"auto_dp": auto_dp},
         "payload_stats": payload_stats,
     }
@@ -611,6 +641,7 @@ def build_and_save_mis_snapshot_from_disk(
         sheet_id=sheet_id,
         engine_name=engine_name,
         source=source,
+        base_dir=base_dir,
     )
     save_mis_snapshot(base_dir, snap)
     return snap
@@ -668,7 +699,30 @@ def register_mis_snapshot_routes(
         )
         return JSONResponse(content=snap)
 
+    async def _get_gemini_calls(date: Optional[str] = None):
+        from common.gemini_call_tracker import get_gemini_call_stats
+        try:
+            iso_date, dmy_date = normalize_snapshot_date(date)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        stats = await asyncio.to_thread(get_gemini_call_stats, iso_date, base_dir)
+        return {
+            "engine": f"{engine_name}-{sheet_num}",
+            "sheet_id": sheet_id,
+            "date_iso": iso_date,
+            "date_dmy": dmy_date,
+            "total_calls": int(stats.get("total_calls") or 0),
+            "by_type": dict(stats.get("by_type") or {}),
+            "updated_at_ist": stats.get("updated_at_ist", ""),
+        }
+
     for prefix in prefixes:
+        app.add_api_route(
+            f"{prefix}/gemini-calls",
+            _get_gemini_calls,
+            methods=["GET"],
+            dependencies=[Depends(verify_token_dep)],
+        )
         app.add_api_route(
             f"{prefix}/mis-snapshot",
             _get_snapshot,

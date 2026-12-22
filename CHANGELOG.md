@@ -1,6 +1,30 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-22] Feed Check 3-Try Retry, Gemini API Call Tracker, Per-Engine LLM Costing & Non-P0 Insufficient-CDP Routing
+Files changed:
+- `common/pipeline_stream.py` (removed unused `call_gemini_summary_fallback()` stub and `SUCCESS_GEMINI_FALLBACK` branch; failed NIM retries now return `FAILED` directly)
+- `common/gemini_call_tracker.py` (new thread-safe, atomic daily per-sheet counter persisted at `<base_dir>/Logs/gemini_calls_YYYY-MM-DD.json`)
+- `common/pipeline_engine.py` (initialized tracker per sheet; recorded all 5 `generateContent` call sites with `call_type`; updated `run_feed_check_verification_async()` to retry `"No"` up to 3 total attempts at `temp=0.0`, short-circuiting on `"Yes"`; routed `Feed Check == "Yes"` + insufficient CDP to `CPT - Manual` irrespective of P0/Non-P0 while skipping 30d snooze)
+- `common/ie_router.py`, `common/manual_router.py` (allowed Non-P0 `Feed Check == "Yes"` + `CPT - Manual` + insufficient CDP rows through P0 gate, strictly sorted P0-first)
+- `common/mis_snapshot_api.py`, `common/daily_lifecycle.py` (extended `MIS_METRIC_KEYS` 71→73 with `gemini_api_calls` and `feed_yes_insufficient_cdp`, added `gemini_usage` breakdown, added `GET {prefix}/gemini-calls?date=YYYY-MM-DD`, flushed tracker before midnight snapshot save)
+- Apps Script `1hJhPucWcBUPmHO0hDFjKXCvdV-McokJjIRojHfuoUFGqyM9kRREkuAvC` (`Temp_Test/mis_email_clasp/mis_data_sync.js`, `daily_mis_email.js`, `dashboard_api.js`, `dashboard.html`): 73-key schema with optional-key tolerance for `OR-1`, split `readLlmUsageSummary_()` by project (`"OR Engine"` vs `"FWD Engine"`, legacy `Discovery 1` without `project_name` attributed to `FWD Engine`), separate FWD/OR LLM cost & calls + `Feed Yes — Insufficient CDP` in MIS/Dashboard (live + historical)/Email, renamed email subject to `[TESTING] - Processing Team - Daily MIS`
+Reason:
+Maximize publishing of `Feed Check == "Yes"` domains, eliminate unused Gemini fallback stub, track exact per-sheet Gemini API calls, separate OR/FWD LLM costing by GCP project, and route insufficient-CDP `Feed Yes` rows to manual CPT curation.
+Related tests:
+- `pytest -v Temp_Test/test_feed_check_retry_and_gemini_tracker.py Temp_Test/test_non_p0_feed_yes_cpt_routing.py Temp_Test/test_company_name_only_gate.py Temp_Test/test_mis_snapshot_api.py Temp_Test/test_mis_reporter_guard.py` (`20 passed`)
+- `node Temp_Test/test_mis_integrity_v2.cjs` (`8/8 passed`)
+
+## [2026-12-22] Backfill Missing CDP Fields (`16–22 Dec`) to Tracxn & Live `FWD-1..4` Sheets
+Files changed:
+- `Temp_Test/run_cdp_backfill_full_v2.py` (gitignored; scanned all 28 rotated CSVs `16–22 Dec` + live `FWD-1..4` sheets → `20,238` unique published domains, `14,051` matched in `smcp_lookup.sqlite3` via indexed PK + `_domains_root_match()`, `4,060` fillable domains with live `dpid`s resolved via `/api/2.2/domains`)
+- Live Tracxn profiles updated (`execute_cpt_write_api(..., publish_eligible=False)`): **`4,054 UPDATED` (`99.85%`, incl. 5 canary)**, **`6 HTTP_400`**
+- Live `FWD-1..4` sheets updated (blank cells only in `AX:BB`): **`6,377` cells** (`FWD-1: 569`, `FWD-2: 2,567`, `FWD-3: 1,392`, `FWD-4: 1,849`)
+Reason:
+Fill missing `FY`, `Logo`, `Address`, and `LinkedIn` fields on already-published domains from `smcp_lookup.sqlite3` (which had previously been missing on both desktops).
+Related tests:
+- 5-domain canary passed (`5/5 UPDATED`); full run completed `4,054/4,060 UPDATED`
+
 ## [2026-12-22] Require `Company Name` + >=1 of (`Logo`, `FY`, `Address`, `LinkedIn`) to Publish
 Files changed:
 - `common/cdp_rules.py` (new single source of truth: `has_min_publish_cdp()`, `missing_publish_cdp()`, `SKIP_INSUFFICIENT_CDP`)

@@ -304,7 +304,9 @@ def snapshot_sheet_before_clear(
         logger.error(f"Error saving uncompleted carryover backlog: {be}")
 
     try:
+        from common.gemini_call_tracker import flush_gemini_call_tracker
         from common.mis_snapshot_api import compute_fwd_mis_snapshot, save_mis_snapshot
+        flush_gemini_call_tracker(base_dir)
         sn = get_sheet_num_from_dir(base_dir)
         mis_date = resolve_mis_snapshot_date(snapshot_date)
         mis_snap = compute_fwd_mis_snapshot(
@@ -315,6 +317,7 @@ def snapshot_sheet_before_clear(
             sheet_id=str(sheet_id or ""),
             engine_name="FWD",
             source="midnight_pre_clear",
+            base_dir=base_dir,
         )
         snap_path = save_mis_snapshot(base_dir, mis_snap)
         logger.info(
