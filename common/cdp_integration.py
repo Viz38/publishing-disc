@@ -181,7 +181,7 @@ def is_cdp_ready_for_publish(
       3. CF->IF Movement == DONE
       4. IF->PF Movement == DONE
       5. Hashtags Added non-empty
-      6. Valid Company Name present (FY, Address, LinkedIn written when found, not required to publish)
+      6. Valid Company Name AND at least one of (Logo, FY, Address, LinkedIn)
     """
     from common.sr_integration import is_valid_sd_ld
 
@@ -203,9 +203,8 @@ def is_cdp_ready_for_publish(
     if eligible_cpt and str(eligible_cpt).strip().lower() == "no":
         return False
 
-    invalid = {"", "-", VAL_NOT_FOUND, VAL_MISMATCH, "NO_DATA", "PARKED_LLM", "N/A", "NONE", "NULL"}
-    cn = str(cdp_res.get("company_name") or "").strip()
-    return cn.upper() not in invalid
+    from common.cdp_rules import has_min_publish_cdp
+    return has_min_publish_cdp(cdp_res)
 
 
 def classify_manual_team_with_reason(
@@ -265,6 +264,9 @@ def classify_manual_team_with_reason(
     found_core = 3 - len(missing_core)
     if cn in invalid:
         return "CPT - Manual", "Missing Company Name"
+    from common.cdp_rules import has_min_publish_cdp
+    if not has_min_publish_cdp(cdp_res):
+        return "CPT - Manual", "Missing all of Logo/FY/Address/LinkedIn"
 
     return "", ""
 

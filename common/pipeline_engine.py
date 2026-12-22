@@ -158,8 +158,8 @@ def build_non_p0_unable_to_publish_reason(
     elif not both_movements_done:
         missing_parts.append("Discovery classification/movement incomplete")
 
-    if not is_valid_company_name(cdp.get("company_name", "")):
-        missing_parts.append("Company Name")
+    from common.cdp_rules import missing_publish_cdp
+    missing_parts.extend(missing_publish_cdp(cdp))
 
     detail = ", ".join(missing_parts) if missing_parts else "required publish data points missing"
     return f"Automation attempted (Non-P0) - unable to publish (missing: {detail}) - snoozed for 30 days"
@@ -619,6 +619,7 @@ def is_row_fully_completed(row: list) -> bool:
     if not pub_st and len(row) > COL_LINKEDIN:
         cdp_snapshot = {
             "company_name": str(row[COL_COMPANY_NAME] or "").strip(),
+            "logo": str(row[COL_LOGO] or "").strip() if len(row) > COL_LOGO else "",
             "fy": str(row[COL_FY] or "").strip(),
             "address": str(row[COL_ADDRESS] or "").strip(),
             "linkedin": str(row[COL_LINKEDIN] or "").strip(),
@@ -5194,12 +5195,14 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
         and safe_str(cf_if_status).strip().upper() != "DONE"
     ):
         await cdp_gate["ready"].wait()
-        if not is_valid_company_name(cdp_gate.get("company_name", "")):
+        from common.cdp_rules import SKIP_INSUFFICIENT_CDP, missing_publish_cdp
+        _gate_missing = missing_publish_cdp(cdp_gate.get("cdp") or {"company_name": cdp_gate.get("company_name", "")})
+        if _gate_missing:
             missing_company_name_skip = True
-            cf_if_status = "Skipped (No Company Name)"
-            if_pf_status = "Skipped (No Company Name)"
+            cf_if_status = SKIP_INSUFFICIENT_CDP
+            if_pf_status = SKIP_INSUFFICIENT_CDP
             logging.info(
-                f"🛡️ Bypassing Discovery movements for {domain} (Missing Company Name; keeping SD/LD and leaving in CF for repick)."
+                f"🛡️ Bypassing Discovery movements for {domain} (Missing: {', '.join(_gate_missing)}; keeping SD/LD and leaving in CF for repick)."
             )
 
     if is_feed_rejected:
@@ -6261,6 +6264,7 @@ async def Integrated_Process_domain(
                         )
                     finally:
                         cdp_gate["company_name"] = (res or {}).get("company_name", "") if isinstance(res, dict) else ""
+                        cdp_gate["cdp"] = res if isinstance(res, dict) else {}
                         cdp_gate["ready"].set()
                     return res
                 AI_Engine_Output_Result, cdp_res = await asyncio.gather(branch_a, _run_cdp_with_gate())
@@ -6505,8 +6509,8 @@ async def Integrated_Process_domain(
                 not row_is_p0
                 and mode == "full"
                 and cdp_pub_status != "Published"
-                and str(cf_if_status).strip().upper() not in ("SNOOZED", "MARKED_IRRELEVANT", "ESCALATED", "SKIPPED_UNASSIGNABLE", "SKIPPED (NO COMPANY NAME)")
-                and str(if_pf_status).strip().upper() not in ("SNOOZED", "SKIPPED_UNASSIGNABLE", "SKIPPED (NO COMPANY NAME)")
+                and str(cf_if_status).strip().upper() not in ("SNOOZED", "MARKED_IRRELEVANT", "ESCALATED", "SKIPPED_UNASSIGNABLE", "SKIPPED (NO COMPANY NAME)", "SKIPPED (INSUFFICIENT CDP)")
+                and str(if_pf_status).strip().upper() not in ("SNOOZED", "SKIPPED_UNASSIGNABLE", "SKIPPED (NO COMPANY NAME)", "SKIPPED (INSUFFICIENT CDP)")
                 and os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() == "true"
                 and dpid
                 and 'TRACXN_CLIENT' in globals()

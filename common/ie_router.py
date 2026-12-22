@@ -669,8 +669,8 @@ def _record_needs_company(rec: Dict[str, Any]) -> bool:
         return True
     if role == "curation":
         return False
-    invalid = {"", "-", "NOT FOUND", "MISMATCH", "NO_DATA", "PARKED_LLM", "N/A", "NONE", "NULL"}
-    return _clean(rec.get("company_name")).upper() in invalid
+    from common.cdp_rules import has_min_publish_cdp
+    return not has_min_publish_cdp({k: _clean(rec.get(k)) for k in ("company_name", "logo", "fy", "address", "linkedin")})
 
 
 async def dispatch_manual_curation_batches(

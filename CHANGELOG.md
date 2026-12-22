@@ -1,6 +1,40 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-22] Require `Company Name` + >=1 of (`Logo`, `FY`, `Address`, `LinkedIn`) to Publish
+Files changed:
+- `common/cdp_rules.py` (new single source of truth: `has_min_publish_cdp()`, `missing_publish_cdp()`, `SKIP_INSUFFICIENT_CDP`)
+- `common/cdp_integration.py`, `common/cpt_extractor.py`, `common/ie_router.py`, `common/manual_router.py`, `common/pipeline_engine.py` (wired publish, manual, and movement gates to `cdp_rules.py`; `SKIPPED (INSUFFICIENT CDP)` excluded from 30d snooze; `is_row_fully_completed` includes `COL_LOGO`)
+Reason:
+Tighten publish gate per user requirement so `Company Name` alone is insufficient without at least one of `Logo`, `FY`, `Address`, or `LinkedIn`.
+Related tests:
+- `pytest -q Temp_Test/test_company_name_only_gate.py Temp_Test/test_openrequest_or_snooze_p0.py Temp_Test/test_sd_ld_cdp_borders.py Temp_Test/test_operations_62col_e2e.py -k "not test_ld_only_predictions and not test_multi_page_tc_aggregation"` (`37 passed, 2 deselected`)
+
+## [2026-12-22] Update Local `.env` Gemini Key for FWD Engine
+Files changed:
+- `.env` (gitignored; updated `GEMINI_API_KEY` and `GEMINI_TOKEN` to the single designated FWD Gemini key; secret value omitted)
+Reason:
+User requested using only the provided Gemini key for the FWD Engine.
+Related tests:
+- Verified `.env` key lengths (`53` chars) and exact match without printing secret; confirmed `.env` is gitignored.
+
+## [2026-12-22] Clear Stale `Snoozed` Status on `1,129` Eligible `Feed == Yes` Rows (`FWD-1..4`)
+Files changed:
+- Live sheets updated (`Col BF` cleared to `""` only where `Col AP == "Yes"`, valid `Company Name` in `Col AX`, and `Col BF == "Snoozed"`): `FWD-1` (`1,037`), `FWD-2` (`39`), `FWD-3` (`12`), `FWD-4` (`41`) — **`1,129` total**
+Reason:
+These rows had been snoozed by the pre-`df79b96` rule (missing `FY`/`Address`/`LinkedIn`). Because `pipeline_engine.py` only reopens rows where `Col BF` is blank, clearing `Snoozed` allows the restarted `df79b96` engines to publish them today alongside the `5,928` backfilled rows.
+Related tests:
+- Post-write readback verified `remaining_eligible_snoozed = 0` on all 4 sheets
+
+## [2026-12-22] Distribute 5,928 Recovered Unpublished `Feed == Yes` Rows Across `FWD-1..4`
+Files changed:
+- `Temp_Test/distribute_5928_to_fwd_sheets.py` (gitignored script appending `1,482` disjoint live-verified `UNPUBLISHED` rows per sheet across `FWD-1..4`, pre-populated with live Tracxn `domain_profile_id`, `TC=SUCCESS`, `SD/LD`, `IF`, `Feed`, `Feed Verif=Yes`, `Hashtags`, `CDP_*`, `DONE` where moved, and blank `Published Status` so engines publish directly into `22 Dec 2026` MIS)
+- Live sheets updated: `FWD-1` (`A36958:BJ38439`, `1,482` rows), `FWD-2` (`A15435:BJ16916`, `1,482` rows), `FWD-3` (`A15395:BJ16876`, `1,482` rows), `FWD-4` (`A15994:BJ17475`, `1,482` rows)
+Reason:
+Recover `16–21 Dec` `Feed == Yes` + valid `Company Name` domains previously blocked by the old `FY/Address/LinkedIn` rule (after skipping `1,182` already `PUBLISHED`, `392` `NO_DPID`, `3` `DELETED`, and `863` already live/canary) so the engines themselves publish them today and include them in tomorrow's `22 Dec 2026` MIS.
+Related tests:
+- Post-write readback verified `1,482/1,482` on all 4 sheets (`5,928/5,928` total)
+
 ## [2026-12-22] Relax Publish Gate to `Company Name` Only & Gate Discovery Movements (Option B)
 Files changed:
 - `common/cdp_integration.py` (relaxed `is_cdp_ready_for_publish()` and `classify_manual_team_with_reason()` to require valid `Company Name` only; `FY`, `Address`, `LinkedIn` remain extracted/written when found)

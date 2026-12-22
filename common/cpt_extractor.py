@@ -2117,11 +2117,10 @@ async def validate_and_enrich_cdp_row(
 def compute_cdp_needs_manual(cdp_data: Dict[str, Any]) -> bool:
     """
     Company Data Points manual curation gate:
-      Requires manual work only when valid Company Name is missing.
+      Requires manual work unless valid Company Name AND one of (Logo, FY, Address, LinkedIn).
     """
-    invalid = {"", "-", "NOT FOUND", "MISMATCH", "NO_DATA", "PARKED_LLM", "N/A", "NONE", "NULL"}
-    name_val = str((cdp_data or {}).get("company_name") or "").strip().upper()
-    return name_val in invalid
+    from common.cdp_rules import has_min_publish_cdp
+    return not has_min_publish_cdp(cdp_data or {})
 
 
 async def extract_company_data_points(

@@ -128,10 +128,16 @@ def _clean_manual_cell(val: Any) -> str:
 
 
 def _is_cdp_rule7_complete(row: List[str]) -> bool:
-    """Operations publishing gate: valid Company Name present."""
-    invalid = {"", "-", VAL_NOT_FOUND.upper(), VAL_MISMATCH.upper(), "NO_DATA", "PARKED_LLM", "N/A", "NONE", "NULL"}
-    cn = _col(row, COL_COMPANY_NAME).upper()
-    return cn not in invalid
+    """Operations publishing gate: valid Company Name AND one of (Logo, FY, Address, LinkedIn)."""
+    from common.cdp_rules import has_min_publish_cdp
+    from common.schema_constants import COL_ADDRESS, COL_FY, COL_LINKEDIN, COL_LOGO
+    return has_min_publish_cdp({
+        "company_name": _col(row, COL_COMPANY_NAME),
+        "logo": _col(row, COL_LOGO),
+        "fy": _col(row, COL_FY),
+        "address": _col(row, COL_ADDRESS),
+        "linkedin": _col(row, COL_LINKEDIN),
+    })
 
 
 def route_manual_failures_to_ies(
