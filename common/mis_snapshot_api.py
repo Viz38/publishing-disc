@@ -73,7 +73,7 @@ _MON_MAP = {
     "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
 }
 
-# Exact 71 canonical keys matching PROCESSING_V3_KEYS in Central MIS mis_data_sync.js
+# Exact 73 canonical keys matching redesigned Central MIS contract
 MIS_METRIC_KEYS: Tuple[str, ...] = (
     "fetched", "rejected", "not_working", "unable_to_scrape", "parked",
     "irrelevant", "not_publishable", "redirecting", "accepted",
@@ -97,6 +97,7 @@ MIS_METRIC_KEYS: Tuple[str, ...] = (
     "tc_pages_scraped",
     "waterfall_scraped",
     "gemini_api_calls",
+    "feed_yes_insufficient_cdp",
 )
 
 _SKIP_CDP = {"", "-", "NOT FOUND", "MISMATCH", "NO_DATA", "PARKED_LLM", "N/A", "NONE", "NULL"}
@@ -124,11 +125,69 @@ def _parse_curation_bucket(raw: str) -> str:
         return "A2"
     if up in ("A", "TYPE A") or up.startswith("TYPE A"):
         return "A1"
-    if up in ("B", "TYPE B") or "TYPE B" in up:
-        return "B"
-    if up in ("C", "TYPE C") or "TYPE C" in up:
+    if "B1" in up or up in ("B", "TYPE B") or "TYPE B" in up:
+        return "B1"
+    if "E1" in up or up in ("E", "TYPE E") or up.startswith("TYPE E") or "RE-HASHED" in up:
+        return "E"
+    if up in ("C", "C1", "TYPE C") or "TYPE C" in up or "C1 -" in up:
         return "C"
     return "OTHER"
+
+
+def _load_feed_metadata_from_run_cache() -> Tuple[Dict[str, str], set]:
+    """Load (feed_curation_by_name_lower, specific_feed_check_prompts_lower) from .run_cache.json."""
+    feed_curation: Dict[str, str] = {}
+    specific_prompts: set = set()
+    rc_data: Dict[str, Any] = {}
+    try:
+        rc_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".run_cache.json")
+        if os.path.exists(rc_path):
+            with open(rc_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                rc_data = loaded
+    except Exception:
+        rc_data = {}
+
+    fn_map = ((rc_data.get("feed_mappings") or {}).get("FeedNameFunnelMap") or {})
+    if isinstance(fn_map, dict):
+        for fname, val in fn_map.items():
+            if not isinstance(val, (list, tuple)):
+                continue
+            sub_ct = str(val[8]).strip() if len(val) > 8 and val[8] is not None else ""
+            top_ct = str(val[4]).strip() if len(val) > 4 and val[4] is not None else ""
+            raw_ct = sub_ct if (sub_ct and sub_ct.upper() != "#N/A") else top_ct
+            if raw_ct and raw_ct.upper() != "#N/A":
+                feed_curation[str(fname).strip().lower()] = raw_ct
+
+    cp_block = rc_data.get("centralised_prompts") or {}
+    if not (isinstance(cp_block, dict) and cp_block.get("feed_check_prompts_by_feed")):
+        try:
+            from common import pipeline_engine as _pe
+            mem_cp = getattr(_pe, "_RUN_CACHE", {}).get("centralised_prompts")
+            if isinstance(mem_cp, dict):
+                cp_block = mem_cp
+        except Exception:
+            pass
+    fmap = (cp_block.get("feed_check_prompts_by_feed") or {}) if isinstance(cp_block, dict) else {}
+    specific_prompts = {str(k).strip().lower() for k, v in fmap.items() if v}
+    return feed_curation, specific_prompts
+
+
+def resolve_mis_snapshot_date(snapshot_date: str, now_ist: Optional[datetime.datetime] = None) -> str:
+    """
+    During the 00:00-05:59 IST rollover window, the run being snapshotted belongs to the
+    just-finished PREVIOUS calendar day. Shift date back 1 day to match FWD & Central MIS.
+    """
+    dt_now = now_ist or datetime.datetime.now(_IST)
+    if dt_now.tzinfo is None:
+        dt_now = dt_now.replace(tzinfo=_IST)
+    else:
+        dt_now = dt_now.astimezone(_IST)
+    d = datetime.date.fromisoformat(snapshot_date)
+    if 0 <= dt_now.hour < 6:
+        d = d - datetime.timedelta(days=1)
+    return d.isoformat()
 
 
 def normalize_snapshot_date(date_str: Optional[str]) -> Tuple[str, str]:
@@ -211,7 +270,10 @@ def extract_or_row_date_iso(row: Sequence[Any]) -> str:
     return ""
 
 
-def _normalize_or_record(row: Sequence[Any]) -> Optional[Dict[str, Any]]:
+def _normalize_or_record(
+    row: Sequence[Any],
+    feed_curation_map: Optional[Dict[str, str]] = None,
+) -> Optional[Dict[str, Any]]:
     domain = _s(row, IDX_DOMAIN).lower()
     if not domain or domain in ("domain", "url"):
         return None
@@ -244,10 +306,15 @@ def _normalize_or_record(row: Sequence[Any]) -> Optional[Dict[str, Any]]:
 
     pub_st = _s(row, IDX_PUBLISHED_STATUS).upper()
     cur_type = _parse_curation_bucket(_s(row, IDX_CURATION_TYPE))
+    if cur_type == "OTHER" and feed_name and feed_curation_map:
+        mapped_ct = feed_curation_map.get(feed_name.strip().lower(), "")
+        if mapped_ct:
+            cur_type = _parse_curation_bucket(mapped_ct)
     manual_work = _s(row, IDX_MANUAL_WORK)
     payload = _s(row, IDX_SOURCE) or "OR Console"
 
     is_published = pub_st in ("PUBLISHED", "ALREADY_PUBLISHED")
+    is_rejected_pub_st = pub_st in ("REJECTED", "ALREADY PUBLISHED (SINGLE DOT)")
     combined_err = f"{status_col} {type_col} {err_code} {err_reason}".lower()
     if is_published:
         bucket = "accepted"
@@ -264,7 +331,7 @@ def _normalize_or_record(row: Sequence[Any]) -> Optional[Dict[str, Any]]:
         bucket = "unable_to_scrape"
     elif if_num == "22" or "IRRELEVANT" in if_num or "irrelevant" in if_name.lower():
         bucket = "irrelevant"
-    elif pub_st == "REJECTED" or feed_verif.startswith("no") or if_num == "23" or "ESCALATED" in if_num:
+    elif is_rejected_pub_st or feed_verif.startswith("no") or if_num == "23" or "ESCALATED" in if_num:
         bucket = "not_publishable"
     elif status_col not in ("DONE", "SUCCESS") and not sd and not comp_name:
         bucket = "pending"
@@ -288,12 +355,21 @@ def _normalize_or_record(row: Sequence[Any]) -> Optional[Dict[str, Any]]:
     )
     is_completed = bool(
         is_published
-        or pub_st == "REJECTED"
+        or is_rejected_pub_st
         or is_sent_to_manual
         or is_manual_done
         or is_tc_term
         or (cf_st in _DONE_MOVES and (pf_st in _DONE_MOVES or cf_st != "DONE"))
     )
+
+    from common.cdp_rules import has_min_publish_cdp
+    has_min_cdp = has_min_publish_cdp({
+        "company_name": comp_name,
+        "logo": logo,
+        "fy": fy,
+        "address": address,
+        "linkedin": li_raw,
+    })
 
     sm_low = f"{li_raw} {sm_raw}".lower()
     has_li = bool(li_raw or "linkedin.com" in sm_low)
@@ -324,6 +400,8 @@ def _normalize_or_record(row: Sequence[Any]) -> Optional[Dict[str, Any]]:
         "has_other_sm": has_other_sm,
         "has_email": has_email,
         "has_phone": has_phone,
+        "has_min_cdp": has_min_cdp,
+        "feed_name": feed_name,
         "is_published": is_published,
         "is_sent_to_manual": is_sent_to_manual,
         "is_manual_done": is_manual_done,
@@ -403,11 +481,23 @@ def compute_or_mis_snapshot(
     ie_completed_override: Optional[int] = None,
     base_dir: Optional[str] = None,
     gemini_call_stats: Optional[Dict[str, Any]] = None,
+    cdp_source_stats_override: Optional[Dict[str, Dict[str, int]]] = None,
+    feed_curation_map: Optional[Dict[str, str]] = None,
+    specific_prompts_set: Optional[set] = None,
 ) -> Dict[str, Any]:
     """Compute canonical v1 MIS snapshot strictly filtered to `rowDate == snapshot_date`."""
     iso_date, dmy_date = normalize_snapshot_date(snapshot_date)
     by_domain: Dict[str, Dict[str, Any]] = {}
     filtered_raw_cnt = 0
+
+    if feed_curation_map is None or specific_prompts_set is None:
+        loaded_ct, loaded_sr = _load_feed_metadata_from_run_cache()
+        if feed_curation_map is None:
+            feed_curation_map = loaded_ct
+        if specific_prompts_set is None:
+            specific_prompts_set = loaded_sr
+    else:
+        specific_prompts_set = {str(x).strip().lower() for x in specific_prompts_set if x}
 
     for row in rows or []:
         if not row:
@@ -419,7 +509,7 @@ def compute_or_mis_snapshot(
         if row_date_iso != iso_date:
             continue
         filtered_raw_cnt += 1
-        rec = _normalize_or_record(row)
+        rec = _normalize_or_record(row, feed_curation_map=feed_curation_map)
         if not rec:
             continue
         prev = by_domain.get(rec["domain"])
@@ -436,10 +526,35 @@ def compute_or_mis_snapshot(
                 "processed": 0, "rejected": 0,
                 "not_working": 0, "unable_to_scrape": 0, "parked": 0,
                 "irrelevant": 0, "not_publishable": 0, "redirecting": 0,
+                "stuck": 0, "sd_ld_not_pred": 0, "ind_not_pred": 0,
+                "feed_not_pred": 0, "feed_failed_validation": 0,
+                "cn_plus_1_dp_missing": 0,
                 "published": 0, "type_a": 0, "type_a1": 0, "type_a2": 0,
-                "type_b": 0, "type_c": 0, "others": 0,
+                "type_b": 0, "type_c": 0, "type_e": 0, "others": 0,
             }
         return payload_stats[name]
+
+    def _mk_stuck() -> Dict[str, int]:
+        return {"total": 0, "no_data": 0, "single_or_optional": 0, "no_company_name": 0}
+
+    stuck_stats: Dict[str, Any] = {
+        "total": 0,
+        "cdp_fail": _mk_stuck(),
+        "feed_fail": _mk_stuck(),
+        "industry_fail": _mk_stuck(),
+        "sd_ld_fail": _mk_stuck(),
+    }
+    published_breakdown: Dict[str, int] = {
+        "total": 0, "type_a1": 0, "type_a2": 0, "type_b1": 0, "type_c": 0, "type_e": 0, "others": 0,
+    }
+    feed_stats_map: Dict[str, Dict[str, Any]] = {}
+    reject_buckets = (
+        "not_working", "unable_to_scrape", "parked",
+        "irrelevant", "not_publishable", "redirecting",
+    )
+
+    _pstat("Total")
+    _pstat("P0 - ORs")
 
     proc_tat_sum = 0.0
     proc_tat_cnt = 0
@@ -455,21 +570,77 @@ def compute_or_mis_snapshot(
             proc_tat_sum += (r["engine_clear_dt"] - r["engine_pick_dt"]).total_seconds() / 60.0
             proc_tat_cnt += 1
 
-        ps = _pstat(r["payload"])
-        if r["is_completed"]:
-            ps["processed"] += 1
+        pkeys = ["Total", "P0 - ORs"]
+        if r["payload"] and r["payload"] not in ("P0 - ORs", "OR Console"):
+            pkeys.append(r["payload"])
+        ps_list = [_pstat(k) for k in dict.fromkeys(pkeys)]
 
         if r["feed_verif"].startswith("yes") and r["has_if"] and r["has_feed"]:
             m["feed_accepted"] += 1
+            if (not r["is_published"]) and (not r.get("has_min_cdp", False)):
+                m["feed_yes_insufficient_cdp"] += 1
         elif r["feed_verif"].startswith("no") and r["has_if"] and r["has_feed"]:
             m["feed_rejected"] += 1
 
+        if r["has_feed"] and r.get("feed_name"):
+            fname = r["feed_name"]
+            fent = feed_stats_map.get(fname)
+            if fent is None:
+                fent = {
+                    "feed_name": fname,
+                    "curation_type": r["curation_type"] if r["curation_type"] != "OTHER" else "Others",
+                    "predicted": 0,
+                    "accepted": 0,
+                    "rejected": 0,
+                    "prompt_source": "SR" if fname.strip().lower() in specific_prompts_set else "SS",
+                }
+                feed_stats_map[fname] = fent
+            fent["predicted"] += 1
+            if r["feed_verif"].startswith("yes"):
+                fent["accepted"] += 1
+            elif r["feed_verif"].startswith("no"):
+                fent["rejected"] += 1
+
         b = r["bucket"]
-        if b in ("not_working", "unable_to_scrape", "parked", "irrelevant", "not_publishable", "redirecting"):
+        is_rejected = b in reject_buckets
+        for ps in ps_list:
+            ps["processed"] += 1
+            if is_rejected:
+                ps["rejected"] += 1
+                ps[b] += 1
+                if r["feed_verif"].startswith("no"):
+                    ps["feed_failed_validation"] += 1
+            elif r["is_published"]:
+                ps["published"] += 1
+                ct_p = r["curation_type"]
+                if ct_p == "A1":
+                    ps["type_a"] += 1
+                    ps["type_a1"] += 1
+                elif ct_p == "A2":
+                    ps["type_a"] += 1
+                    ps["type_a2"] += 1
+                elif ct_p in ("B", "B1"):
+                    ps["type_b"] += 1
+                elif ct_p == "C":
+                    ps["type_c"] += 1
+                elif ct_p == "E":
+                    ps["type_e"] += 1
+                else:
+                    ps["others"] += 1
+            else:
+                ps["stuck"] += 1
+                if not r["has_sd_ld"]:
+                    ps["sd_ld_not_pred"] += 1
+                elif not r["has_if"]:
+                    ps["ind_not_pred"] += 1
+                elif not r["has_feed"]:
+                    ps["feed_not_pred"] += 1
+                elif not r["has_name"] or not r.get("has_min_cdp", False):
+                    ps["cn_plus_1_dp_missing"] += 1
+
+        if is_rejected:
             m["rejected"] += 1
             m[b] += 1
-            ps["rejected"] += 1
-            ps[b] += 1
             continue
 
         if b != "accepted":
@@ -490,7 +661,7 @@ def compute_or_mis_snapshot(
             m["feed_pred"] += 1
             if r["curation_type"] in ("A1", "A2"):
                 m["feed_type_a"] += 1
-            elif r["curation_type"] == "B":
+            elif r["curation_type"] in ("B", "B1"):
                 m["feed_type_b"] += 1
             elif r["curation_type"] == "C":
                 m["feed_type_c"] += 1
@@ -571,23 +742,24 @@ def compute_or_mis_snapshot(
             else:
                 m["auto_published"] += 1
             m["total_published"] += 1
-            ps["published"] += 1
+            published_breakdown["total"] += 1
             ct = r["curation_type"]
-            if ct in ("A1", "A2"):
+            if ct == "A1":
                 m["pub_type_a"] += 1
-                ps["type_a"] += 1
-                if ct == "A1":
-                    ps["type_a1"] += 1
-                else:
-                    ps["type_a2"] += 1
-            elif ct == "B":
+                published_breakdown["type_a1"] += 1
+            elif ct == "A2":
+                m["pub_type_a"] += 1
+                published_breakdown["type_a2"] += 1
+            elif ct in ("B", "B1"):
                 m["pub_type_b"] += 1
-                ps["type_b"] += 1
+                published_breakdown["type_b1"] += 1
             elif ct == "C":
                 m["pub_type_c"] += 1
-                ps["type_c"] += 1
+                published_breakdown["type_c"] += 1
+            elif ct == "E":
+                published_breakdown["type_e"] += 1
             else:
-                ps["others"] += 1
+                published_breakdown["others"] += 1
 
             # [total_published, company_name, logo, fy, hq, linkedin, other_social_media, email, phone]
             auto_dp[0] += 1
@@ -607,10 +779,30 @@ def compute_or_mis_snapshot(
                 auto_dp[7] += 1
             if r["has_phone"]:
                 auto_dp[8] += 1
-        elif r["is_sent_to_manual"]:
-            m["sent_to_manual"] += 1
         else:
-            m["not_published"] += 1
+            if r["is_sent_to_manual"]:
+                m["sent_to_manual"] += 1
+            else:
+                m["not_published"] += 1
+            # Mutually exclusive 4x3 Stuck Domains matrix
+            if not r["has_sd_ld"]:
+                st_key = "sd_ld_fail"
+            elif not r["has_if"]:
+                st_key = "industry_fail"
+            elif not r["has_feed"]:
+                st_key = "feed_fail"
+            else:
+                st_key = "cdp_fail"
+            any_dp = hn or hf or hh or hl or r["has_li"] or r["has_other_sm"] or r["has_email"] or r["has_phone"]
+            if not any_dp:
+                cdp_def = "no_data"
+            elif not hn:
+                cdp_def = "no_company_name"
+            else:
+                cdp_def = "single_or_optional"
+            stuck_stats["total"] += 1
+            stuck_stats[st_key]["total"] += 1
+            stuck_stats[st_key][cdp_def] += 1
 
     # Strict invariant enforcement from the same deduplicated snapshot
     m["processed"] = min(max(m["processed"], m["total_published"]), m["fetched"])
@@ -638,6 +830,17 @@ def compute_or_mis_snapshot(
     m["gemini_api_calls"] = int(g_stats.get("total_calls") or 0)
     g_by_type = {str(k): int(v or 0) for k, v in (g_stats.get("by_type") or {}).items()}
 
+    if cdp_source_stats_override is not None:
+        cdp_source_stats = cdp_source_stats_override
+    else:
+        try:
+            from common.cdp_source_tracker import aggregate_cdp_sources
+            cdp_source_stats = aggregate_cdp_sources(date_iso=iso_date, base_dir=base_dir)
+        except Exception:
+            cdp_source_stats = {}
+
+    feed_stats_list = sorted(feed_stats_map.values(), key=lambda x: (-x["rejected"], -x["predicted"], x["feed_name"]))
+
     now_ist = datetime.datetime.now(_IST).strftime("%Y-%m-%d %H:%M:%S IST")
     return {
         "meta": {
@@ -659,6 +862,10 @@ def compute_or_mis_snapshot(
             "total_calls": int(m["gemini_api_calls"]),
             "by_type": g_by_type,
         },
+        "cdp_source_stats": cdp_source_stats,
+        "feed_stats": feed_stats_list,
+        "stuck_stats": stuck_stats,
+        "published_breakdown": published_breakdown,
         "data_points": {"auto_dp": auto_dp},
         "payload_stats": payload_stats,
     }
@@ -878,6 +1085,17 @@ def build_and_save_or_mis_snapshot_live(
     main_ws = main_book.worksheet(tab_name)
     all_rows = main_ws.get_all_values()
     data_rows = all_rows[2:] if len(all_rows) > 2 else []
+
+    try:
+        from common.gemini_call_tracker import flush_gemini_call_tracker
+        flush_gemini_call_tracker(base_dir)
+    except Exception as fl_err:
+        logger.warning(f"MIS Snapshot: Could not flush Gemini call tracker: {fl_err}")
+    try:
+        from common.cdp_source_tracker import flush_cdp_source_tracker
+        flush_cdp_source_tracker(base_dir)
+    except Exception as fl_err:
+        logger.warning(f"MIS Snapshot: Could not flush CDP source tracker: {fl_err}")
 
     ie_rows, ie_assigned, ie_completed = _load_or_ie_metrics_sync(clients, iso_date, dmy_date)
     snap = compute_or_mis_snapshot(

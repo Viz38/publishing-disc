@@ -36,7 +36,7 @@ def _current_logical_date_iso() -> str:
     now_ist = datetime.datetime.now(_IST)
     today_iso = now_ist.strftime("%Y-%m-%d")
     try:
-        from common.daily_lifecycle import resolve_mis_snapshot_date
+        from common.mis_snapshot_api import resolve_mis_snapshot_date
         return resolve_mis_snapshot_date(today_iso, now_ist=now_ist)
     except Exception:
         if 0 <= now_ist.hour < 6:

@@ -195,31 +195,36 @@ async def _tag_removal_daily_loop():
 async def _mis_snapshot_daily_loop():
     """Daily 23:55 IST pre-midnight MIS snapshot writer (OR Console persists multi-day rows)."""
     from common.tag_removal_runner import compute_seconds_until_next_ist_time
-    from common.mis_snapshot_api import build_and_save_or_mis_snapshot_live, _IST
+    from common.mis_snapshot_api import build_and_save_or_mis_snapshot_live, resolve_mis_snapshot_date, _IST
+    from common.gemini_call_tracker import flush_gemini_call_tracker
+    from common.cdp_source_tracker import flush_cdp_source_tracker
     last_snap_date = None
     while True:
         try:
             wait_sec = compute_seconds_until_next_ist_time(23, 55)
             logger.info(f"[MIS Snapshot Scheduler] Next 23:55 IST snapshot scheduled in {wait_sec:.0f}s.")
             await asyncio.sleep(wait_sec)
-            today_iso = datetime.now(_IST).strftime("%Y-%m-%d")
-            if last_snap_date == today_iso:
+            now_ist = datetime.now(_IST)
+            snap_date = resolve_mis_snapshot_date(now_ist.strftime("%Y-%m-%d"), now_ist=now_ist)
+            if last_snap_date == snap_date:
                 await asyncio.sleep(65)
                 continue
-            last_snap_date = today_iso
+            last_snap_date = snap_date
+            flush_gemini_call_tracker(BASE_DIR)
+            flush_cdp_source_tracker(BASE_DIR)
             snap = await asyncio.to_thread(
                 build_and_save_or_mis_snapshot_live,
                 BASE_DIR,
-                today_iso,
+                snap_date,
                 1,
                 settings.CF_SHEET_ID,
                 "OR",
                 "midnight_pre_clear",
             )
             logger.info(
-                f"✅ [MIS Snapshot Scheduler] Saved {today_iso}: "
+                f"✅ [MIS Snapshot Scheduler] Saved {snap_date}: "
                 f"fetched={snap['metrics']['fetched']}, processed={snap['metrics']['processed']}, "
-                f"published={snap['metrics']['total_published']}"
+                f"published={snap['metrics']['total_published']}, gemini_calls={snap['metrics'].get('gemini_api_calls', 0)}"
             )
         except Exception as e:
             logger.error(f"❌ [MIS Snapshot Scheduler] Error: {e}", exc_info=True)

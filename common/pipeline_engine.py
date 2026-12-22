@@ -65,6 +65,7 @@ from common.schema_constants import (
     is_sdld_insufficient,
     split_sd_ld,
 )
+from common.cdp_source_tracker import init_cdp_source_tracker, record_cdp_sources
 from common.gemini_call_tracker import init_gemini_call_tracker, record_gemini_call
 
 import asyncio
@@ -110,6 +111,7 @@ CURRENT_SHEET_NUM = 1
 _SHEET_DIR = os.path.join(_ROOT_DIR, "Sheet1")
 BASE_DIR = _SHEET_DIR
 init_gemini_call_tracker(_SHEET_DIR)
+init_cdp_source_tracker(_SHEET_DIR)
 LOGS_DIR = os.path.join(BASE_DIR, 'Logs')
 PROGRESS_FILE = os.path.join(BASE_DIR, '.progress.json')
 STOP_FILE = os.path.join(BASE_DIR, '.stop_requested')
@@ -161,6 +163,8 @@ def configure_engine(sheet_num: int = 1, sheet_dir: str = None, sheet_id: str = 
     NIM_HARDCODED_KEYS = get_sharded_nim_keys(sheet_num, total_sheets=get_fleet_sheet_count(), keys=nim_source)
     NIM_KEY_MANAGER = NIMKeyManager(list(NIM_HARDCODED_KEYS))
     TOKEN_ROTATOR = NIM_KEY_MANAGER
+    init_gemini_call_tracker(_SHEET_DIR)
+    init_cdp_source_tracker(_SHEET_DIR)
 
     return {
         "sheet_num": sheet_num,
@@ -530,8 +534,8 @@ async def _run_feed_verification_check(
             "contents": [{"parts": [{"text": f"Feed Name: {final_feed_name}\n\nCompany Summary:\n{summary_text}"}]}],
             "generationConfig": {"temperature": 0.0, "maxOutputTokens": 512},
         }
+        record_gemini_call("feed_check")
         async with session.post(fc_url, json=fc_payload, timeout=30, ssl=False) as fc_resp:
-            record_gemini_call("feed_check")
             if fc_resp.status == 200:
                 fc_json = await fc_resp.json()
                 return (
@@ -652,16 +656,16 @@ async def _predict_feed_for_curation_attempt(
             )
             if use_feed_cache:
                 try:
-                    gem_res = await Gemini_API_WITH_CACHE(input_sumry_for_feed, GEMINI_TOKEN, base_prompt_for_feed_cache_id, session=session)
+                    gem_res = await Gemini_API_WITH_CACHE(input_sumry_for_feed, GEMINI_TOKEN, base_prompt_for_feed_cache_id, session=session, call_type="feed_pred")
                 except Exception as e_fcache:
                     logging.warning(f"⚠️ Feed Prediction Cache failed ({e_fcache}). Seamlessly falling back to direct Gemini_API_ASYNC for {domain}...")
-                    gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
+                    gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session, call_type="feed_pred")
             else:
-                gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
+                gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session, call_type="feed_pred")
 
             if isinstance(gem_res, dict) and not gem_res.get("output"):
                 logging.warning(f"⚠️ Feed Prediction output empty. Retrying direct Gemini_API_ASYNC for {domain}...")
-                gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session)
+                gem_res = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session, call_type="feed_pred")
 
             if isinstance(gem_res, dict):
                 tok_meta["input_Token"] = gem_res.get("input_Token", "")
@@ -5967,6 +5971,8 @@ async def Integrated_Process_domain(
                 cdp_clean_text,
                 raw_html=raw_html_for_cdp,
             )
+            if isinstance(cdp_data, dict) and cdp_data.get("_field_sources"):
+                record_cdp_sources(domain, cdp_data.get("_field_sources"))
             if existing_cdp_complete:
                 # Preserve verified manual CDP values completed by an IE instead of overwriting with weaker scrapes
                 merged_cdp = {
@@ -7308,6 +7314,8 @@ async def Integrated_Extract_domains(
                                     clean_txt_s1,
                                     raw_html=raw_html_s1,
                                 )
+                                if isinstance(cdp_res, dict) and cdp_res.get("_field_sources"):
+                                    record_cdp_sources(domain, cdp_res.get("_field_sources"))
                                 cdp_fields = ("company_name", "fy", "logo", "address", "linkedin", "social_media", "email", "phone")
                                 merged_f = {}
                                 for f_off, f_key in enumerate(cdp_fields):

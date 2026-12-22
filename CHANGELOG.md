@@ -1,6 +1,32 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-22] Align OR-Engine MIS Snapshot API with Redesigned Central MIS Contract (73 Metrics, CDP Sources, Feed/Stuck/Published Breakdowns, 22-Col Payload Stats)
+Files changed:
+- `common/cdp_rules.py` (new, ported from `origin/Operations`)
+- `common/cdp_source_tracker.py` (new, ported from `origin/Operations`)
+- `common/gemini_call_tracker.py`
+- `common/cpt_extractor.py`
+- `common/pipeline_engine.py`
+- `common/mis_snapshot_api.py`
+- `Sheet1/api.py`
+- `Temp_Test/test_or_mis_snapshot_api.py` (local test; gitignored under `Temp_Test/`)
+Reason:
+1. Ported `common/cdp_rules.py` (`has_min_publish_cdp`: valid Company Name + >=1 of Logo/FY/Address/LinkedIn) and `common/cdp_source_tracker.py` (`<base_dir>/Logs/cdp_sources_YYYY-MM-DD.json`, 8 fields x 6 normalized sources: `downloaded_data`, `website`, `linkedin`, `ddgs`, `serper`, `third_party_enrichment`).
+2. Wired winning-source tracking (`_field_sources`) in `common/cpt_extractor.py:extract_company_data_points()`, initialized both trackers at module load and inside `configure_engine()`, moved `record_gemini_call("feed_check")` ahead of `session.post()` so failed/timed-out outbound calls are counted, and tagged `call_type="feed_pred"` on feed prediction calls in `common/pipeline_engine.py`.
+3. Updated `common/mis_snapshot_api.py` to match the redesigned Central MIS contract (all additions strictly additive):
+   - Extended `MIS_METRIC_KEYS` from 72 → 73 with `"feed_yes_insufficient_cdp"` (alongside `"gemini_api_calls"`).
+   - Added `resolve_mis_snapshot_date()` (`00:00–05:59 IST` rollover guard) and reused it from `gemini_call_tracker.py`, `cdp_source_tracker.py`, and `Sheet1/api.py:_mis_snapshot_daily_loop()`.
+   - Flushed both `gemini_call_tracker` and `cdp_source_tracker` before midnight and on-demand snapshot builds.
+   - Updated `_parse_curation_bucket()` so `E1` -> `E`, `B1`/`B` -> `B1` (no `Type B2`), and `C1`/`C` -> `C`; added `.run_cache.json` lookup for OR feed curation types (`FeedNameFunnelMap` idx 8/4) and `SR`/`SS` prompt sources (`centralised_prompts.feed_check_prompts_by_feed`).
+   - Added top-level `"cdp_source_stats"`, `"feed_stats"`, mutually exclusive 4x3 `"stuck_stats"`, and `"published_breakdown"` (no `type_b2`).
+   - Updated `"payload_stats"` to always include `"Total"` and `"P0 - ORs"` (plus sub-rows) with the exact 22 fields matching `Payload Performance - MIS`.
+   - Counted `Col AJ == "Already Published (single dot)"` alongside `"REJECTED"` as `not_publishable` / completed.
+Related tests:
+- `python3 -m py_compile common/cdp_rules.py common/cdp_source_tracker.py common/gemini_call_tracker.py common/cpt_extractor.py common/pipeline_engine.py common/mis_snapshot_api.py Sheet1/api.py Temp_Test/test_or_mis_snapshot_api.py` (PASS)
+- `python3 -m unittest Temp_Test/test_or_mis_snapshot_api.py Temp_Test/test_env_only_sheet_refs.py -v` (13/13 PASS)
+- `python3 -m unittest Temp_Test/test_domain_creator.py -v` (10/10 PASS)
+
 ## [2026-12-22] Track Daily Gemini API Calls in OR-Engine MIS Snapshot API (Parity with Operations)
 Files changed:
 - `common/gemini_call_tracker.py` (new, ported from `origin/Operations`)
