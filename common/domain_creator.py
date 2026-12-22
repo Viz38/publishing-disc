@@ -9,7 +9,7 @@ sheets before downstream domain validation, curation, and publishing checks:
 - Double-dot / multi-dot domains (`domain.count(".") > 1`): cloned from
   `DoubleDot/code.gs` — checks exact/root domain existence in `/api/2.2/domains`
   and associated virtual domains in `/api/4.0/companies`, skips subdomains whose
-  parent root domain already exists (`Parent Domain Exists`), creates a Virtual
+  parent root domain already exists (`Already Published (single dot)`), creates a Virtual
   Domain (`virtualDomainType="Company without a domain"`, `status="PUBLISHED"`),
   and attaches the website URL via `PUT /data/entities/2.0/company`.
 """
@@ -31,6 +31,7 @@ DOMAIN_PROFILE_WRITE_URL = "https://platform.tracxn.com/data/entities/2.0/domain
 COMPANY_WRITE_URL = "https://platform.tracxn.com/data/entities/2.0/company"
 
 DEFAULT_VIRTUAL_DOMAIN_TYPE = "Company without a domain"
+ALREADY_PUBLISHED_SINGLE_DOT = "Already Published (single dot)"
 X_REQUEST_SOURCE = "vishnu.bhagirathan@tracxn.com | Python | Domain Creation | Discovery-Engine"
 
 DOMAIN_CHECK_BATCH_SIZE = 50
@@ -68,16 +69,32 @@ _VALID_DOMAIN_RE = re.compile(
 )
 
 
+_INVALID_DP_PLACEHOLDERS: Set[str] = {
+    "", "-", "--", "n/a", "#n/a", "na", "none", "null", "nil", "tbd",
+}
+
+
 def normalize_domain(raw: Any) -> str:
-    """Strip scheme, www., paths, query, fragment, port, and trailing dots."""
+    """Strip whitespace/punctuation, scheme, www., paths, query, fragment, port, and trailing dots."""
     if not raw:
         return ""
-    d = str(raw).strip().lower()
+    d = str(raw).strip(" ,;\t\r\n").lower()
     d = re.sub(r"^[a-z]+://", "", d, flags=re.IGNORECASE)
-    d = d.split("/")[0].split("?")[0].split("#")[0].split(":")[0].strip()
+    d = d.split("/")[0].split("?")[0].split("#")[0].split(":")[0].strip(" ,;\t\r\n")
     if d.startswith("www."):
         d = d[4:]
-    return d.rstrip(".")
+    return d.rstrip(".,;")
+
+
+def is_valid_domain_profile_id(raw: Any) -> bool:
+    """Return True only when raw looks like a valid Tracxn Domain Profile ID (rejects '-', 'N/A', 'Request Pending', etc.)."""
+    val = str(raw or "").strip()
+    low = val.lower()
+    if low in _INVALID_DP_PLACEHOLDERS or low.startswith("request"):
+        return False
+    if any(ch.isspace() for ch in val):
+        return False
+    return 12 <= len(val) <= 40
 
 
 def is_valid_domain(domain: str) -> bool:
@@ -459,7 +476,7 @@ def ensure_domains_on_tracxn(
     """
     Resolve or create Tracxn Domain Profile IDs for normalized domains.
     Single-dot domains use `{"domainName": domain}`; multi-dot domains clone DoubleDot
-    checks (`Parent Domain Exists` exclusion + VD creation + `/company` primary website).
+    checks (`Already Published (single dot)` exclusion + VD creation + `/company` primary website).
     """
     ordered_domains: List[str] = []
     seen_inputs: Set[str] = set()

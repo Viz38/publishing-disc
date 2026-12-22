@@ -1,6 +1,24 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-22] Reject Parent-Domain Subdomains as "Already Published (single dot)", Reject Placeholder DP IDs & Clean Leading Commas
+Files changed:
+- `common/domain_creator.py`
+- `common/tracxn_domain_ingestor.py`
+- `common/pipeline_engine.py`
+- `.env` (local, gitignored): set `EXTRA_DOMAINS_SHEET_ID` to single ticket sheet `1XYUucPCGEMYD1e_3u_GAGHpUUL0XUk9EznF6aHoLaMo` and cleared `SECONDARY_TICKET_SHEET_ID`
+- `Temp_Test/test_domain_creator.py` (local test; gitignored under `Temp_Test/`)
+- `Temp_Test/test_env_only_sheet_refs.py` (local test; gitignored under `Temp_Test/`)
+- `Temp_Test/backfill_invalid_dp_rows.py` (local one-time backfill; gitignored under `Temp_Test/`)
+Reason:
+1. Added `ALREADY_PUBLISHED_SINGLE_DOT = "Already Published (single dot)"` and `is_valid_domain_profile_id()` in `common/domain_creator.py` (rejecting empty strings, `"-"`, `"--"`, `"N/A"`, `"#N/A"`, `"NA"`, `"none"`, `"null"`, `"nil"`, `"tbd"`, whitespace, `"request*"`, and lengths outside `12..40`), and updated `normalize_domain()` to strip leading/trailing punctuation such as commas (`",ensior.com"` -> `"ensior.com"`).
+2. Updated `common/tracxn_domain_ingestor.py` (`_clean_ticket_domain`, `_collect_ticket_maps`, `_resolve_and_backfill_extra_rows`) to reuse `normalize_domain()`, `is_valid_domain_profile_id()`, and `ALREADY_PUBLISHED_SINGLE_DOT`.
+3. Updated `common/pipeline_engine.py` terminal skip lists (`is_row_tracxn_movement_completed`, `is_row_fully_completed`, and `resolve_missing_domain_profile_ids_before_run`) to recognize `"ALREADY PUBLISHED (SINGLE DOT)"`, stop skipping placeholder `Col C` values like `"-"`, clean `Col B` when normalization changes it, and write `"Already Published (single dot)"` to `Col AJ` on `parent_domain_exists`.
+4. Backfilled live OR `Console` (`27` range updates, `0` remaining unresolved invalid-DP rows): rejected `20` parent-domain subdomains as `"Already Published (single dot)"`, reused existing VD `6b290b2e9ea366c8e53a44ac` for `toolzmatrix.blogspot.com` (row `1218`), and cleaned `Col B` + backfilled existing `Col C:D` for `ensior.com` (`627`), `rajasthanrangers.com` (`1057`), and `lakeviewmercantile.com` (`1191`).
+Related tests:
+- `python3 -m py_compile common/domain_creator.py common/tracxn_domain_ingestor.py common/pipeline_engine.py Temp_Test/test_domain_creator.py` (PASS)
+- `python3 -m unittest Temp_Test/test_domain_creator.py Temp_Test/test_env_only_sheet_refs.py Temp_Test/test_ticket_col_q_open.py -v` (20/20 PASS)
+
 ## [2026-12-21] Fix OR History Tab/Date Parsing & Reuse Shared GSpread Creds in MIS Snapshot API
 Files changed:
 - `common/ie_router.py`

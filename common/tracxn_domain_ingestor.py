@@ -450,11 +450,8 @@ class TracxnDomainIngestor:
 
     @staticmethod
     def _clean_ticket_domain(raw_dom: str) -> str:
-        d = (raw_dom or "").strip().lower()
-        d = d.replace("https://", "").replace("http://", "").split("/")[0].split(":")[0].strip()
-        if d.startswith("www."):
-            d = d[4:]
-        return d
+        from common.domain_creator import normalize_domain
+        return normalize_domain(raw_dom)
 
     @staticmethod
     def _open_ticket_worksheet(sh: Any, tsid: str, is_secondary: bool, secondary_gid: int = 1281303344) -> Any:
@@ -515,6 +512,8 @@ class TracxnDomainIngestor:
         strictly from TS1 open rows with valid Domain Profile IDs, and track
         per-domain source URLs on `self._last_ticket_source_urls`.
         """
+        from common.domain_creator import is_valid_domain_profile_id
+
         ticket_sheet_ids: List[str] = []
         for tsid in (extra_sheet_id, secondary_ticket_sheet_id):
             if tsid and tsid not in ticket_sheet_ids:
@@ -571,12 +570,7 @@ class TracxnDomainIngestor:
                     # Collect open unassigned extra domains from TS1 (including missing-DP rows for Tracxn creation)
                     if is_ts1 and is_open and dom_norm not in extra_open_seen:
                         raw_profile_id = str(er[3] if len(er) > 3 else "").strip()
-                        has_valid_dp = bool(
-                            raw_profile_id
-                            and " " not in raw_profile_id
-                            and len(raw_profile_id) <= 40
-                            and not raw_profile_id.lower().startswith("request")
-                        )
+                        has_valid_dp = is_valid_domain_profile_id(raw_profile_id)
                         profile_id = raw_profile_id if has_valid_dp else ""
                         if not profile_id:
                             ts1_missing_dp_rows[dom_norm] = row_idx_1
@@ -615,7 +609,7 @@ class TracxnDomainIngestor:
         if not missing_domains:
             return extra_rows
 
-        from common.domain_creator import ensure_domains_on_tracxn
+        from common.domain_creator import ALREADY_PUBLISHED_SINGLE_DOT, ensure_domains_on_tracxn
 
         res_map = ensure_domains_on_tracxn(missing_domains, key_manager=self.key_manager)
         ts1_row_map: Dict[str, int] = dict(getattr(self, "_last_ts1_missing_dp_rows", {}) or {})
@@ -632,7 +626,7 @@ class TracxnDomainIngestor:
             new_dp = str(info.get("domain_profile_id") or "").strip()
 
             if st == "parent_domain_exists":
-                logger.info(f"[{s_name}] Skipping TS1 subdomain '{dom}' (Parent Domain Exists: {info.get('parent_domain')}).")
+                logger.info(f"[{s_name}] Skipping TS1 subdomain '{dom}' ({ALREADY_PUBLISHED_SINGLE_DOT}: {info.get('parent_domain')}).")
                 continue
             if not new_dp:
                 logger.warning(f"[{s_name}] Could not resolve/create Tracxn ID for TS1 domain '{dom}' ({st}: {info.get('error_message')}).")

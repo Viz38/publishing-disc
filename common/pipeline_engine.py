@@ -319,7 +319,7 @@ def is_row_tracxn_movement_completed(row: list) -> bool:
     }
 
     pub_status = str(row[35]).strip().upper() if len(row) > 35 else ""
-    if pub_status in ("PUBLISHED", "READY TO PUB", "REJECTED", "PARENT DOMAIN EXISTS", "INVALID DOMAIN"):
+    if pub_status in ("PUBLISHED", "READY TO PUB", "REJECTED", "PARENT DOMAIN EXISTS", "ALREADY PUBLISHED (SINGLE DOT)", "INVALID DOMAIN"):
         return True
 
     cf_done = len(row) > 23 and str(row[23]).strip().upper() in valid_statuses
@@ -351,7 +351,7 @@ def is_row_fully_completed(row: list) -> bool:
         return False
 
     pub_status = str(row[35]).strip().upper() if len(row) > 35 else ""
-    if pub_status in ("PUBLISHED", "READY TO PUB", "REJECTED", "PARENT DOMAIN EXISTS", "INVALID DOMAIN"):
+    if pub_status in ("PUBLISHED", "READY TO PUB", "REJECTED", "PARENT DOMAIN EXISTS", "ALREADY PUBLISHED (SINGLE DOT)", "INVALID DOMAIN"):
         return True
 
     manual_work = str(row[37]).strip().upper() if len(row) > 37 else ""
@@ -3442,7 +3442,21 @@ async def resolve_missing_domain_profile_ids_before_run(
     Create/resolve missing Tracxn Domain Profile IDs (Col C) directly on Main Console
     rows before scraping, curation, or domain-type/funnel processing runs.
     """
-    terminal_skips = {"PUBLISHED", "READY TO PUB", "REJECTED", "PARENT DOMAIN EXISTS", "INVALID DOMAIN"}
+    from common.domain_creator import (
+        ALREADY_PUBLISHED_SINGLE_DOT,
+        ensure_domains_on_tracxn_async,
+        is_valid_domain_profile_id,
+        normalize_domain,
+    )
+
+    terminal_skips = {
+        "PUBLISHED",
+        "READY TO PUB",
+        "REJECTED",
+        "PARENT DOMAIN EXISTS",
+        ALREADY_PUBLISHED_SINGLE_DOT.upper(),
+        "INVALID DOMAIN",
+    }
     pending_indices: Dict[str, List[int]] = {}
     for idx, row in enumerate(pf_data):
         if not row or len(row) <= 1:
@@ -3450,14 +3464,12 @@ async def resolve_missing_domain_profile_ids_before_run(
         dom_raw = safe_str(row[1]).strip().lower()
         dp_id = safe_str(row[2] if len(row) > 2 else "").strip()
         pub_st = safe_str(row[35] if len(row) > 35 else "").strip().upper()
-        if not dom_raw or dp_id or pub_st in terminal_skips:
+        if not dom_raw or is_valid_domain_profile_id(dp_id) or pub_st in terminal_skips:
             continue
         pending_indices.setdefault(dom_raw, []).append(idx)
 
     if not pending_indices:
         return {"resolved_count": 0, "parent_excluded": set(), "invalid_or_failed": set()}
-
-    from common.domain_creator import ensure_domains_on_tracxn_async, normalize_domain
 
     km = globals().get("TRACXN_KEY_MANAGER")
     res_map = await ensure_domains_on_tracxn_async(list(pending_indices.keys()), key_manager=km)
@@ -3479,10 +3491,14 @@ async def resolve_missing_domain_profile_ids_before_run(
                 row_ref.extend([""] * (38 - len(row_ref)))
             r_num = start_row_num + idx
 
+            if norm_k and norm_k != dom_raw and st != "invalid":
+                row_ref[1] = norm_k
+                updates.append({"range": f"B{r_num}", "values": [[norm_k]]})
+
             if st == "parent_domain_exists":
-                row_ref[35] = "Parent Domain Exists"
+                row_ref[35] = ALREADY_PUBLISHED_SINGLE_DOT
                 parent_excluded.add(dom_raw)
-                updates.append({"range": f"AJ{r_num}", "values": [["Parent Domain Exists"]]})
+                updates.append({"range": f"AJ{r_num}", "values": [[ALREADY_PUBLISHED_SINGLE_DOT]]})
             elif not new_dp:
                 if st == "invalid":
                     row_ref[35] = "Invalid Domain"
