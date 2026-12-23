@@ -477,10 +477,7 @@ def compute_fwd_mis_snapshot(
             pkeys.append(f"{fg}||{sf}")
         ps_list = [_pstat(k) for k in dict.fromkeys(pkeys)]
 
-        if r["feed_verif"].startswith("no") and r["has_if"] and r["has_feed"]:
-            m["feed_rejected"] += 1
-
-        if r["has_feed"] and r.get("feed_name"):
+        if r["has_feed"] and r.get("feed_name") and b == "accepted":
             fname = r["feed_name"]
             fent = feed_stats_map.get(fname)
             if fent is None:
@@ -494,7 +491,7 @@ def compute_fwd_mis_snapshot(
                 }
                 feed_stats_map[fname] = fent
             fent["predicted"] += 1
-            if b == "accepted" and r["feed_verif"].startswith("yes"):
+            if r["feed_verif"].startswith("yes"):
                 fent["accepted"] += 1
             elif r["feed_verif"].startswith("no"):
                 fent["rejected"] += 1
@@ -589,6 +586,8 @@ def compute_fwd_mis_snapshot(
                 m["feed_accepted"] += 1
                 if (not r["is_published"]) and (not r.get("has_min_cdp", False)):
                     m["feed_yes_insufficient_cdp"] += 1
+            elif r["feed_verif"].startswith("no") and r["has_if"]:
+                m["feed_rejected"] += 1
         else:
             m["feed_fail"] += 1
 

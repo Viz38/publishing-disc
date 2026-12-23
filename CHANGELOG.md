@@ -1,6 +1,14 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-23] Gate `feed_rejected` and `feed_stats` on `b == "accepted"`
+Files changed:
+- `common/mis_snapshot_api.py` (moved `m["feed_rejected"]` inside `if b == "accepted"` → `if r["has_feed"]` and gated `feed_stats` on `b == "accepted"`)
+Reason:
+Ensure `feed_accepted + feed_rejected <= feed_pred` holds strictly across every sheet without scraping-rejected rows inflating `feed_rejected`.
+Related tests:
+- `pytest -q Temp_Test/test_mis_snapshot_api.py Temp_Test/test_mis_template_telemetry.py` (`10 passed`)
+
 ## [2026-12-23] Route All `ESCALATED` Cases to Manual Curation (`Discovery - Manual`)
 Files changed:
 - `common/cdp_integration.py` (added `is_escalated_case()` detecting IF `23` / `ESCALATED`, Feed `ESCALATED`, or CF->IF `ESCALATED`; updated `classify_manual_team_with_reason()` to handle IF `23` and substring `ESCALATED`)
