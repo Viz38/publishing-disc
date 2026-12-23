@@ -232,8 +232,16 @@ def export_eligible_domains_to_gsheet(
 
     date_str = dt.strftime("%d %b %Y")
 
-    # Live Tracxn API validation: verify published & sameAs status directly from platform API
-    cand_domains = [str(r[0]).strip() for r in records if r and str(r[0] or "").strip()]
+    # Deduplicate candidate domains BEFORE live Tracxn API check to avoid duplicate lookups
+    cand_domains = []
+    _cand_seen = set()
+    for r in records:
+        if not r or not str(r[0] or "").strip():
+            continue
+        nd = normalize_domain(str(r[0]).strip())
+        if nd and nd not in _cand_seen:
+            _cand_seen.add(nd)
+            cand_domains.append(nd)
     accepted_domains = None
     if verify_live_tracxn and cand_domains:
         try:
@@ -276,7 +284,7 @@ def export_eligible_domains_to_gsheet(
     needed_rows = max(1000, len(clean_rows) + 10)
     cur_rows = getattr(ws, "row_count", 0)
     cur_cols = getattr(ws, "col_count", 5)
-    max_clear_row = max(cur_rows if isinstance(cur_rows, int) else 0, needed_rows, 50000)
+    max_clear_row = max(cur_rows if isinstance(cur_rows, int) and cur_rows > 0 else needed_rows, needed_rows)
     ws.batch_clear([f"B4:E{max_clear_row}"])
 
     if isinstance(cur_rows, int) and cur_rows != needed_rows:
@@ -437,10 +445,10 @@ def export_fleet_eligible_sequential(
     except Exception:
         ws = ss.worksheet(DAILY_PROCESSING_TAB_NAME) if DAILY_PROCESSING_TAB_NAME else ss.get_worksheet(0)
 
-    # Step 1: Sheet 1 initial setup & clearing full sheet
+    # Step 1: Sheet 1 initial setup & clearing existing sheet rows (bounded to actual grid size)
     cur_rows = getattr(ws, "row_count", 0)
     cur_cols = getattr(ws, "col_count", 5)
-    max_clear_row = max(cur_rows if isinstance(cur_rows, int) else 0, 50000)
+    max_clear_row = cur_rows if isinstance(cur_rows, int) and cur_rows >= 4 else 1000
     ws.batch_clear([f"B4:E{max_clear_row}"])
 
     # Ensure header row 3 has all 4 columns
@@ -482,7 +490,15 @@ def export_fleet_eligible_sequential(
             logger.info(f"ℹ️ Sheet {sheet_num}: 0 eligible records found.")
             continue
 
-        cand_domains = [str(r[0]).strip() for r in raw_recs if r and str(r[0] or "").strip()]
+        cand_domains = []
+        _cand_seen_s = set()
+        for r in raw_recs:
+            if not r or not str(r[0] or "").strip():
+                continue
+            nd = normalize_domain(str(r[0]).strip())
+            if nd and nd not in seen and nd not in _cand_seen_s:
+                _cand_seen_s.add(nd)
+                cand_domains.append(nd)
         accepted_domains = None
         if verify_live_tracxn and cand_domains:
             try:
@@ -767,12 +783,11 @@ def trigger_next_relay_node(
         logger.info(f"🏁 Node {next_sheet_num} not found. Reached end of relay chain.")
         return True
 
-    # The target URL to reach the next node
+    # The target URL to reach the next node (strictly active nodes 1..4)
     url_map = {
-        2: RELAY_EXPORT_NODES[1]["next_url"],
-        3: RELAY_EXPORT_NODES[2]["next_url"],
-        4: RELAY_EXPORT_NODES[3]["next_url"],
-        5: RELAY_EXPORT_NODES[4]["next_url"],
+        info["next_sheet_num"]: info["next_url"]
+        for info in RELAY_EXPORT_NODES.values()
+        if info.get("next_sheet_num") and info.get("next_url")
     }
     target_url = url_map.get(next_sheet_num)
     if not target_url:
@@ -846,10 +861,18 @@ def export_sheet_eligible_relay_node(
         if not raw_recs:
             raw_recs = get_eligible_records_for_sheet_dir(sheet_dir=sheet_dir, gspread_client=gc)
 
-    # 2. Live Tracxn API validation if enabled
+    # 2. Live Tracxn API validation if enabled (deduplicated before API call)
     accepted_domains = None
     if verify_live_tracxn and raw_recs:
-        cand_domains = [str(r[0]).strip() for r in raw_recs if r and str(r[0] or "").strip()]
+        cand_domains = []
+        _cand_seen_n = set()
+        for r in raw_recs:
+            if not r or not str(r[0] or "").strip():
+                continue
+            nd = normalize_domain(str(r[0]).strip())
+            if nd and nd not in _cand_seen_n:
+                _cand_seen_n.add(nd)
+                cand_domains.append(nd)
         if cand_domains:
             try:
                 accepted_domains, _ = filter_unpublished_non_sameas_domains(cand_domains)
@@ -869,7 +892,7 @@ def export_sheet_eligible_relay_node(
     # 4. Handle Node 1 (First in Chain: Clears & inits header/date) vs Subsequent Nodes
     if sheet_num == 1:
         cur_rows = getattr(ws, "row_count", 0)
-        max_clear_row = max(cur_rows if isinstance(cur_rows, int) else 0, 50000)
+        max_clear_row = cur_rows if isinstance(cur_rows, int) and cur_rows >= 4 else 1000
         ws.batch_clear([f"B4:E{max_clear_row}"])
 
         ws.update(

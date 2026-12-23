@@ -11,6 +11,7 @@ Tracxn `POST https://platform.tracxn.com/api/2.2/domains/`.
 import logging
 import os
 import re
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
@@ -21,6 +22,28 @@ from common.sheet_registry import get_sheet_id, get_sheet_int
 from common.tracxn_domain_ingestor import get_gspread_client, retry_call
 
 logger = logging.getLogger("RedirectingExporter")
+
+_REDIRECT_LOCK = threading.Lock()
+_REDIRECT_BUFFER: List[Dict[str, str]] = []
+_REDIRECT_LAST_FLUSH_TS: float = 0.0
+_CACHED_GC: Any = None
+_CACHED_WS_META: Dict[str, Any] = {}  # (sid, gid) -> {"ts": float, "ws": ws, "existing": list, "existing_src": set}
+_WS_CACHE_TTL_SEC = 120.0
+_HTTP_SESSION: Optional[requests.Session] = None
+
+
+def _get_http_session() -> requests.Session:
+    global _HTTP_SESSION
+    if _HTTP_SESSION is None:
+        _HTTP_SESSION = requests.Session()
+    return _HTTP_SESSION
+
+
+def _get_cached_gspread_client() -> Any:
+    global _CACHED_GC
+    if _CACHED_GC is None:
+        _CACHED_GC = get_gspread_client()
+    return _CACHED_GC
 
 TRACXN_DOMAINS_V22_URL = "https://platform.tracxn.com/api/2.2/domains/"
 TRACXN_REQUEST_SOURCE = (
@@ -74,12 +97,13 @@ def lookup_primary_domain_profile_ids(
     out: Dict[str, str] = {}
     tok_idx = 0
     step = max(1, min(int(batch_size), 50))
+    http_sess = _get_http_session()
     for i in range(0, len(unique), step):
         batch = unique[i : i + step]
         for attempt in range(min(3, len(tok_list))):
             tok = tok_list[(tok_idx + attempt) % len(tok_list)]
             try:
-                resp = requests.post(
+                resp = http_sess.post(
                     TRACXN_DOMAINS_V22_URL,
                     headers={
                         "accessToken": tok,
@@ -180,12 +204,13 @@ def push_redirecting_domains_to_sheet(
     sheet_id: Optional[str] = None,
     gid: Optional[int] = None,
     profile_id_lookup_fn: Optional[Callable[[List[str]], Dict[str, str]]] = None,
-    batch_size: int = 10,
-    sleep_sec: float = 1.5,
+    batch_size: int = 200,
+    sleep_sec: float = 0.25,
 ) -> int:
     """
     Deduplicates redirecting domain records against existing Col E entries in
-    the Redirecting sheet and appends new rows (`A..F`) in batches of `batch_size`.
+    the Redirecting sheet and writes new rows (`A..F`) in batches of `batch_size`,
+    reusing a cached gspread client & worksheet snapshot to minimize Sheets API calls.
     """
     target_sid = (sheet_id or get_redirecting_sheet_id()).strip()
     target_gid = get_redirecting_sheet_gid() if gid is None else gid
@@ -211,75 +236,147 @@ def push_redirecting_domains_to_sheet(
     if not clean_batch:
         return 0
 
-    client = gc or get_gspread_client()
-    sh = retry_call(lambda: client.open_by_key(target_sid))
-    ws_list = retry_call(lambda: sh.worksheets())
-    ws = (next((w for w in ws_list if getattr(w, "id", None) == target_gid), None) if target_gid is not None else None) or sh.get_worksheet(0)
-    existing = retry_call(lambda: ws.get_all_values())
-
-    existing_src = {
-        normalize_host(r[4])
-        for r in existing[2:]
-        if len(r) > 4 and str(r[4] or "").strip()
-    }
-    pending = [r for r in clean_batch if r["redirecting_domain"] not in existing_src]
-    if not pending:
-        return 0
-
-    missing_primary = [r["primary_domain"] for r in pending if not r["primary_profile_id"]]
-    if missing_primary:
-        lookup_fn = profile_id_lookup_fn or lookup_primary_domain_profile_ids
-        resolved_pids = lookup_fn(missing_primary) or {}
-        for r in pending:
-            if not r["primary_profile_id"]:
-                r["primary_profile_id"] = str(resolved_pids.get(r["primary_domain"], "") or "").strip()
-
-    p0_rows: List[List[str]] = []
-    non_p0_rows: List[List[str]] = []
-    for r in pending:
-        row_vals = [
-            r["filter_group_name"],
-            r["sub_filter_name"],
-            r["primary_domain"],
-            r["primary_profile_id"],
-            r["redirecting_domain"],
-            r["redirecting_profile_id"],
-        ]
-        if is_p0_redirect_record(r):
-            p0_rows.append(row_vals)
+    cache_key = f"{target_sid}:{target_gid}"
+    now_m = time.monotonic()
+    with _REDIRECT_LOCK:
+        cached_meta = _CACHED_WS_META.get(cache_key) if gc is None else None
+        if cached_meta is not None and (now_m - cached_meta.get("ts", 0.0)) < _WS_CACHE_TTL_SEC:
+            ws = cached_meta["ws"]
+            existing = cached_meta["existing"]
+            existing_src = cached_meta["existing_src"]
         else:
-            non_p0_rows.append(row_vals)
+            client = gc or _get_cached_gspread_client()
+            sh = retry_call(lambda: client.open_by_key(target_sid))
+            ws_list = retry_call(lambda: sh.worksheets())
+            ws = (next((w for w in ws_list if getattr(w, "id", None) == target_gid), None) if target_gid is not None else None) or sh.get_worksheet(0)
+            existing = retry_call(lambda: ws.get_all_values())
+            existing_src = {
+                normalize_host(r[4])
+                for r in existing[2:]
+                if len(r) > 4 and str(r[4] or "").strip()
+            }
+            if gc is None:
+                _CACHED_WS_META[cache_key] = {
+                    "ts": time.monotonic(),
+                    "ws": ws,
+                    "existing": existing,
+                    "existing_src": existing_src,
+                }
 
-    written = 0
-    step = max(1, int(batch_size))
+        pending = [r for r in clean_batch if r["redirecting_domain"] not in existing_src]
+        if not pending:
+            return 0
 
-    # 1. Insert P0 rows at the top (right below Done / existing P0 rows, above all non-P0 pending rows)
-    # using ws.insert_rows so existing Cols G..J shift down intact with their rows.
-    if p0_rows:
-        insert_row = _find_p0_insert_row(existing)
-        for i in range(0, len(p0_rows), step):
-            chunk = p0_rows[i : i + step]
-            target_r = insert_row + i
-            retry_call(lambda c=chunk, tr=target_r: ws.insert_rows(c, row=tr, value_input_option="USER_ENTERED"))
-            written += len(chunk)
-            if sleep_sec > 0 and ((i + step) < len(p0_rows) or non_p0_rows):
-                time.sleep(sleep_sec)
+        missing_primary = [r["primary_domain"] for r in pending if not r["primary_profile_id"]]
+        if missing_primary:
+            lookup_fn = profile_id_lookup_fn or lookup_primary_domain_profile_ids
+            resolved_pids = lookup_fn(missing_primary) or {}
+            for r in pending:
+                if not r["primary_profile_id"]:
+                    r["primary_profile_id"] = str(resolved_pids.get(r["primary_domain"], "") or "").strip()
 
-    # 2. Append Non-P0 rows at the bottom (offset by len(p0_rows) inserted above)
-    if non_p0_rows:
-        start_row = max(3, len(existing) + len(p0_rows) + 1)
-        for i in range(0, len(non_p0_rows), step):
-            chunk = non_p0_rows[i : i + step]
-            r_start = start_row + i
-            r_end = r_start + len(chunk) - 1
-            rng = f"A{r_start}:F{r_end}"
-            retry_call(lambda r=rng, c=chunk: ws.update(range_name=r, values=c, value_input_option="USER_ENTERED"))
-            written += len(chunk)
-            if sleep_sec > 0 and (i + step) < len(non_p0_rows):
-                time.sleep(sleep_sec)
+        p0_rows: List[List[str]] = []
+        non_p0_rows: List[List[str]] = []
+        for r in pending:
+            row_vals = [
+                r["filter_group_name"],
+                r["sub_filter_name"],
+                r["primary_domain"],
+                r["primary_profile_id"],
+                r["redirecting_domain"],
+                r["redirecting_profile_id"],
+            ]
+            if is_p0_redirect_record(r):
+                p0_rows.append(row_vals)
+            else:
+                non_p0_rows.append(row_vals)
+
+        written = 0
+        step = max(1, int(batch_size))
+
+        try:
+            # 1. Insert P0 rows at the top (right below Done / existing P0 rows, above all non-P0 pending rows)
+            if p0_rows:
+                insert_row = _find_p0_insert_row(existing)
+                for i in range(0, len(p0_rows), step):
+                    chunk = p0_rows[i : i + step]
+                    target_r = insert_row + i
+                    retry_call(lambda c=chunk, tr=target_r: ws.insert_rows(c, row=tr, value_input_option="USER_ENTERED"))
+                    written += len(chunk)
+                    if sleep_sec > 0 and ((i + step) < len(p0_rows) or non_p0_rows):
+                        time.sleep(sleep_sec)
+                existing[insert_row - 1 : insert_row - 1] = p0_rows
+
+            # 2. Append Non-P0 rows at the bottom (offset by len(p0_rows) inserted above)
+            if non_p0_rows:
+                start_row = max(3, len(existing) + 1)
+                for i in range(0, len(non_p0_rows), step):
+                    chunk = non_p0_rows[i : i + step]
+                    r_start = start_row + i
+                    r_end = r_start + len(chunk) - 1
+                    rng = f"A{r_start}:F{r_end}"
+                    retry_call(lambda r=rng, c=chunk: ws.update(range_name=r, values=c, value_input_option="USER_ENTERED"))
+                    written += len(chunk)
+                    if sleep_sec > 0 and (i + step) < len(non_p0_rows):
+                        time.sleep(sleep_sec)
+                existing.extend(non_p0_rows)
+
+            for r in pending:
+                existing_src.add(r["redirecting_domain"])
+        except Exception:
+            _CACHED_WS_META.pop(cache_key, None)
+            raise
 
     logger.info(
         f"Exported {written} redirecting domain(s) ({len(p0_rows)} P0 at top, {len(non_p0_rows)} non-P0) "
         f"to {target_sid} (gid={target_gid})."
     )
     return written
+
+
+def enqueue_redirecting_domain(
+    record: Dict[str, str],
+    gc: Any = None,
+    sheet_id: Optional[str] = None,
+    gid: Optional[int] = None,
+    batch_size: int = 50,
+    flush_interval_sec: float = 30.0,
+) -> int:
+    """
+    Buffers a redirecting domain record in memory and flushes in batches (instead of
+    issuing 3 Google Sheets API calls per individual redirecting domain).
+    """
+    global _REDIRECT_LAST_FLUSH_TS
+    if not isinstance(record, dict):
+        return 0
+    to_flush: List[Dict[str, str]] = []
+    now_m = time.monotonic()
+    with _REDIRECT_LOCK:
+        _REDIRECT_BUFFER.append(dict(record))
+        if _REDIRECT_LAST_FLUSH_TS <= 0.0:
+            _REDIRECT_LAST_FLUSH_TS = now_m
+        if len(_REDIRECT_BUFFER) >= max(1, int(batch_size)) or (
+            flush_interval_sec > 0 and (now_m - _REDIRECT_LAST_FLUSH_TS) >= flush_interval_sec
+        ):
+            to_flush = list(_REDIRECT_BUFFER)
+            _REDIRECT_BUFFER.clear()
+            _REDIRECT_LAST_FLUSH_TS = now_m
+    if to_flush:
+        return push_redirecting_domains_to_sheet(to_flush, gc=gc, sheet_id=sheet_id, gid=gid)
+    return 0
+
+
+def flush_redirecting_buffer(
+    gc: Any = None,
+    sheet_id: Optional[str] = None,
+    gid: Optional[int] = None,
+) -> int:
+    """Flushes any remaining buffered redirecting domain records to the Redirecting Sheet."""
+    global _REDIRECT_LAST_FLUSH_TS
+    with _REDIRECT_LOCK:
+        if not _REDIRECT_BUFFER:
+            return 0
+        to_flush = list(_REDIRECT_BUFFER)
+        _REDIRECT_BUFFER.clear()
+        _REDIRECT_LAST_FLUSH_TS = time.monotonic()
+    return push_redirecting_domains_to_sheet(to_flush, gc=gc, sheet_id=sheet_id, gid=gid)

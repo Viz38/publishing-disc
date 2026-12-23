@@ -3,6 +3,7 @@ Discovery Engine — Dual-Heuristic Raw Data Cleaner
 Specialized cleaning passes for Tech Crawler Markdown and Waterfall Scraper HTML.
 Optimized for the Homepage Scrape Invariant.
 """
+import json as _json
 import re
 from typing import Tuple, List, Optional
 from bs4 import BeautifulSoup
@@ -12,15 +13,16 @@ from bs4 import BeautifulSoup
 # ==========================================
 
 RE_BASE64 = re.compile(r'data:image\/[a-zA-Z]+;base64,[A-Za-z0-9+/=]+')
-RE_MD_IMAGE = re.compile(r'!\[.*?\]\(.*?\)')
+# Linear-time bounded negated-class patterns (eliminates O(N^3) / O(N^2) ReDoS backtracking)
+RE_MD_IMAGE = re.compile(r'!\[[^\[\]\n]{0,300}\]\([^()\n]{0,1000}\)')
 RE_SVG = re.compile(r'<svg[\s\S]*?<\/svg>', re.IGNORECASE)
 RE_SCRIPTS = re.compile(r'<(script|style|noscript)[\s\S]*?<\/\1>', re.IGNORECASE)
 RE_HTML_COMMENTS = re.compile(r'<!--[\s\S]*?-->')
 
-# Transform [Anchor Text](URL) -> Anchor Text
-RE_MD_LINKS_HTTP = re.compile(r'\[([^\]]+)\]\(https?:\/\/[^\)]+\)')
-RE_MD_LINKS_NULL = re.compile(r'\[([^\]]+)\]\(null\)')
-RE_MD_LINKS_REL = re.compile(r'\[([^\]]+)\]\(\/[^\)]*\)')
+# Transform [Anchor Text](URL) -> Anchor Text (bounded negated classes prevent quadratic backtracking)
+RE_MD_LINKS_HTTP = re.compile(r'\[([^\[\]\n]{1,500})\]\(https?:\/\/[^\)\n]{1,2000}\)')
+RE_MD_LINKS_NULL = re.compile(r'\[([^\[\]\n]{1,500})\]\(null\)')
+RE_MD_LINKS_REL = re.compile(r'\[([^\[\]\n]{1,500})\]\(\/[^\)\n]{0,1000}\)')
 
 # Country phone picker dumps: - [+1(USA)] - [+44(UK)]...
 RE_PHONE_PICKERS = re.compile(r'(?:-\s*\+\d{1,4}\([^\)]+\)\s*){4,}')
@@ -81,7 +83,10 @@ def strip_tc_header_nav(text: str) -> str:
             continue
 
         if in_header_nav and idx < 30:
-            is_nav_bullet = bool(re.match(r'^[\*\-\+]\s*\[.*?\]', line_s) or re.match(r'^\[.*?\]\(.*?\)$', line_s))
+            is_nav_bullet = bool(
+                re.match(r'^[\*\-\+]\s*\[[^\[\]\n]{0,120}\]', line_s)
+                or re.match(r'^\[[^\[\]\n]{0,120}\]\([^()\n]{0,300}\)$', line_s)
+            )
             is_nav_keyword = any(k in line_s.lower() for k in [
                 'skip to content', 'toggle navigation', 'menu', 'sign in', 'log in', 'cart', 'my account'
             ])
@@ -105,20 +110,27 @@ def clean_tc_markdown(text: str) -> str:
         return ""
 
     t = text
-    # 1. Base64 & Media
-    t = RE_BASE64.sub('', t)
-    t = RE_MD_IMAGE.sub('', t)
-    t = RE_SVG.sub('', t)
-    t = RE_SCRIPTS.sub('', t)
-    t = RE_HTML_COMMENTS.sub('', t)
+    # 1. Base64 & Media (fast substring guards skip regex engines when tags are absent)
+    if "base64," in t:
+        t = RE_BASE64.sub('', t)
+    if "![" in t:
+        t = RE_MD_IMAGE.sub('', t)
+    low_check = t.lower() if "<" in t else ""
+    if "</svg>" in low_check:
+        t = RE_SVG.sub('', t)
+    if "</script>" in low_check or "</style>" in low_check or "</noscript>" in low_check:
+        t = RE_SCRIPTS.sub('', t)
+    if "-->" in t and "<!--" in t:
+        t = RE_HTML_COMMENTS.sub('', t)
 
     # 2. Strip homepage header navigation menu
     t = strip_tc_header_nav(t)
 
     # 3. Markdown link targets -> anchor text
-    t = RE_MD_LINKS_HTTP.sub(r'\1', t)
-    t = RE_MD_LINKS_NULL.sub(r'\1', t)
-    t = RE_MD_LINKS_REL.sub(r'\1', t)
+    if "](" in t:
+        t = RE_MD_LINKS_HTTP.sub(r'\1', t)
+        t = RE_MD_LINKS_NULL.sub(r'\1', t)
+        t = RE_MD_LINKS_REL.sub(r'\1', t)
 
     # 4. Country phone trees
     t = RE_PHONE_PICKERS.sub('', t)
@@ -178,25 +190,28 @@ RE_WF_CART = re.compile(
 
 
 def extract_head_metadata_text(soup: BeautifulSoup) -> str:
-    """Extract title, meta descriptions, and JSON-LD company descriptions as fallback text."""
+    """Extract title, meta descriptions, and JSON-LD company descriptions as fallback text (single-pass)."""
     parts = []
     try:
-        if soup.title and soup.title.string:
-            t = soup.title.string.strip()
+        head = soup.head or soup
+        if head.title and head.title.string:
+            t = head.title.string.strip()
             if t:
                 parts.append(t)
-        for attr_key, attr_val in (
-            ("name", "description"),
-            ("property", "og:description"),
-            ("name", "twitter:description"),
-        ):
-            tag = soup.find("meta", attrs={attr_key: attr_val})
-            if tag and tag.get("content"):
-                parts.append(str(tag["content"]).strip())
+        target_names = {"description", "twitter:description"}
+        for tag in head.find_all("meta"):
+            attrs = tag.attrs
+            if not attrs:
+                continue
+            name_val = str(attrs.get("name") or "").lower()
+            prop_val = str(attrs.get("property") or "").lower()
+            if name_val in target_names or prop_val == "og:description":
+                content = attrs.get("content")
+                if content:
+                    parts.append(str(content).strip())
         for ld_tag in soup.find_all("script", attrs={"type": "application/ld+json"}):
             raw_ld = ld_tag.string or ld_tag.get_text() or ""
             if raw_ld and '"description"' in raw_ld.lower():
-                import json as _json
                 try:
                     obj = _json.loads(raw_ld)
                     objs = obj if isinstance(obj, list) else [obj]
@@ -232,14 +247,19 @@ def clean_waterfall_html_dom(soup: BeautifulSoup) -> None:
     for tag in soup(["script", "style", "noscript", "header", "footer", "nav", "svg", "canvas", "form", "iframe", "video", "audio"]):
         tag.decompose()
 
-    # 2. Noise containers by class and id
+    # 2. Noise containers by class and id (fast attribute check skips non-classed/decomposed nodes)
     noise_elements = []
+    _protected_tags = {"main", "article", "body", "html"}
     for el in soup.find_all(True):
-        if el.name in ("main", "article", "body", "html"):
+        attrs = getattr(el, "attrs", None)
+        if not attrs or el.name in _protected_tags:
             continue
-        classes = " ".join(el.get("class") or []) if isinstance(el.get("class"), list) else str(el.get("class") or "")
-        el_id = str(el.get("id") or "")
-        combined = f"{classes} {el_id}".strip()
+        raw_cls = attrs.get("class")
+        el_id = attrs.get("id")
+        if not raw_cls and not el_id:
+            continue
+        classes = " ".join(raw_cls) if isinstance(raw_cls, list) else str(raw_cls or "")
+        combined = f"{classes} {el_id or ''}".strip()
         if not combined:
             continue
         low = combined.lower()
@@ -249,7 +269,8 @@ def clean_waterfall_html_dom(soup: BeautifulSoup) -> None:
             noise_elements.append(el)
     for el in noise_elements:
         try:
-            el.decompose()
+            if getattr(el, "attrs", None) is not None:
+                el.decompose()
         except Exception:
             pass
 

@@ -1,6 +1,8 @@
+import atexit
 import os
 import csv
 import json
+import queue
 import threading
 import logging
 import datetime
@@ -162,7 +164,97 @@ class LocalSheetCache:
         self._lock = threading.Lock()
         self._appended_count: int = 0
         self._compaction_threshold: int = int(os.getenv("CACHE_COMPACT_THRESHOLD", "1000"))
+        self._write_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
+        self._writer_closed: bool = False
+        self._writer_thread = threading.Thread(
+            target=self._writer_loop,
+            name=f"LocalCacheWriter-{os.path.basename(os.path.dirname(os.path.abspath(self.csv_path)))}",
+            daemon=True,
+        )
+        self._writer_thread.start()
+        atexit.register(self._atexit_flush)
         self.load()
+
+    def _atexit_flush(self) -> None:
+        try:
+            self.flush(timeout=10.0)
+        except Exception:
+            pass
+
+    def _write_append_sync(self, full_rec: Dict[str, str]) -> None:
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.csv_path)), exist_ok=True)
+            file_exists = os.path.exists(self.csv_path) and os.path.getsize(self.csv_path) > 0
+            with open(self.csv_path, mode="a", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=self.CSV_FIELDS)
+                if not file_exists:
+                    writer.writeheader()
+                writer.writerow(full_rec)
+        except Exception as e:
+            logging.warning(f"Error appending record to local cache {self.csv_path}: {e}")
+
+    def _write_compact_sync(self, snapshot: List[Dict[str, Any]]) -> None:
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.csv_path)), exist_ok=True)
+            tmp_path = f"{self.csv_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+            with open(tmp_path, mode="w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=self.CSV_FIELDS)
+                writer.writeheader()
+                for r in snapshot:
+                    unpacked = self._unpack_from_ram(r)
+                    writer.writerow({k: unpacked.get(k, "") for k in self.CSV_FIELDS})
+            os.replace(tmp_path, self.csv_path)
+            logging.debug(f"Compacted {len(snapshot)} unique domain records to {self.csv_path}")
+        except Exception as e:
+            logging.warning(f"Error compacting local cache to {self.csv_path}: {e}")
+
+    def _writer_loop(self) -> None:
+        """Single background writer thread handling CSV appends and compactions off the event loop."""
+        while True:
+            try:
+                op, payload = self._write_queue.get()
+            except Exception:
+                break
+            try:
+                if op == "append":
+                    self._write_append_sync(payload)
+                elif op == "compact":
+                    self._write_compact_sync(payload)
+                elif op == "barrier":
+                    payload.set()
+                elif op == "stop":
+                    if payload is not None:
+                        payload.set()
+                    break
+            except Exception as exc:
+                logging.debug(f"LocalSheetCache writer error ({op}): {exc}")
+            finally:
+                try:
+                    self._write_queue.task_done()
+                except Exception:
+                    pass
+
+    def flush(self, timeout: float = 30.0) -> bool:
+        """Waits until all queued background CSV appends and compactions are persisted to disk."""
+        if self._writer_closed or not self._writer_thread.is_alive():
+            return True
+        ev = threading.Event()
+        self._write_queue.put(("barrier", ev))
+        return ev.wait(timeout=max(0.1, float(timeout)))
+
+    def close(self, timeout: float = 10.0) -> None:
+        """Flushes pending disk writes and shuts down the background writer thread cleanly."""
+        if self._writer_closed:
+            return
+        self._writer_closed = True
+        ev = threading.Event()
+        try:
+            self._write_queue.put(("stop", ev))
+            ev.wait(timeout=max(0.1, float(timeout)))
+            if self._writer_thread.is_alive():
+                self._writer_thread.join(timeout=2.0)
+        except Exception:
+            pass
 
     def _normalize(self, domain: str) -> str:
         if not domain:
@@ -275,10 +367,11 @@ class LocalSheetCache:
         """Alias for save_record for compatibility."""
         return self.save_record(domain, record)
 
-    def compact(self, force: bool = False) -> None:
+    def compact(self, force: bool = False, sync: bool = False) -> None:
         """
         Deduplicates the local cache CSV file on disk.
-        Snapshots under lock and performs disk I/O outside self._lock so concurrent workers are not stalled.
+        Offloads compaction to the background writer thread by default so the asyncio event loop
+        never stalls on 145-500 MB CSV rewrites; pass sync=True to block until complete.
         """
         with self._lock:
             if not force and self._appended_count < self._compaction_threshold:
@@ -286,30 +379,21 @@ class LocalSheetCache:
             snapshot = [dict(r) for r in self._cache.values()]
             self._appended_count = 0
 
-        try:
-            os.makedirs(os.path.dirname(os.path.abspath(self.csv_path)), exist_ok=True)
-            tmp_path = f"{self.csv_path}.tmp.{os.getpid()}"
-            with open(tmp_path, mode="w", encoding="utf-8", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=self.CSV_FIELDS)
-                writer.writeheader()
-                for r in snapshot:
-                    unpacked = self._unpack_from_ram(r)
-                    writer.writerow({k: unpacked.get(k, "") for k in self.CSV_FIELDS})
-            os.replace(tmp_path, self.csv_path)
-            logging.debug(f"Compacted {len(snapshot)} unique domain records to {self.csv_path}")
-        except Exception as e:
-            logging.warning(f"Error compacting local cache to {self.csv_path}: {e}")
+        if sync or self._writer_closed or not self._writer_thread.is_alive():
+            self._write_compact_sync(snapshot)
+        else:
+            self._write_queue.put(("compact", snapshot))
 
     def save_record(self, domain: str, record: Dict[str, Any]):
         """
-        Appends an incremental domain update in O(1) time without rewriting the whole CSV.
-        Compresses heavy HTML/Markdown in RAM and evicts them once downstream stages complete,
-        while preserving full text on disk.
+        Updates in-memory cache in <0.1 ms and enqueues CSV append + periodic compaction
+        on the background daemon writer thread (zero event-loop blocking).
         """
         norm_d = self._normalize(domain)
         if not norm_d:
             return
 
+        snapshot_for_compact: Optional[List[Dict[str, Any]]] = None
         with self._lock:
             existing_raw = self._cache.get(norm_d)
             merged = self._unpack_from_ram(existing_raw) if existing_raw else {}
@@ -321,23 +405,19 @@ class LocalSheetCache:
             merged["domain"] = norm_d
             full_rec = {k: str(merged.get(k, "") or "") for k in self.CSV_FIELDS}
             self._cache[norm_d] = self._pack_for_ram(merged)
+            self._appended_count += 1
+            if self._appended_count >= self._compaction_threshold:
+                snapshot_for_compact = [dict(r) for r in self._cache.values()]
+                self._appended_count = 0
 
-            # Fast incremental append in O(1) time
-            try:
-                os.makedirs(os.path.dirname(os.path.abspath(self.csv_path)), exist_ok=True)
-                file_exists = os.path.exists(self.csv_path) and os.path.getsize(self.csv_path) > 0
-                with open(self.csv_path, mode="a", encoding="utf-8", newline="") as f:
-                    writer = csv.DictWriter(f, fieldnames=self.CSV_FIELDS)
-                    if not file_exists:
-                        writer.writeheader()
-                    writer.writerow(full_rec)
-                self._appended_count += 1
-            except Exception as e:
-                logging.warning(f"Error appending record to local cache {self.csv_path}: {e}")
-
-        # Debounced compaction check outside append lock if threshold met
-        if self._appended_count >= self._compaction_threshold:
-            self.compact(force=True)
+        if self._writer_closed or not self._writer_thread.is_alive():
+            self._write_append_sync(full_rec)
+            if snapshot_for_compact is not None:
+                self._write_compact_sync(snapshot_for_compact)
+        else:
+            self._write_queue.put(("append", full_rec))
+            if snapshot_for_compact is not None:
+                self._write_queue.put(("compact", snapshot_for_compact))
 
     def rotate_daily_cache(self, archive_dir: str, current_dt: Optional[datetime.datetime] = None) -> str:
         """
@@ -345,6 +425,8 @@ class LocalSheetCache:
         (e.g. discovery_cache_YYYY-MM-DD.csv) and starts a fresh discovery_cache.csv.
         Clears the in-memory cache index.
         """
+        # Drain queued background writes before archiving discovery_cache.csv
+        self.flush(timeout=30.0)
         if current_dt is None:
             current_dt = get_now_ist()
         elif current_dt.tzinfo is None:
@@ -598,14 +680,21 @@ class LocalSheetCache:
 
 
 def is_pid_alive(pid: Optional[int]) -> bool:
-    """Checks if a process ID is currently running in the operating system."""
+    """Checks if a process ID is currently running (rejects POSIX zombie/<defunct> processes)."""
     if not pid or pid <= 0:
         return False
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    try:
+        import psutil
+        proc = psutil.Process(pid)
+        if str(proc.status() or "").lower() == "zombie":
+            return False
+    except Exception:
+        pass
+    return True
 
 
 class ExecutionTracker:

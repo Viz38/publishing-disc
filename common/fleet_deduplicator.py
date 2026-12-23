@@ -18,6 +18,10 @@ import glob
 import time
 import logging
 import datetime
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 from typing import List, Dict, Tuple, Set, Optional, Any, Iterable, Union
 import requests
 
@@ -110,13 +114,38 @@ def drop_or_overlap_domains_from_sheet(
     except Exception:
         ws = sh.get_worksheet(0)
 
-    all_rows = retry_gspread_call(lambda: ws.get_all_values())
+    # Fetch only 2 columns (Col A domain + Col BF published status) instead of the entire 62-col sheet
+    def _col_letter_idx(col_idx_0: int) -> str:
+        res = ""
+        n = int(col_idx_0)
+        while True:
+            res = chr(65 + n % 26) + res
+            n = n // 26 - 1
+            if n < 0:
+                break
+        return res
+
+    pub_col_letter = _col_letter_idx(COL_PUBLISHED_STATUS)
+    col_a_vals: List[List[Any]] = []
+    col_pub_vals: List[List[Any]] = []
+    if hasattr(ws, "batch_get"):
+        bg_res = retry_gspread_call(lambda: ws.batch_get([f"A{start_row_num}:A", f"{pub_col_letter}{start_row_num}:{pub_col_letter}"]))
+        col_a_vals = bg_res[0] if len(bg_res) > 0 and bg_res[0] else []
+        col_pub_vals = bg_res[1] if len(bg_res) > 1 and bg_res[1] else []
+    else:
+        col_a_raw = retry_gspread_call(lambda: ws.col_values(1))
+        col_pub_raw = retry_gspread_call(lambda: ws.col_values(COL_PUBLISHED_STATUS + 1))
+        col_a_vals = [[v] for v in col_a_raw[start_row_num - 1 :]]
+        col_pub_vals = [[v] for v in col_pub_raw[start_row_num - 1 :]]
+
     to_drop: List[Tuple[int, str]] = []
-    for r_num, row in enumerate(all_rows[2:], start=3):
-        dom = str(row[0] if row else "").strip().lower()
+    for offset, dom_cell in enumerate(col_a_vals):
+        r_num = start_row_num + offset
+        dom = str(dom_cell[0] if dom_cell else "").strip().lower()
         if not dom or dom not in or_set:
             continue
-        pub_st = str(row[COL_PUBLISHED_STATUS] if len(row) > COL_PUBLISHED_STATUS else "").strip().upper()
+        pub_cell = col_pub_vals[offset] if offset < len(col_pub_vals) else []
+        pub_st = str(pub_cell[0] if pub_cell else "").strip().upper()
         if pub_st in ("PUBLISHED", "ALREADY_PUBLISHED"):
             continue
         to_drop.append((r_num, dom))
@@ -314,30 +343,48 @@ class DailyProcessedRegistry:
     def record_daily_processed(self, domains: Iterable[str], date_str: Optional[str] = None) -> int:
         d = date_str or get_today_ist()
         path = self._get_registry_path(d)
-        current = self.get_daily_processed(d, allow_bootstrap=False)
-        for dom in domains:
-            if dom:
-                clean_d = dom.strip().lower()
-                if clean_d and "." in clean_d and " " not in clean_d:
-                    current.add(clean_d)
-
-        # Atomic write via temp file
-        temp_path = f"{path}.tmp.{os.getpid()}"
+        lock_path = f"{path}.lock"
+        lock_fh = None
         try:
-            with open(temp_path, "w", encoding="utf-8") as f:
-                json.dump(sorted(list(current)), f, indent=2)
-            os.replace(temp_path, path)
-        except Exception as e:
-            logger.error(f"Error writing daily processed registry to {path}: {e}")
-            if os.path.exists(temp_path):
+            if fcntl is not None:
+                lock_fh = open(lock_path, "a+", encoding="utf-8")
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+
+            current = self.get_daily_processed(d, allow_bootstrap=False)
+            for dom in domains:
+                if dom:
+                    clean_d = dom.strip().lower()
+                    if clean_d and "." in clean_d and " " not in clean_d:
+                        current.add(clean_d)
+
+            # Atomic write via temp file
+            temp_path = f"{path}.tmp.{os.getpid()}"
+            try:
+                with open(temp_path, "w", encoding="utf-8") as f:
+                    json.dump(sorted(list(current)), f, indent=2)
+                os.replace(temp_path, path)
+            except Exception as e:
+                logger.error(f"Error writing daily processed registry to {path}: {e}")
+                if os.path.exists(temp_path):
+                    try:
+                        os.remove(temp_path)
+                    except Exception:
+                        pass
+            total_count = len(current)
+        finally:
+            if lock_fh is not None:
                 try:
-                    os.remove(temp_path)
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                try:
+                    lock_fh.close()
                 except Exception:
                     pass
 
         # Automatic 30-day retention pruning
         self._prune_old_registries(retention_days=30)
-        return len(current)
+        return total_count
 
     def _prune_old_registries(self, retention_days: int = 30):
         """Removes daily registry files older than retention_days."""
@@ -389,20 +436,21 @@ def fetch_fleet_peer_historical_domains(days: int = 7) -> Set[str]:
     auth_header = build_fleet_peer_headers()
     peer_domains: Set[str] = set()
 
-    for ep in fleet_endpoints:
-        try:
-            resp = requests.get(ep, params={"days": days}, headers=auth_header, timeout=10)
-            if resp.status_code == 200:
-                data = resp.json()
-                doms = data.get("domains", [])
-                if isinstance(doms, list):
-                    for d in doms:
-                        if d and isinstance(d, str):
-                            peer_domains.add(d.strip().lower())
-            else:
-                logger.warning(f"Peer historical-domains {ep} returned HTTP {resp.status_code}")
-        except Exception as pe:
-            logger.warning(f"Peer historical-domains {ep} failed: {pe}")
+    with requests.Session() as sess:
+        for ep in fleet_endpoints:
+            try:
+                resp = sess.get(ep, params={"days": days}, headers=auth_header, timeout=10)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    doms = data.get("domains", [])
+                    if isinstance(doms, list):
+                        for d in doms:
+                            if d and isinstance(d, str):
+                                peer_domains.add(d.strip().lower())
+                else:
+                    logger.warning(f"Peer historical-domains {ep} returned HTTP {resp.status_code}")
+            except Exception as pe:
+                logger.warning(f"Peer historical-domains {ep} failed: {pe}")
 
     return peer_domains
 
@@ -765,7 +813,7 @@ def clean_and_deduplicate_all_sheets(
                                 if idx < len(cleared_rows):
                                     target_r = cleared_rows[idx]
                                     batch_updates.append({
-                                        "range": f"A{target_r}:BE{target_r}",
+                                        "range": f"A{target_r}:BJ{target_r}",
                                         "values": [rep_row]
                                     })
                                     dom_clean = rep_row[0].strip().lower()

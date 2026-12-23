@@ -10,10 +10,13 @@ import asyncio
 import csv
 import logging
 import os
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("PromptStore")
+_PROMPT_CSV_LOCK = threading.Lock()
 
 from common.sheet_registry import get_sheet_id
 
@@ -37,14 +40,23 @@ def load_prompts_from_csv(csv_path: str = PROMPTS_CSV_PATH) -> List[Dict[str, st
 
 
 def save_prompts_to_csv(rows: List[Dict[str, str]], csv_path: str = PROMPTS_CSV_PATH) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(csv_path)), exist_ok=True)
-    tmp = f"{csv_path}.tmp.{os.getpid()}"
-    with open(tmp, mode="w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_HEADERS)
-        writer.writeheader()
-        for r in rows:
-            writer.writerow({k: r.get(k, "") for k in CSV_HEADERS})
-    os.replace(tmp, csv_path)
+    parent = os.path.dirname(os.path.abspath(csv_path))
+    os.makedirs(parent, exist_ok=True)
+    with _PROMPT_CSV_LOCK:
+        fd, tmp = tempfile.mkstemp(dir=parent, prefix=".prompts_cache.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, mode="w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=CSV_HEADERS)
+                writer.writeheader()
+                for r in rows:
+                    writer.writerow({k: r.get(k, "") for k in CSV_HEADERS})
+            os.replace(tmp, csv_path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
 
 def sync_prompts_from_sheet(
@@ -53,37 +65,61 @@ def sync_prompts_from_sheet(
     csv_path: str = PROMPTS_CSV_PATH,
 ) -> Tuple[List[Dict[str, str]], bool]:
     """
-    Fetches prompts from Google Sheets and updates prompts_cache.csv if changed.
+    Fetches prompts from Google Sheets (in a single batched values_batch_get call when available)
+    and updates prompts_cache.csv if changed.
     Returns (rows, changed_bool). Falls back to CSV if sheet fetch fails.
     """
     sid = (sheet_id or get_sheet_id("CONFIG_SHEET_ID") or CONFIG_SHEET_ID).strip()
     if gc is None or not sid:
         return load_prompts_from_csv(csv_path), False
 
+    tab_specs = (
+        ("Discovery - Prompts", "'Discovery - Prompts'!A:D"),
+        ("SR - Prompts", "'SR - Prompts'!A:C"),
+        ("Companies Data - Prompts", "'Companies Data - Prompts'!A:C"),
+    )
+
     try:
         sh = gc.open_by_key(sid)
-        fetched: List[Dict[str, str]] = []
-        for tab_name in ("Discovery - Prompts", "SR - Prompts", "Companies Data - Prompts"):
+        tab_values: Dict[str, List[List[str]]] = {}
+        batched_ok = False
+        if hasattr(sh, "values_batch_get"):
             try:
-                vals = sh.worksheet(tab_name).get_all_values()
+                resp = sh.values_batch_get([rng for _, rng in tab_specs])
+                vranges = (resp or {}).get("valueRanges") if isinstance(resp, dict) else None
+                if isinstance(vranges, list) and len(vranges) == len(tab_specs):
+                    for (tab_name, _), vr in zip(tab_specs, vranges):
+                        tab_values[tab_name] = (vr or {}).get("values") or []
+                    batched_ok = True
             except Exception:
-                continue
+                batched_ok = False
+
+        if not batched_ok:
+            for tab_name, _ in tab_specs:
+                try:
+                    tab_values[tab_name] = sh.worksheet(tab_name).get_all_values()
+                except Exception:
+                    continue
+
+        fetched: List[Dict[str, str]] = []
+        for tab_name, _ in tab_specs:
+            vals = tab_values.get(tab_name) or []
             for r in vals[1:]:
                 if tab_name == "Discovery - Prompts" and len(r) >= 4:
                     fetched.append({
                         "tab": tab_name,
-                        "department": r[0].strip(),
-                        "process_step": r[1].strip(),
-                        "industry": r[2].strip(),
-                        "prompt": r[3],
+                        "department": str(r[0]).strip(),
+                        "process_step": str(r[1]).strip(),
+                        "industry": str(r[2]).strip(),
+                        "prompt": str(r[3]),
                     })
                 elif len(r) >= 3:
                     fetched.append({
                         "tab": tab_name,
-                        "department": r[0].strip(),
-                        "process_step": r[1].strip(),
+                        "department": str(r[0]).strip(),
+                        "process_step": str(r[1]).strip(),
                         "industry": "",
-                        "prompt": r[2],
+                        "prompt": str(r[2]),
                     })
 
         existing = load_prompts_from_csv(csv_path)

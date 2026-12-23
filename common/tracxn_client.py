@@ -1,6 +1,8 @@
+import asyncio
 import os
 import logging
-from typing import Any, Dict, Optional, Union, List, Set
+import random
+from typing import Any, Dict, Optional, Union, List, Set, Tuple
 import aiohttp
 
 logger = logging.getLogger(__name__)
@@ -74,16 +76,32 @@ class TracxnClient:
                     self.token_rotator.mark_rate_limited(token, penalty_sec=penalty)
 
     async def _acquire_token(self, override_token: Optional[str] = None) -> str:
-        if override_token and str(override_token).strip():
-            return str(override_token).strip()
+        clean_override = str(override_token).strip() if override_token and str(override_token).strip() else ""
         if self.token_rotator is not None and hasattr(self.token_rotator, "acquire"):
+            if clean_override:
+                try:
+                    return await self.token_rotator.acquire(token=clean_override)
+                except TypeError:
+                    # Fallback if a custom/mock rotator doesn't accept `token=` kwarg: still pace via acquire()
+                    await self.token_rotator.acquire()
+                    return clean_override
             return await self.token_rotator.acquire()
+        if clean_override:
+            return clean_override
         return self.get_token(override_token)
 
-    async def _send_put(self, session: aiohttp.ClientSession, url: str, payload: Dict[str, Any], token: Optional[str] = None) -> str:
+    async def _send_put(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        payload: Dict[str, Any],
+        token: Optional[str] = None,
+        strict_token: bool = False,
+    ) -> str:
         max_attempts = max(3, len(getattr(self.token_rotator, "tokens", []))) if self.token_rotator else 1
         for attempt in range(max_attempts):
-            tok = await self._acquire_token(token if attempt == 0 else None)
+            tok_hint = token if (attempt == 0 or strict_token) else None
+            tok = await self._acquire_token(tok_hint)
             if not tok:
                 logger.error(f"No valid Tracxn token available for PUT {url}")
                 return "NO"
@@ -95,13 +113,19 @@ class TracxnClient:
                     timeout=aiohttp.ClientTimeout(total=20),
                 ) as resp:
                     if resp.status == 200:
+                        await resp.read()
                         return "YES"
                     elif resp.status in (401, 403, 429) and self.token_rotator is not None:
+                        await resp.read()
                         self._handle_token_error(tok, resp.status)
+                        if strict_token and resp.status in (401, 403):
+                            return "NO"
                         logger.warning(
                             f"Tracxn token ...{tok[-6:]} got status {resp.status} on PUT {url}. "
-                            f"Retrying with next active token (attempt {attempt+1}/{max_attempts})..."
+                            f"Retrying with {'same bound' if strict_token else 'next active'} token (attempt {attempt+1}/{max_attempts})..."
                         )
+                        if strict_token and resp.status == 429:
+                            await asyncio.sleep(min(2.0, 0.5 * (attempt + 1)))
                         continue
                     elif resp.status in (400, 422):
                         text = await resp.text()
@@ -122,12 +146,16 @@ class TracxnClient:
                         return "NO"
                     else:
                         text = await resp.text()
+                        if resp.status in (500, 502, 503, 504) and attempt < max_attempts - 1:
+                            await asyncio.sleep(min(2.0, 0.25 * (2 ** attempt)) + random.uniform(0.0, 0.2))
+                            continue
                         logger.warning(f"Tracxn PUT {url} failed ({resp.status}): {text}")
                         return "NO"
             except Exception as e:
                 logger.error(f"Error executing Tracxn PUT {url} on attempt {attempt+1}: {e}")
                 if attempt == max_attempts - 1:
                     return "NO"
+                await asyncio.sleep(min(2.0, 0.25 * (2 ** attempt)) + random.uniform(0.0, 0.2))
         return "NO"
 
     async def move_domain_funnel(
@@ -140,6 +168,7 @@ class TracxnClient:
         dest_funnel: str,
         comments: str,
         token: Optional[str] = None,
+        strict_token: bool = False,
     ) -> str:
         payload = {
             "funnelId": current_funnel_id,
@@ -148,7 +177,7 @@ class TracxnClient:
             "comment": comments,
             "sourceDetails": self._build_source_details(filter_group_id, filter_id),
         }
-        return await self._send_put(session, self.MOVE_URL, payload, token)
+        return await self._send_put(session, self.MOVE_URL, payload, token, strict_token=strict_token)
 
     async def associate_feed_to_company(
         self,
@@ -266,6 +295,10 @@ class TracxnClient:
         assign_res = await self.force_assign_domain(
             session, domain_profile_id, target_fid, filter_group_id, filter_id, comments, token=tok
         )
+        if assign_res == "UNASSIGNABLE":
+            return "UNASSIGNABLE"
+        if assign_res == "SNOOZED_STATE":
+            return "YES"
         if assign_res != "YES":
             # Move into Central Funnel (via Backlog->CF or direct MOVED_INTO CF), then force-assign in CF
             pre_cf_res = await self.ensure_domain_in_central_funnel_async(
@@ -293,18 +326,23 @@ class TracxnClient:
                 session, domain_profile_id, target_fid, filter_group_id, filter_id, comments, token=tok
             )
 
+        if assign_res == "SNOOZED_STATE":
+            return "YES"
         if assign_res != "YES":
             return "UNASSIGNABLE" if assign_res == "UNASSIGNABLE" else "NO"
 
-        return await self.snooze_domain(
+        return await self._send_put(
             session,
-            domain_profile_id,
-            target_fid,
-            filter_group_id,
-            filter_id,
-            comments,
-            snooze_days=str(snooze_days or "30"),
+            self.SNOOZE_URL,
+            {
+                "funnelId": target_fid,
+                "domainProfileId": domain_profile_id,
+                "comment": comments,
+                "sourceDetails": self._build_source_details(filter_group_id, filter_id),
+                "snoozeMethod": {"type": "period", "value": str(snooze_days or "30")},
+            },
             token=tok,
+            strict_token=True,
         )
 
     async def escalate_domain(
@@ -451,19 +489,39 @@ class TracxnClient:
             )
         if assign_res == "UNASSIGNABLE":
             return "UNASSIGNABLE"
+        if assign_res != "YES":
+            return assign_res or "NO"
 
         move_res = await self.move_domain_funnel(
-            session, domain_profile_id, current_funnel_id, filter_group_id, filter_id, dest_funnel, comments, token=tok
+            session,
+            domain_profile_id,
+            current_funnel_id,
+            filter_group_id,
+            filter_id,
+            dest_funnel,
+            comments,
+            token=tok,
+            strict_token=True,
         )
         if move_res == "SNOOZED_STATE" and is_snoozed:
             await self.unsnooze_domain(
                 session, domain_profile_id, current_funnel_id, filter_group_id, filter_id, comments, token=tok
             )
-            await self.force_assign_domain(
+            re_assign = await self.force_assign_domain(
                 session, domain_profile_id, current_funnel_id, filter_group_id, filter_id, comments, token=tok
             )
+            if re_assign != "YES":
+                return re_assign or "NO"
             move_res = await self.move_domain_funnel(
-                session, domain_profile_id, current_funnel_id, filter_group_id, filter_id, dest_funnel, comments, token=tok
+                session,
+                domain_profile_id,
+                current_funnel_id,
+                filter_group_id,
+                filter_id,
+                dest_funnel,
+                comments,
+                token=tok,
+                strict_token=True,
             )
         if move_res in ("YES", "ALREADY_MOVED"):
             return "YES"
@@ -540,6 +598,55 @@ class TracxnClient:
         )
         return res
 
+    async def _fetch_current_hashtags(
+        self,
+        session: aiohttp.ClientSession,
+        domain: str,
+        domain_profile_id: Optional[str] = None,
+        token: Optional[str] = None,
+    ) -> Tuple[bool, List[str], str, str]:
+        """Safely reads current hashtags with retries. Returns `(fetch_ok, tags, dp_id, working_token)`."""
+        max_attempts = max(2, min(4, len(getattr(self.token_rotator, "tokens", [])))) if self.token_rotator else 2
+        dp_id = str(domain_profile_id or "").strip()
+        fetch_payload = {"filter": {"domain": [domain]}, "dataset": "internal"}
+        for attempt in range(max_attempts):
+            tok = await self._acquire_token(token if attempt == 0 else None)
+            if not tok:
+                return False, [], dp_id, ""
+            try:
+                async with session.post(
+                    self.DOMAINS_API_URL,
+                    json=fetch_payload,
+                    headers=self._headers(tok),
+                    timeout=aiohttp.ClientTimeout(total=20),
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        res = data.get("result", [])
+                        if res and res[0]:
+                            cur_tags = res[0].get("keywords", {}).get("hashTags", []) or []
+                            if not dp_id:
+                                dp_id = str(res[0].get("domainProfileId", "") or "").strip()
+                            return True, list(cur_tags), dp_id, tok
+                        # Empty result (domain not found in search/internal): do not wipe tags unless verified
+                        return False, [], dp_id, tok
+                    elif resp.status in (401, 403, 429) and self.token_rotator is not None:
+                        await resp.read()
+                        self._handle_token_error(tok, resp.status)
+                        continue
+                    else:
+                        await resp.read()
+                        if resp.status in (500, 502, 503, 504) and attempt < max_attempts - 1:
+                            await asyncio.sleep(0.3 * (attempt + 1))
+                            continue
+                        return False, [], dp_id, tok
+            except Exception as e:
+                logger.warning(f"Error fetching existing hashtags for {domain} (attempt {attempt+1}): {e}")
+                if attempt < max_attempts - 1:
+                    await asyncio.sleep(0.3 * (attempt + 1))
+                    continue
+        return False, [], dp_id, ""
+
     async def sync_domain_hashtags(
         self,
         session: aiohttp.ClientSession,
@@ -551,9 +658,7 @@ class TracxnClient:
     ) -> str:
         """
         Synchronizes hashtags for a domain in a single optimized pass.
-        Fetches current hashtags once, modifies the set in memory,
-        and executes at most ONE PUT request only if the hashtag list changed.
-        Returns 'YES' if tags are up-to-date or successfully updated, else 'NO'.
+        Aborts PUT if existing hashtag lookup fails (prevents silent hashtag wipes).
         """
         if isinstance(add_tags, str):
             add_tags = [add_tags] if add_tags and add_tags != "NO" else []
@@ -565,30 +670,10 @@ class TracxnClient:
         if not add_set and not remove_set:
             return "YES"
 
-        tok = await self._acquire_token(token)
-        cur_tags = []
-        dp_id = domain_profile_id
-        try:
-            fetch_payload = {"filter": {"domain": [domain]}, "dataset": "internal"}
-            async with session.post(
-                self.DOMAINS_API_URL,
-                json=fetch_payload,
-                headers=self._headers(tok),
-                timeout=aiohttp.ClientTimeout(total=20),
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    res = data.get("result", [])
-                    if res and res[0]:
-                        cur_tags = res[0].get("keywords", {}).get("hashTags", []) or []
-                        if not dp_id:
-                            dp_id = res[0].get("domainProfileId", "")
-                elif resp.status in (401, 403, 429) and self.token_rotator is not None:
-                    self._handle_token_error(tok, resp.status)
-        except Exception as e:
-            logger.warning(f"Error fetching existing hashtags for {domain}: {e}")
-
-        if not dp_id:
+        fetch_ok, cur_tags, dp_id, working_tok = await self._fetch_current_hashtags(
+            session, domain, domain_profile_id=domain_profile_id, token=token
+        )
+        if not fetch_ok or not dp_id:
             return "NO"
 
         updated = set(cur_tags)
@@ -607,7 +692,7 @@ class TracxnClient:
             "keywords": {"value": {"HASHTAGS": new_tags}},
             "dataset": "internal",
         }
-        return await self._send_put(session, update_url, update_payload, tok)
+        return await self._send_put(session, update_url, update_payload, working_tok or token)
 
     async def add_domain_hashtag(
         self,
@@ -619,30 +704,10 @@ class TracxnClient:
     ) -> str:
         if not tag or tag == "NO":
             return "NO"
-        tok = await self._acquire_token(token)
-        cur_tags = []
-        dp_id = domain_profile_id
-        try:
-            fetch_payload = {"filter": {"domain": [domain]}, "dataset": "internal"}
-            async with session.post(
-                self.DOMAINS_API_URL,
-                json=fetch_payload,
-                headers=self._headers(tok),
-                timeout=aiohttp.ClientTimeout(total=20),
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    res = data.get("result", [])
-                    if res and res[0]:
-                        cur_tags = res[0].get("keywords", {}).get("hashTags", []) or []
-                        if not dp_id:
-                            dp_id = res[0].get("domainProfileId", "")
-                elif resp.status in (401, 403, 429) and self.token_rotator is not None:
-                    self._handle_token_error(tok, resp.status)
-        except Exception as e:
-            logger.warning(f"Error fetching existing hashtags for {domain}: {e}")
-
-        if not dp_id:
+        fetch_ok, cur_tags, dp_id, working_tok = await self._fetch_current_hashtags(
+            session, domain, domain_profile_id=domain_profile_id, token=token
+        )
+        if not fetch_ok or not dp_id:
             return "NO"
 
         if tag in cur_tags:
@@ -655,7 +720,7 @@ class TracxnClient:
             "keywords": {"value": {"HASHTAGS": new_tags}},
             "dataset": "internal",
         }
-        return await self._send_put(session, update_url, update_payload, tok)
+        return await self._send_put(session, update_url, update_payload, working_tok or token)
 
     async def remove_domain_hashtag(
         self,
@@ -667,30 +732,10 @@ class TracxnClient:
     ) -> str:
         if not tag or tag == "NO":
             return "NO"
-        tok = await self._acquire_token(token)
-        cur_tags = []
-        dp_id = domain_profile_id
-        try:
-            fetch_payload = {"filter": {"domain": [domain]}, "dataset": "internal"}
-            async with session.post(
-                self.DOMAINS_API_URL,
-                json=fetch_payload,
-                headers=self._headers(tok),
-                timeout=aiohttp.ClientTimeout(total=20),
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    res = data.get("result", [])
-                    if res and res[0]:
-                        cur_tags = res[0].get("keywords", {}).get("hashTags", []) or []
-                        if not dp_id:
-                            dp_id = res[0].get("domainProfileId", "")
-                elif resp.status in (401, 403, 429) and self.token_rotator is not None:
-                    self._handle_token_error(tok, resp.status)
-        except Exception as e:
-            logger.warning(f"Error fetching existing hashtags for {domain}: {e}")
-
-        if not dp_id:
+        fetch_ok, cur_tags, dp_id, working_tok = await self._fetch_current_hashtags(
+            session, domain, domain_profile_id=domain_profile_id, token=token
+        )
+        if not fetch_ok or not dp_id:
             return "NO"
 
         if tag not in cur_tags:
@@ -703,5 +748,5 @@ class TracxnClient:
             "keywords": {"value": {"HASHTAGS": new_tags}},
             "dataset": "internal",
         }
-        return await self._send_put(session, update_url, update_payload, tok)
+        return await self._send_put(session, update_url, update_payload, working_tok or token)
 

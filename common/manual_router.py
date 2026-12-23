@@ -365,18 +365,23 @@ async def sync_completed_ie_rows_to_main_sheet_async(
     resets incomplete rows back to 'To be picked' for rework, triggers main-sheet Tracxn
     movements/hashtags on completed Discovery rows, and executes CPT Publish Write API.
     """
-    gc = gc or get_gspread_client_General()
-    config_ss = gc.open_by_key(CONFIG_SHEET_ID)
-    ie_ws = config_ss.worksheet(CONFIG_TAB_NAME)
-    ie_rows = ie_ws.get_all_values()[1:]
+    def _load_initial_sheets_sync():
+        _gc = gc or get_gspread_client_General()
+        _config_ss = _gc.open_by_key(CONFIG_SHEET_ID)
+        _ie_ws = _config_ss.worksheet(CONFIG_TAB_NAME)
+        _ie_rows = _ie_ws.get_all_values()[1:]
+        _src_ws = _gc.open_by_key(SOURCE_SHEET_ID).worksheet(SOURCE_TAB_NAME)
+        _src_vals = _src_ws.get_all_values()
+        return _gc, _ie_rows, _src_ws, _src_vals
 
-    src_ws = gc.open_by_key(SOURCE_SHEET_ID).worksheet(SOURCE_TAB_NAME)
-    src_vals = src_ws.get_all_values()
+    gc, ie_rows, src_ws, src_vals = await asyncio.to_thread(_load_initial_sheets_sync)
     domain_to_main: Dict[str, Tuple[int, List[str]]] = {}
     for r_num, m_row in enumerate(src_vals[2:], 3):
         dom = _col(m_row, 0).lower()
         if dom:
             domain_to_main[dom] = (r_num, (list(m_row) + [""] * TOTAL_SCHEMA_COLUMNS)[:TOTAL_SCHEMA_COLUMNS])
+
+    cached_funnel_map = None
 
     write_apis_enabled = os.getenv("ENABLE_TRACXN_WRITE_APIS", "true").strip().lower() != "false"
     close_sess = False
@@ -410,14 +415,16 @@ async def sync_completed_ie_rows_to_main_sheet_async(
             if not email or not sid:
                 continue
             try:
-                ie_ss = gc.open_by_key(sid)
+                ie_ss = await asyncio.to_thread(gc.open_by_key, sid)
             except Exception:
                 continue
 
             for tab_name in ("Discovery", "CPT"):
                 try:
-                    ws_tab = ie_ss.worksheet(tab_name)
-                    tab_rows = ws_tab.get_all_values()
+                    def _read_ie_tab(_ss=ie_ss, _tn=tab_name):
+                        _ws = _ss.worksheet(_tn)
+                        return _ws, _ws.get_all_values()
+                    ws_tab, tab_rows = await asyncio.to_thread(_read_ie_tab)
                 except Exception:
                     continue
 
@@ -464,7 +471,9 @@ async def sync_completed_ie_rows_to_main_sheet_async(
 
                         if not _col(m_row, COL_PUBLISH_FUNNEL_ID) and (_col(m_row, COL_FEED_NUM) or _col(m_row, COL_FEED_NAME)):
                             try:
-                                fm = Return_Funnel_FeedWise(gc)
+                                if cached_funnel_map is None:
+                                    cached_funnel_map = await asyncio.to_thread(Return_Funnel_FeedWise, gc)
+                                fm = cached_funnel_map or {}
                                 matched_fm = _lookup_feed_mapping_row(
                                     _col(m_row, COL_IF_NAME),
                                     _col(m_row, COL_FEED_NAME) or _col(m_row, COL_FEED_NUM),
@@ -633,10 +642,16 @@ async def sync_completed_ie_rows_to_main_sheet_async(
                     synced_cnt += 1
 
                 if ie_resets:
-                    ws_tab.batch_update(ie_resets, value_input_option="RAW")
+                    def _flush_ie_resets(_ws=ws_tab, _resets=list(ie_resets)):
+                        for _i in range(0, len(_resets), 250):
+                            _ws.batch_update(_resets[_i : _i + 250], value_input_option="RAW")
+                    await asyncio.to_thread(_flush_ie_resets)
 
         if main_updates:
-            src_ws.batch_update(main_updates, value_input_option="USER_ENTERED")
+            def _flush_main_updates(_ws=src_ws, _upd=list(main_updates)):
+                for _i in range(0, len(_upd), 250):
+                    _ws.batch_update(_upd[_i : _i + 250], value_input_option="USER_ENTERED")
+            await asyncio.to_thread(_flush_main_updates)
     finally:
         if close_sess and http_sess is not None:
             await http_sess.close()

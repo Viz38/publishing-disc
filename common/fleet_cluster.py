@@ -64,6 +64,11 @@ class FleetClusterManager:
         self.offload_threshold = offload_threshold
         self.max_batch_size = max_batch_size
         self._headers = {"Authorization": self.auth_token, "Content-Type": "application/json"}
+        cf_id = os.getenv("CF_ACCESS_CLIENT_ID", "").strip()
+        cf_sec = os.getenv("CF_ACCESS_CLIENT_SECRET", "").strip()
+        if cf_id and cf_sec:
+            self._headers["CF-Access-Client-Id"] = cf_id
+            self._headers["CF-Access-Client-Secret"] = cf_sec
 
     def get_peer_urls(self) -> List[str]:
         """Returns public URLs for peer sheets running on the other desktop host."""

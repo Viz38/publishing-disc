@@ -19,6 +19,8 @@ import json
 import logging
 import os
 import re
+import tempfile
+import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from fastapi import Depends, HTTPException
@@ -846,17 +848,28 @@ def _logs_dir(base_dir: str) -> str:
     return d
 
 
+_SNAPSHOT_WRITE_LOCK = threading.Lock()
+
+
 def save_mis_snapshot(base_dir: str, snapshot: Dict[str, Any]) -> str:
     iso_date = snapshot["meta"]["snapshot_date_iso"]
     ldir = _logs_dir(base_dir)
     target = os.path.join(ldir, f"mis_snapshot_{iso_date}.json")
     latest = os.path.join(ldir, "mis_snapshot_latest.json")
     payload = json.dumps(snapshot, ensure_ascii=False, indent=2)
-    for path in (target, latest):
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(payload)
-        os.replace(tmp, path)
+    with _SNAPSHOT_WRITE_LOCK:
+        for path in (target, latest):
+            fd, tmp = tempfile.mkstemp(dir=ldir, prefix=f".{os.path.basename(path)}.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(payload)
+                os.replace(tmp, path)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
     return target
 
 
@@ -902,10 +915,17 @@ def build_and_save_mis_snapshot_from_disk(
     from common.daily_lifecycle import _read_rows_for_snapshot, is_csv_only_mode, load_cache_map
 
     csv_only = is_csv_only_mode(base_dir)
+    created_local_gc = False
     if sync_gc is None and sheet_id and not csv_only:
         try:
             from common.advance_precrawl import get_gspread_client
             sync_gc = get_gspread_client()
+            created_local_gc = True
+            if hasattr(sync_gc, "set_timeout"):
+                try:
+                    sync_gc.set_timeout(30)
+                except Exception:
+                    pass
         except Exception as ge:
             logger.warning(f"Could not init gspread client for on-demand MIS snapshot: {ge}")
 
@@ -919,7 +939,17 @@ def build_and_save_mis_snapshot_from_disk(
     if not target_tab:
         target_tab = os.getenv("CF_EXTRACTING_SHEET_NAME", "") or "CF_IF_Engine_Database"
 
-    rows = _read_rows_for_snapshot(base_dir, sync_gc=sync_gc, sheet_id=sheet_id, sheet_name=target_tab)
+    try:
+        rows = _read_rows_for_snapshot(base_dir, sync_gc=sync_gc, sheet_id=sheet_id, sheet_name=target_tab)
+    finally:
+        if created_local_gc and sync_gc is not None:
+            try:
+                hc = getattr(sync_gc, "http_client", None)
+                sess = getattr(hc, "session", None)
+                if sess is not None and hasattr(sess, "close"):
+                    sess.close()
+            except Exception:
+                pass
     cache_map = load_cache_map(base_dir=base_dir)
     source = "google_sheet_or_local" if (sync_gc is not None and sheet_id and not csv_only) else "local_sheet_csv"
     snap = compute_fwd_mis_snapshot(
@@ -973,19 +1003,22 @@ def register_mis_snapshot_routes(
         dates = await asyncio.to_thread(list_mis_snapshot_dates, base_dir)
         return {"engine": f"{engine_name}-{sheet_num}", "sheet_id": sheet_id, "dates": dates}
 
+    _build_lock = asyncio.Lock()
+
     async def _build_snapshot(date: Optional[str] = None):
         try:
             iso_date, _ = normalize_snapshot_date(date)
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
-        snap = await asyncio.to_thread(
-            build_and_save_mis_snapshot_from_disk,
-            base_dir,
-            iso_date,
-            sheet_num,
-            sheet_id,
-            engine_name,
-        )
+        async with _build_lock:
+            snap = await asyncio.to_thread(
+                build_and_save_mis_snapshot_from_disk,
+                base_dir,
+                iso_date,
+                sheet_num,
+                sheet_id,
+                engine_name,
+            )
         return JSONResponse(content=snap)
 
     async def _get_gemini_calls(date: Optional[str] = None):

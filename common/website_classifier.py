@@ -9,14 +9,28 @@ Classifies candidate domains into four categories before Tech Crawler / Waterfal
 """
 
 import asyncio
+from collections import OrderedDict
 import logging
 import re
 import socket
+import time
 from typing import Any, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
 from bs4 import BeautifulSoup
+
+try:
+    import lxml  # noqa: F401
+    _BS4_PARSER = "lxml"
+except Exception:
+    _BS4_PARSER = "html.parser"
+
+_DOH_CACHE: "OrderedDict[Tuple[str, str], Tuple[float, List[str]]]" = OrderedDict()
+_DOH_CACHE_MAX = 10_000
+_DOH_CACHE_TTL_SEC = 1800.0
+_DOH_CIRCUIT_OPEN_UNTIL = 0.0
+_MAX_SITEMAP_BYTES = 262_144  # 256 KB cap on /sitemap.xml reads
 
 logger = logging.getLogger("WebsiteClassifier")
 
@@ -97,7 +111,21 @@ async def _query_doh_records(
     session: aiohttp.ClientSession,
     timeout_sec: float = 4.0,
 ) -> list[str]:
-    """Queries Google/Cloudflare DoH JSON API for DNS records."""
+    """Queries Google DoH JSON API for DNS records with LRU caching & HTTP 429 circuit breaker."""
+    global _DOH_CIRCUIT_OPEN_UNTIL
+    cache_key = (domain, record_type)
+    now = time.monotonic()
+    cached = _DOH_CACHE.get(cache_key)
+    if cached is not None:
+        exp_ts, vals = cached
+        if now < exp_ts:
+            _DOH_CACHE.move_to_end(cache_key)
+            return list(vals)
+        _DOH_CACHE.pop(cache_key, None)
+
+    if now < _DOH_CIRCUIT_OPEN_UNTIL:
+        return []
+
     url = f"https://dns.google/resolve?name={domain}&type={record_type}"
     try:
         async with session.get(
@@ -105,11 +133,21 @@ async def _query_doh_records(
             timeout=aiohttp.ClientTimeout(total=timeout_sec),
             headers={"Accept": "application/dns-json"},
         ) as resp:
+            if resp.status == 429:
+                await resp.read()
+                _DOH_CIRCUIT_OPEN_UNTIL = time.monotonic() + 120.0
+                logger.warning("⚠️ DoH dns.google returned 429; tripping circuit breaker for 120s.")
+                return []
             if resp.status != 200:
+                await resp.read()
                 return []
             data = await resp.json(content_type=None)
             answers = data.get("Answer") or []
-            return [str(a.get("data", "")).strip().lower().rstrip(".") for a in answers if a.get("data")]
+            out = [str(a.get("data", "")).strip().lower().rstrip(".") for a in answers if a.get("data")]
+            _DOH_CACHE[cache_key] = (time.monotonic() + _DOH_CACHE_TTL_SEC, out)
+            if len(_DOH_CACHE) > _DOH_CACHE_MAX:
+                _DOH_CACHE.popitem(last=False)
+            return out
     except Exception:
         return []
 
@@ -119,7 +157,7 @@ async def check_dns_status(
     session: Optional[aiohttp.ClientSession] = None,
 ) -> Tuple[str, str]:
     """
-    Checks DNS resolution and NS/CNAME records.
+    Checks DNS resolution (with 4s hard timeout) and NS/CNAME records.
     Returns (status, reason) where status is "OK", "PARKED", or "NOT WORKING".
     """
     clean_dom = extract_registrable_domain(domain)
@@ -128,11 +166,17 @@ async def check_dns_status(
 
     loop = asyncio.get_running_loop()
     try:
-        await loop.getaddrinfo(clean_dom, None, proto=socket.IPPROTO_TCP)
+        await asyncio.wait_for(
+            loop.getaddrinfo(clean_dom, None, proto=socket.IPPROTO_TCP),
+            timeout=4.0,
+        )
     except Exception as dns_err:
         # Retry with www. prefix before declaring NOT WORKING
         try:
-            await loop.getaddrinfo(f"www.{clean_dom}", None, proto=socket.IPPROTO_TCP)
+            await asyncio.wait_for(
+                loop.getaddrinfo(f"www.{clean_dom}", None, proto=socket.IPPROTO_TCP),
+                timeout=4.0,
+            )
         except Exception:
             return CLASSIFICATION_NOT_WORKING, f"DNS resolution failed: {dns_err}"
 
@@ -193,12 +237,44 @@ async def classify_website(
         for scheme in ("https", "http"):
             target_url = f"{scheme}://{clean_dom}"
             try:
+                # Try fast HEAD first (keeps TCP keep-alive pool intact without downloading body);
+                # fall back to bounded 4 KB GET if HEAD is disallowed (405/501).
+                async with active_sess.head(
+                    target_url,
+                    headers=headers,
+                    timeout=timeout,
+                    allow_redirects=True,
+                    ssl=False,
+                ) as resp:
+                    await resp.read()
+                    final_url = str(resp.url)
+                    final_root = extract_registrable_domain(final_url)
+                    if final_root and final_root != clean_dom:
+                        return (
+                            CLASSIFICATION_REDIRECTION,
+                            f"Redirected to external domain {final_root} ({final_url})",
+                            final_url,
+                        )
+                    if resp.status not in (405, 501):
+                        if resp.status >= 400 and resp.status not in (401, 403, 429):
+                            last_err = f"HTTP {resp.status}"
+                            continue
+                        return CLASSIFICATION_WORKING, f"HTTP {resp.status}", final_url
+            except Exception as head_err:
+                last_err = str(head_err)
+
+            try:
                 async with active_sess.get(
                     target_url,
                     headers=headers,
                     timeout=timeout,
                     allow_redirects=True,
+                    ssl=False,
                 ) as resp:
+                    try:
+                        await resp.content.read(4096)
+                    except Exception:
+                        pass
                     final_url = str(resp.url)
                     final_root = extract_registrable_domain(final_url)
 
@@ -272,14 +348,18 @@ async def discover_site_urls(
             ordered.append(norm)
 
     if home_html:
-        soup = BeautifulSoup(home_html, "html.parser")
-        for container in soup.find_all(["header", "nav", "footer"]):
-            for a in container.find_all("a", href=True):
-                _add(urljoin(base_url, str(a["href"]).strip()))
-                if len(ordered) >= max_urls:
-                    return ordered[:max_urls]
-        for a in soup.find_all("a", href=True):
-            _add(urljoin(base_url, str(a["href"]).strip()))
+        def _parse_home_links(raw_h: str) -> List[str]:
+            soup = BeautifulSoup(raw_h, _BS4_PARSER)
+            found_urls: List[str] = []
+            for container in soup.find_all(["header", "nav", "footer"]):
+                for a in container.find_all("a", href=True):
+                    found_urls.append(urljoin(base_url, str(a["href"]).strip()))
+            for a in soup.find_all("a", href=True):
+                found_urls.append(urljoin(base_url, str(a["href"]).strip()))
+            return found_urls
+
+        for candidate_u in await asyncio.to_thread(_parse_home_links, home_html):
+            _add(candidate_u)
             if len(ordered) >= max_urls:
                 return ordered[:max_urls]
 
@@ -288,13 +368,17 @@ async def discover_site_urls(
             async with session.get(
                 f"{base_url}/sitemap.xml",
                 timeout=aiohttp.ClientTimeout(total=4),
+                ssl=False,
             ) as resp:
                 if resp.status == 200:
-                    xml_text = await resp.text()
+                    raw_xml = await resp.content.read(_MAX_SITEMAP_BYTES)
+                    xml_text = raw_xml.decode("utf-8", errors="replace") if raw_xml else ""
                     for loc in re.findall(r"<loc>\s*(https?://[^<\s]+)\s*</loc>", xml_text, re.I):
                         _add(loc.strip())
                         if len(ordered) >= max_urls:
                             break
+                else:
+                    await resp.read()
         except Exception:
             pass
 

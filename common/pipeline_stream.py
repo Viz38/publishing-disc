@@ -81,6 +81,7 @@ class PipelineCoordinator:
         # Tracking counters and O(1) in-flight tracking
         self.in_flight_count: int = 0
         self.completed_count: int = 0
+        self._active_workers: int = 0
         self.scraped_pending_nim: Dict[str, float] = {}
 
         # Lock for safe thread/task synchronization
@@ -124,6 +125,8 @@ class PipelineCoordinator:
     # =========================================================================
 
     async def start_workers(self) -> None:
+        if self.is_running and any(not t.done() for t in self._worker_tasks):
+            return
         self.is_running = True
         self._worker_tasks = []
 
@@ -158,6 +161,7 @@ class PipelineCoordinator:
             except asyncio.CancelledError:
                 break
 
+            self._active_workers += 1
             try:
                 await self.health_monitor.wait_for_resources()
                 processed_item = await self.process_scrape(item)
@@ -183,6 +187,7 @@ class PipelineCoordinator:
             except Exception as e:
                 logger.error(f"Error in Scrape worker for {item.get('domain')}: {e}")
             finally:
+                self._active_workers = max(0, self._active_workers - 1)
                 self.scraping_queue.task_done()
 
     async def _nim_worker_loop(self) -> None:
@@ -194,9 +199,10 @@ class PipelineCoordinator:
             except asyncio.CancelledError:
                 break
 
+            self._active_workers += 1
             try:
-                if "raw_content" in item and isinstance(item["raw_content"], bytes):
-                    item["raw_content"] = decompress_raw_payload(item["raw_content"])
+                # Keep item['raw_content'] compressed in-flight (90% RAM reduction across Gemini & Write queues).
+                # execute_nim_with_10_retries decompresses into a local variable only for the NIM prompt.
                 processed_item = await self.process_nim_summary(item)
                 d = str(processed_item.get("domain", "")).strip()
                 self.remove_scrape_pending(d)
@@ -213,6 +219,7 @@ class PipelineCoordinator:
             except Exception as e:
                 logger.error(f"Error in NIM worker for {item.get('domain')}: {e}")
             finally:
+                self._active_workers = max(0, self._active_workers - 1)
                 self.nim_queue.task_done()
 
     async def _gemini_worker_loop(self) -> None:
@@ -224,12 +231,14 @@ class PipelineCoordinator:
             except asyncio.CancelledError:
                 break
 
+            self._active_workers += 1
             try:
                 processed_item = await self.process_gemini_predictions(item)
                 await self.write_api_queue.put(processed_item)
             except Exception as e:
                 logger.error(f"Error in Gemini worker for {item.get('domain')}: {e}")
             finally:
+                self._active_workers = max(0, self._active_workers - 1)
                 self.gemini_queue.task_done()
 
     async def _write_worker_loop(self) -> None:
@@ -237,17 +246,30 @@ class PipelineCoordinator:
         last_flush_time = time.time()
 
         while self.is_running:
+            item = None
             try:
                 item = await asyncio.wait_for(self.write_api_queue.get(), timeout=0.5)
-                processed_item = await self.process_write_api(item)
-                batch_buffer.append(processed_item)
-                async with self._state_lock:
-                    self.completed_count += 1
-                self.write_api_queue.task_done()
             except (asyncio.TimeoutError, TimeoutError):
-                pass
+                item = None
             except asyncio.CancelledError:
                 break
+
+            if item is not None:
+                self._active_workers += 1
+                try:
+                    processed_item = await self.process_write_api(item)
+                    batch_buffer.append(processed_item)
+                    async with self._state_lock:
+                        self.completed_count += 1
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error(f"Error in Write worker for {item.get('domain')}: {e}")
+                    async with self._state_lock:
+                        self.completed_count += 1
+                finally:
+                    self._active_workers = max(0, self._active_workers - 1)
+                    self.write_api_queue.task_done()
 
             now = time.time()
             if batch_buffer and (len(batch_buffer) >= self.sheet_commit_batch_size or now - last_flush_time >= 5.0):
@@ -286,11 +308,19 @@ class PipelineCoordinator:
             item["summary_status"] = "NO_RAW_DATA"
             return item
 
-        prompt = item.get("summary_prompt") or f"Summarize website: {raw_content[:4000]}"
+        # Decompress into local string only for building prompt; leave item['raw_content'] compressed
+        raw_text = decompress_raw_payload(raw_content) if isinstance(raw_content, bytes) else str(raw_content)
+        prompt = item.get("summary_prompt") or f"Summarize website: {raw_text[:4000]}"
         summary = ""
 
         for attempt in range(1, 5):  # 4 fast-fail cycles
-            key, _ = await self.nim_keys.get_next_key_async()
+            key, wait_time = await self.nim_keys.get_next_key_async()
+            if wait_time and wait_time > 0:
+                await asyncio.sleep(min(float(wait_time), 5.0))
+            if not key:
+                if not wait_time:
+                    await asyncio.sleep(0.25)
+                continue
             try:
                 summary = await self.call_nim_api(prompt, key)
                 if summary and str(summary).strip():
@@ -333,15 +363,23 @@ class PipelineCoordinator:
         return ""
 
     async def wait_completion(self, timeout_sec: float = 60.0) -> None:
-        """Waits until all queues have completed processing or timeout expires."""
+        """Waits until all queues and in-flight workers have completed processing or timeout expires."""
         start = time.time()
         while time.time() - start < timeout_sec:
-            if (
+            queues_empty = (
                 self.scraping_queue.empty()
                 and self.nim_queue.empty()
                 and self.gemini_queue.empty()
                 and self.write_api_queue.empty()
-            ):
-                await asyncio.sleep(0.1)
-                break
-            await asyncio.sleep(0.1)
+            )
+            if queues_empty and self._active_workers == 0 and self.completed_count >= self.in_flight_count:
+                await asyncio.sleep(0.05)
+                if (
+                    self.scraping_queue.empty()
+                    and self.nim_queue.empty()
+                    and self.gemini_queue.empty()
+                    and self.write_api_queue.empty()
+                    and self._active_workers == 0
+                ):
+                    break
+            await asyncio.sleep(0.05)

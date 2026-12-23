@@ -35,9 +35,29 @@ def _parse_any_date(date_str: str | None):
     raise ValueError(f"Unsupported date format: {date_str!r}")
 
 
-def record_previous_day_mis(date_str: str | None = None) -> dict:
+def _close_gspread_client(gc) -> None:
+    try:
+        http_client = getattr(gc, "http_client", None)
+        sess = getattr(http_client, "session", None)
+        if sess is not None and hasattr(sess, "close"):
+            sess.close()
+    except Exception:
+        pass
+
+
+def record_previous_day_mis(date_str: str | None = None, gc=None) -> dict:
     """Compute previous day's metrics from operations sheet and write to MIS Longlist."""
-    gc = get_gspread_client_General()
+    owns_gc = gc is None
+    if owns_gc:
+        gc = get_gspread_client_General()
+    try:
+        return _record_previous_day_mis_impl(gc, date_str=date_str)
+    finally:
+        if owns_gc:
+            _close_gspread_client(gc)
+
+
+def _record_previous_day_mis_impl(gc, date_str: str | None = None) -> dict:
     ops_ws = gc.open_by_key(OPERATIONS_SHEET_ID).worksheet(OPERATIONS_TAB)
     all_rows = ops_ws.get_all_values()
     if len(all_rows) < 3:
@@ -160,7 +180,7 @@ def record_previous_day_mis(date_str: str | None = None) -> dict:
         if not d_str:
             continue
         try:
-            d_val = datetime.strptime(d_str, "%Y-%m-%d").date()
+            d_val = _parse_any_date(d_str)
         except ValueError:
             continue
         nums = [int(float(_col(lr, i) or 0)) for i in range(1, 17)]
@@ -205,53 +225,54 @@ def fetch_published_domains_for_range(start_date_dmy: str, end_date_dmy: str) ->
     from_idx = 0
     page_size = 100
 
-    while True:
-        resp = requests.post(
-            "https://platform.tracxn.com/api/2.2/domains",
-            headers=headers,
-            json={
-                "filter": {
-                    "status": ["PUBLISHED"],
-                    "hashTags": ["Unified_Engine_Processed"],
+    with requests.Session() as http_sess:
+        while True:
+            resp = http_sess.post(
+                "https://platform.tracxn.com/api/2.2/domains",
+                headers=headers,
+                json={
+                    "filter": {
+                        "status": ["PUBLISHED"],
+                        "hashTags": ["Unified_Engine_Processed"],
+                    },
+                    "from": from_idx,
+                    "size": page_size,
                 },
-                "from": from_idx,
-                "size": page_size,
-            },
-            timeout=20,
-        )
-        if resp.status_code != 200:
-            return {"error": f"Tracxn API HTTP {resp.status_code}", "typeCounts": type_counts, "topFeeds": [], "publishedDomains": published_domains}
+                timeout=20,
+            )
+            if resp.status_code != 200:
+                return {"error": f"Tracxn API HTTP {resp.status_code}", "typeCounts": type_counts, "topFeeds": [], "publishedDomains": published_domains}
 
-        items = resp.json().get("result", [])
-        for item in items:
-            pd = item.get("companyPublishDate") or {}
-            if not (isinstance(pd, dict) and pd.get("day") and pd.get("month") and pd.get("year")):
-                continue
-            pd_date = datetime(pd["year"], pd["month"], pd["day"]).date()
-            if pd_date < start_dt or pd_date > end_dt:
-                continue
+            items = resp.json().get("result", [])
+            for item in items:
+                pd = item.get("companyPublishDate") or {}
+                if not (isinstance(pd, dict) and pd.get("day") and pd.get("month") and pd.get("year")):
+                    continue
+                pd_date = datetime(pd["year"], pd["month"], pd["day"]).date()
+                if pd_date < start_dt or pd_date > end_dt:
+                    continue
 
-            bml = item.get("businessModelList") or []
-            curation = (bml[0].get("feedCurationType") or "") if bml else ""
-            d_type = curation[0].upper() if curation and curation[0].upper() in ("A", "B", "C") else "A"
-            type_counts[d_type] += 1
+                bml = item.get("businessModelList") or []
+                curation = (bml[0].get("feedCurationType") or "") if bml else ""
+                d_type = curation[0].upper() if curation and curation[0].upper() in ("A", "B", "C") else "A"
+                type_counts[d_type] += 1
 
-            sectors = (item.get("sectorList") or [[]])[0] or []
-            feed_obj = next((s for s in sectors if isinstance(s, dict) and s.get("type") == "FEED"), None)
-            feed_name = feed_obj.get("name", "Unassigned") if feed_obj else "Unassigned"
-            feed_counts[feed_name] = feed_counts.get(feed_name, 0) + 1
+                sectors = (item.get("sectorList") or [[]])[0] or []
+                feed_obj = next((s for s in sectors if isinstance(s, dict) and s.get("type") == "FEED"), None)
+                feed_name = feed_obj.get("name", "Unassigned") if feed_obj else "Unassigned"
+                feed_counts[feed_name] = feed_counts.get(feed_name, 0) + 1
 
-            published_domains.append({
-                "domain": item.get("domain", ""),
-                "name": item.get("name", ""),
-                "type": d_type,
-                "feed": feed_name,
-                "publishDate": pd_date.strftime("%d-%m-%Y"),
-            })
+                published_domains.append({
+                    "domain": item.get("domain", ""),
+                    "name": item.get("name", ""),
+                    "type": d_type,
+                    "feed": feed_name,
+                    "publishDate": pd_date.strftime("%d-%m-%Y"),
+                })
 
-        if len(items) < page_size or from_idx + page_size >= 10000:
-            break
-        from_idx += page_size
+            if len(items) < page_size or from_idx + page_size >= 10000:
+                break
+            from_idx += page_size
 
     top_feeds = sorted(
         [{"feed": k, "count": v} for k, v in feed_counts.items()],
@@ -265,9 +286,19 @@ def fetch_published_domains_for_range(start_date_dmy: str, end_date_dmy: str) ->
     }
 
 
-def sync_data_points_mis(date_str: str | None = None) -> dict:
+def sync_data_points_mis(date_str: str | None = None, gc=None) -> dict:
     """Compute Automation + Manual data-point counts, log to Longlist (DataPoints), and update Data Points - MIS."""
-    gc = get_gspread_client_General()
+    owns_gc = gc is None
+    if owns_gc:
+        gc = get_gspread_client_General()
+    try:
+        return _sync_data_points_mis_impl(gc, date_str=date_str)
+    finally:
+        if owns_gc:
+            _close_gspread_client(gc)
+
+
+def _sync_data_points_mis_impl(gc, date_str: str | None = None) -> dict:
     target_dt = (datetime.now() - timedelta(days=1)).date() if not date_str else datetime.strptime(date_str, "%d-%m-%Y").date()
     target_dmy = target_dt.strftime("%d-%m-%Y")
 
@@ -375,9 +406,19 @@ def sync_data_points_mis(date_str: str | None = None) -> dict:
     return {"status": "ok", "date": target_dmy, "overall_1d": overall_counts[0]}
 
 
-def sync_payload_mis(date_str: str | None = None) -> dict:
+def sync_payload_mis(date_str: str | None = None, gc=None) -> dict:
     """Log per-payload processed counts to Longlist (Payload) and update Payload - MIS (1D, 1W avg, 1M avg, Last Month avg)."""
-    gc = get_gspread_client_General()
+    owns_gc = gc is None
+    if owns_gc:
+        gc = get_gspread_client_General()
+    try:
+        return _sync_payload_mis_impl(gc, date_str=date_str)
+    finally:
+        if owns_gc:
+            _close_gspread_client(gc)
+
+
+def _sync_payload_mis_impl(gc, date_str: str | None = None) -> dict:
     target_dt = (datetime.now() - timedelta(days=1)).date() if not date_str else datetime.strptime(date_str, "%d-%m-%Y").date()
     target_dmy = target_dt.strftime("%d-%m-%Y")
 
@@ -463,9 +504,19 @@ def sync_payload_mis(date_str: str | None = None) -> dict:
     return {"status": "ok", "date": target_dmy, "total": total_count}
 
 
-def sync_processing_payload_mis(date_str: str | None = None) -> dict:
+def sync_processing_payload_mis(date_str: str | None = None, gc=None) -> dict:
     """Compute per-payload Processed, 6-reason Rejected, Published, and Type A/A1/A2/B/C/Others -> Longlist & Processing Payload - MIS."""
-    gc = get_gspread_client_General()
+    owns_gc = gc is None
+    if owns_gc:
+        gc = get_gspread_client_General()
+    try:
+        return _sync_processing_payload_mis_impl(gc, date_str=date_str)
+    finally:
+        if owns_gc:
+            _close_gspread_client(gc)
+
+
+def _sync_processing_payload_mis_impl(gc, date_str: str | None = None) -> dict:
     target_dt = (datetime.now() - timedelta(days=1)).date() if not date_str else datetime.strptime(date_str, "%d-%m-%Y").date()
     target_dmy = target_dt.strftime("%d-%m-%Y")
 
@@ -549,16 +600,20 @@ def run_all_daily_mis_updates(date_str: str | None = None) -> dict:
 
     from common.manual_router import sync_manual_mis_and_history
 
+    shared_gc = get_gspread_client_General()
     results = {}
-    for name, fn in (
-        ("processing_mis", record_previous_day_mis),
-        ("data_points_mis", sync_data_points_mis),
-        ("payload_mis", sync_payload_mis),
-        ("processing_payload_mis", sync_processing_payload_mis),
-        ("manual_mis", sync_manual_mis_and_history),
-    ):
-        try:
-            results[name] = fn(date_str)
-        except Exception as exc:
-            results[name] = {"status": "error", "error": str(exc)}
+    try:
+        for name, fn in (
+            ("processing_mis", lambda d: record_previous_day_mis(d, gc=shared_gc)),
+            ("data_points_mis", lambda d: sync_data_points_mis(d, gc=shared_gc)),
+            ("payload_mis", lambda d: sync_payload_mis(d, gc=shared_gc)),
+            ("processing_payload_mis", lambda d: sync_processing_payload_mis(d, gc=shared_gc)),
+            ("manual_mis", sync_manual_mis_and_history),
+        ):
+            try:
+                results[name] = fn(date_str)
+            except Exception as exc:
+                results[name] = {"status": "error", "error": str(exc)}
+    finally:
+        _close_gspread_client(shared_gc)
     return results

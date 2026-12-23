@@ -499,7 +499,7 @@ async def generate_job_ids_for_rows(
     token_manager = TracxnKeyManager()
     tc_client = TechCrawlerClient(token_rotator=token_manager)
     precrawl_cache = (
-        LocalSheetCache(os.path.join(BASE_DIR, save_folder, "discovery_cache.csv"))
+        await asyncio.to_thread(LocalSheetCache, os.path.join(BASE_DIR, save_folder, "discovery_cache.csv"))
         if save_folder
         else None
     )
@@ -521,7 +521,7 @@ async def generate_job_ids_for_rows(
         except Exception as dns_e:
             logger.warning(f"Advance Pre-Crawl DNS pre-filter skipped: {dns_e}")
 
-    connector = aiohttp.TCPConnector(limit=concurrency + 10, ttl_dns_cache=300)
+    connector = aiohttp.TCPConnector(limit=max(100, concurrency * 4), limit_per_host=8, ttl_dns_cache=300)
     timeout = aiohttp.ClientTimeout(total=35)
 
     created_count = 0
@@ -556,7 +556,8 @@ async def generate_job_ids_for_rows(
                             skipped_count += 1
                             continue
 
-                        if str(r[COL_TC_STATUS] or "").strip().upper() in ("SUCCESS", "PARKED", "NOT WORKING", "REDIRECTION"):
+                        cur_st_up = str(r[COL_TC_STATUS] or "").strip().upper()
+                        if cur_st_up.startswith("SUCCESS") or cur_st_up in ("PARKED", "NOT WORKING", "REDIRECTION"):
                             skipped_count += 1
                             continue
 
@@ -727,27 +728,38 @@ async def generate_job_ids_for_rows(
                         except Exception as e:
                             logger.debug(f"Error probing/generating job IDs for {domain}: {e}")
                             failed_count += 1
-
-                        done = created_count + failed_count + skipped_count
-                        if done % 500 == 0 or done == total:
-                            logger.info(f"Pre-TC & Multi-Page Job ID Progress: {done}/{total} ({created_count} OK, {failed_count} FAIL, {skipped_count} SKIP/REDIR)")
-                            if save_folder and done % 500 == 0:
-                                save_precrawl_to_csv(save_folder, rows)
                 finally:
+                    done = created_count + failed_count + skipped_count
+                    if done > 0 and (done % 500 == 0 or done == total):
+                        logger.info(
+                            f"Pre-TC & Multi-Page Job ID Progress: {done}/{total} "
+                            f"({created_count} OK, {failed_count} FAIL, {skipped_count} SKIP/REDIR)"
+                        )
+                        if save_folder and done % 500 == 0:
+                            try:
+                                await asyncio.to_thread(save_precrawl_to_csv, save_folder, list(rows), False)
+                            except Exception as cp_err:
+                                logger.debug(f"Checkpoint save skipped: {cp_err}")
                     queue.task_done()
 
         workers = [asyncio.create_task(_worker()) for _ in range(concurrency)]
-        await queue.join()
-        for w in workers:
-            w.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
-
-    # Close any pooled Playwright browser launched during pre-TC probing so RAM is freed immediately
-    try:
-        from common.waterfall_scraper import _get_playwright_pool
-        await _get_playwright_pool().close()
-    except Exception:
-        pass
+        try:
+            await queue.join()
+        finally:
+            for w in workers:
+                w.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            if precrawl_cache is not None:
+                try:
+                    await asyncio.to_thread(precrawl_cache.close)
+                except Exception:
+                    pass
+            # Close all pooled browsers (Playwright + Camoufox + curl_cffi) so RAM & /tmp profiles are freed immediately
+            try:
+                from common.waterfall_scraper import close_all_browser_pools
+                await close_all_browser_pools()
+            except Exception:
+                pass
 
     if redirecting_records:
         try:
@@ -775,17 +787,20 @@ def spawn_advance_precrawl_subprocess(folder: str, sheet_num: int, budget: int =
     script_path = os.path.join(BASE_DIR, "common", "advance_precrawl.py")
     cmd = [sys.executable, script_path, str(budget), str(sheet_num)]
 
-    log_file = open(log_path, "a", encoding="utf-8")
-    log_file.write(f"\n=== LAUNCHING ADVANCE PRE-CRAWL AT {datetime.datetime.now().isoformat()} ===\n")
-    log_file.flush()
+    with open(log_path, "a", encoding="utf-8") as log_file:
+        log_file.write(f"\n=== LAUNCHING ADVANCE PRE-CRAWL AT {datetime.datetime.now().isoformat()} ===\n")
+        log_file.flush()
+        process = subprocess.Popen(
+            cmd,
+            cwd=BASE_DIR,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,  # Detached process group
+        )
 
-    process = subprocess.Popen(
-        cmd,
-        cwd=BASE_DIR,
-        stdout=log_file,
-        stderr=subprocess.STDOUT,
-        start_new_session=True  # Detached process group
-    )
+    # Reap child exit status in a lightweight daemon thread so finished pre-crawl subprocesses never become zombies
+    import threading
+    threading.Thread(target=process.wait, daemon=True).start()
 
     try:
         with open(pid_path, "w", encoding="utf-8") as pf:
@@ -796,28 +811,39 @@ def spawn_advance_precrawl_subprocess(folder: str, sheet_num: int, budget: int =
     logger.info(f"🚀 Spawned isolated advance pre-crawl subprocess (PID {process.pid}) for {folder} (Budget {budget})")
     return process.pid
 
-def save_precrawl_to_csv(folder: str, rows: List[List[str]]) -> str:
+def save_precrawl_to_csv(folder: str, rows: List[List[str]], record_registry: bool = True) -> str:
+    import tempfile as _tempfile
     sheet_dir = os.path.join(BASE_DIR, folder)
     os.makedirs(sheet_dir, exist_ok=True)
     out_path = os.path.join(sheet_dir, "next_day_pre_crawl.csv")
 
-    with open(out_path, "w", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f)
-        for r in rows:
-            # Pad to 49 columns
-            writer.writerow(sanitize_precrawl_row_to_op(r))
+    fd, tmp_path = _tempfile.mkstemp(dir=sheet_dir, prefix=".precrawl_tmp_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            for r in rows:
+                writer.writerow(sanitize_precrawl_row_to_op(r))
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
     logger.info(f"💾 Saved {len(rows)} pre-crawled domains to {out_path} ({os.path.getsize(out_path) / 1024:.1f} KB)")
-    try:
-        from common.fleet_deduplicator import DailyProcessedRegistry
-        tomorrow_date = (get_now_ist() + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
-        staged_clean = [r[0].strip().lower() for r in rows if r and r[0] and "." in r[0]]
-        if staged_clean:
-            reg = DailyProcessedRegistry()
-            reg.record_daily_processed(staged_clean, date_str=tomorrow_date)
-            logger.info(f"📝 Staged {len(staged_clean)} domains into daily registry for {tomorrow_date}")
-    except Exception as se:
-        logger.warning(f"Could not stage domains into daily registry: {se}")
+    if record_registry:
+        try:
+            from common.fleet_deduplicator import DailyProcessedRegistry
+            tomorrow_date = (get_now_ist() + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+            staged_clean = [r[0].strip().lower() for r in rows if r and r[0] and "." in r[0]]
+            if staged_clean:
+                reg = DailyProcessedRegistry()
+                reg.record_daily_processed(staged_clean, date_str=tomorrow_date)
+                logger.info(f"📝 Staged {len(staged_clean)} domains into daily registry for {tomorrow_date}")
+        except Exception as se:
+            logger.warning(f"Could not stage domains into daily registry: {se}")
     return out_path
 
 def should_trigger_precrawl_relay(sheet_num: Optional[int]) -> bool:
@@ -860,14 +886,14 @@ async def run_precrawl_for_sheet(target: Dict[str, Any], budget: Optional[int] =
         return 0
 
     # Persist fetched domains before TC job generation so interrupted runs can cleanly resume
-    save_precrawl_to_csv(folder, rows)
+    await asyncio.to_thread(save_precrawl_to_csv, folder, rows, True)
 
     # 2. Concurrently generate Job IDs (checkpointing every 500 rows to next_day_pre_crawl.csv)
     logger.info(f"2. Concurrently generating Tech Crawler Job IDs for {len(rows)} domains...")
     rows_with_jobs = await generate_job_ids_for_rows(rows, concurrency=25, save_folder=folder)
 
     # 3. Save final rows to local CSV
-    save_precrawl_to_csv(folder, rows_with_jobs)
+    await asyncio.to_thread(save_precrawl_to_csv, folder, rows_with_jobs, True)
 
     elapsed = time.time() - t0
     logger.info(f"🎉 Pre-Crawl for {name} finished in {elapsed/60:.2f} mins ({len(rows_with_jobs)} domains saved).\n")
@@ -891,8 +917,10 @@ async def run_precrawl_for_sheet(target: Dict[str, Any], budget: Optional[int] =
             logger.info(f"🔗 [Sequential Relay] Sheet {sheet_num} pre-crawl finished. Auto-triggering Sheet {next_num} ({next_url})...")
             try:
                 auth_h = build_fleet_relay_headers()
-                resp = requests.post(next_url, json={}, headers=auth_h, timeout=15)
-                logger.info(f"🔗 [Sequential Relay] Sheet {next_num} pre-crawl successfully triggered: HTTP {resp.status_code}")
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as relay_sess:
+                    async with relay_sess.post(next_url, json={}, headers=auth_h, ssl=False) as resp:
+                        await resp.read()
+                        logger.info(f"🔗 [Sequential Relay] Sheet {next_num} pre-crawl successfully triggered: HTTP {resp.status}")
             except Exception as e:
                 logger.error(f"🚨 [Sequential Relay] Failed to trigger Sheet {next_num} ({next_url}): {e}")
 
@@ -904,10 +932,10 @@ async def run_full_advance_precrawl(budget_per_sheet: Optional[int] = None):
     logger.info("==================================================================")
 
     # First clean old storage (> 7 days)
-    clean_old_storage(BASE_DIR, retention_days=7)
+    await asyncio.to_thread(clean_old_storage, BASE_DIR, 7)
 
     # Initialize shared fleet exclusion pool once across all sheets
-    shared_exclusion_pool = initialize_fleet_exclusion_pool()
+    shared_exclusion_pool = await asyncio.to_thread(initialize_fleet_exclusion_pool)
 
     total_generated = 0
     for target in TARGET_SHEETS:
@@ -939,7 +967,7 @@ def count_precrawl_pending_jobs(csv_path: str) -> int:
                 norm = convert_legacy_row_to_62col(r)
                 jid = str(norm[COL_TC_JOB_ID] or "").strip()
                 st = str(norm[COL_TC_STATUS] or "").strip().upper()
-                if ("bu-daily_render_" in jid) or (st in terminal_statuses):
+                if ("bu-daily_render_" in jid) or st.startswith("SUCCESS") or (st in terminal_statuses):
                     continue
                 pending += 1
     except Exception as e:
@@ -963,8 +991,10 @@ async def resume_incomplete_precrawl_if_needed(sheet_num: int, folder: str) -> i
         return 0
 
     sheet_dir = os.path.join(BASE_DIR, folder)
-    cache_map = load_cache_map(base_dir=sheet_dir)
-    upgraded, total_rows = auto_upgrade_csv_to_62col(csv_path, cache_map=cache_map)
+    def _prep_upgrade_sync():
+        cm = load_cache_map(base_dir=sheet_dir)
+        return auto_upgrade_csv_to_62col(csv_path, cache_map=cm)
+    upgraded, total_rows = await asyncio.to_thread(_prep_upgrade_sync)
     if upgraded:
         logger.info(f"🔄 [Startup Pre-Crawl] Upgraded {csv_path} ({total_rows} rows) to 62-col schema.")
 
@@ -983,7 +1013,7 @@ async def resume_incomplete_precrawl_if_needed(sheet_num: int, folder: str) -> i
         except Exception:
             pass
 
-    pending = count_precrawl_pending_jobs(csv_path)
+    pending = await asyncio.to_thread(count_precrawl_pending_jobs, csv_path)
     if pending > 0:
         logger.info(
             f"🚀 [Startup Pre-Crawl] Detected {pending}/{total_rows} staged domains missing TC Job IDs "

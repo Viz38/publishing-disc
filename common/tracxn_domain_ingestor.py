@@ -111,24 +111,55 @@ class TracxnDomainIngestor:
     def __init__(self, key_manager: Optional[TracxnKeyManager] = None):
         self.key_manager = key_manager or TracxnKeyManager()
         self.gc = get_gspread_client()
+        self._http_session = requests.Session()
 
-    def fetch_tracxn_domains(self, payload: Dict[str, Any], max_results: int, start_offset: int = 0) -> Dict[str, Any]:
+    def close(self) -> None:
+        if getattr(self, "_http_session", None) is not None:
+            try:
+                self._http_session.close()
+            except Exception:
+                pass
+            self._http_session = None
+        gc = getattr(self, "gc", None)
+        if gc is not None:
+            try:
+                sess = getattr(getattr(gc, "http_client", None), "session", None)
+                if sess is not None and hasattr(sess, "close"):
+                    sess.close()
+            except Exception:
+                pass
+
+    def fetch_tracxn_domains(
+        self,
+        payload: Dict[str, Any],
+        max_results: Optional[int] = None,
+        start_offset: int = 0,
+        *,
+        max_records: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """
-        Calls Tracxn API using token rotation from TracxnKeyManager.
+        Calls Tracxn API using token rotation from TracxnKeyManager (with bounded 429/401/403 retry caps).
         Fetches up to max_results companies in pages of 100.
         """
+        limit_n = max_results if max_results is not None else (max_records if max_records is not None else 100)
         results = []
         total_coverage = 0
         from_offset = start_offset
         exc_retries = 0
+        rate_limit_retries = 0
+        auth_retries = 0
+        max_rate_retries = 8
+        max_auth_retries = 8
+        km = getattr(self, "key_manager", None) or getattr(self, "token_manager", None)
+        http_post = self._http_session.post if getattr(self, "_http_session", None) is not None else requests.post
 
-        while len(results) < max_results:
+        while len(results) < limit_n:
             page_payload = dict(payload)
-            page_size = min(100, max_results - len(results))
+            page_size = min(100, limit_n - len(results))
             page_payload["from"] = from_offset
             page_payload["size"] = page_size
 
-            token = self.key_manager.get_next_token()
+            token = km.get_next_token() if km else ""
             if not token:
                 logger.error("No active Tracxn token available!")
                 break
@@ -140,7 +171,7 @@ class TracxnDomainIngestor:
             }
 
             try:
-                resp = requests.post(TRACXN_API_URL, json=page_payload, headers=headers, timeout=30)
+                resp = http_post(TRACXN_API_URL, json=page_payload, headers=headers, timeout=30)
                 if resp.status_code == 200:
                     data = resp.json()
                     total_coverage = data.get("total_count", total_coverage)
@@ -149,6 +180,8 @@ class TracxnDomainIngestor:
                         break
                     results.extend(page_items)
                     from_offset += page_size
+                    rate_limit_retries = 0
+                    auth_retries = 0
                     if from_offset >= total_coverage:
                         break
                 elif resp.status_code == 403:
@@ -167,20 +200,34 @@ class TracxnDomainIngestor:
                         page_payload["dataset"] = "search"
                         continue
 
-                    self.key_manager.handle_http_error(token, resp.status_code)
-                    logger.warning(f"Tracxn token invalid/expired (status {resp.status_code}). Rotating token...")
+                    if km:
+                        km.handle_http_error(token, resp.status_code)
+                    auth_retries += 1
+                    logger.warning(f"Tracxn token invalid/expired (status {resp.status_code}, attempt {auth_retries}/{max_auth_retries}). Rotating token...")
+                    if auth_retries >= max_auth_retries:
+                        break
                     continue
                 elif resp.status_code == 401:
-                    self.key_manager.handle_http_error(token, resp.status_code)
-                    logger.warning(f"Tracxn token invalid/expired (status {resp.status_code}). Rotating token...")
+                    if km:
+                        km.handle_http_error(token, resp.status_code)
+                    auth_retries += 1
+                    logger.warning(f"Tracxn token invalid/expired (status {resp.status_code}, attempt {auth_retries}/{max_auth_retries}). Rotating token...")
+                    if auth_retries >= max_auth_retries:
+                        break
                     continue
                 elif resp.status_code == 429:
-                    self.key_manager.handle_http_error(token, resp.status_code)
-                    logger.warning("Tracxn rate limit 429 hit. Rotating token...")
+                    if km:
+                        km.handle_http_error(token, resp.status_code)
+                    rate_limit_retries += 1
+                    logger.warning(f"Tracxn rate limit 429 hit (attempt {rate_limit_retries}/{max_rate_retries}). Rotating token...")
+                    if rate_limit_retries >= max_rate_retries:
+                        logger.error(f"Aborting Tracxn fetch after {max_rate_retries} consecutive HTTP 429 responses.")
+                        break
                     time.sleep(2)
                     continue
                 else:
-                    self.key_manager.handle_http_error(token, resp.status_code)
+                    if km:
+                        km.handle_http_error(token, resp.status_code)
                     logger.warning(f"Tracxn error status {resp.status_code}: {resp.text[:200]}")
                     break
             except Exception as e:
@@ -196,7 +243,7 @@ class TracxnDomainIngestor:
                 time.sleep(2)
                 continue
 
-        return {"total_coverage": total_coverage, "items": results[:max_results]}
+        return {"total_coverage": total_coverage, "items": results[:limit_n]}
 
     def parse_company_to_62col(
         self,
@@ -749,12 +796,23 @@ class TracxnDomainIngestor:
                         set_csv_only_mode(sheet_dir, True)
 
             if use_csv_only and sheet_dir:
+                import tempfile as _tempfile
                 set_csv_only_mode(sheet_dir, True)
                 local_sheet_csv = os.path.join(sheet_dir, "local_sheet.csv")
                 logger.info(f"[{s_name}] 📂 [CSV-Only Mode] Staging {total_new} domains directly into {local_sheet_csv}...")
-                with open(local_sheet_csv, "w", encoding="utf-8", newline="") as f_out:
-                    writer = csv.writer(f_out)
-                    writer.writerows(new_rows_57)
+                fd, tmp_csv = _tempfile.mkstemp(dir=sheet_dir, prefix=".local_sheet_tmp_")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f_out:
+                        writer = csv.writer(f_out)
+                        writer.writerows(new_rows_57)
+                    os.replace(tmp_csv, local_sheet_csv)
+                except Exception:
+                    if os.path.exists(tmp_csv):
+                        try:
+                            os.remove(tmp_csv)
+                        except OSError:
+                            pass
+                    raise
                 logger.info(f"[{s_name}] ✅ Staged {total_new} domains into {local_sheet_csv}")
 
             return total_new
@@ -788,12 +846,14 @@ class TracxnDomainIngestor:
                 logger.info(f"[{s_name}] Initiating background Tech Crawler Job ID creation...")
                 try:
                     from common.fleet_orchestrator import dispatch_job_generation_task
+                    from common.advance_precrawl import spawn_advance_precrawl_subprocess
                     sheet_num = s_cfg.get("sheet_num", 1)
                     try:
                         loop = asyncio.get_running_loop()
                         loop.create_task(dispatch_job_generation_task(sheet_num))
                     except RuntimeError:
-                        asyncio.run(dispatch_job_generation_task(sheet_num))
+                        # Never use asyncio.run(dispatch_job_generation_task) which cancels detached task on loop exit
+                        spawn_advance_precrawl_subprocess(f"Sheet{sheet_num}", sheet_num=sheet_num)
                 except Exception as te:
                     logger.warning(f"[{s_name}] Could not trigger background TC job generation: {te}")
 

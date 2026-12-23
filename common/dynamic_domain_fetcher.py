@@ -15,6 +15,7 @@ Features:
    403 unauthorized dataset fallback to 'search'.
 """
 
+from collections import deque
 import copy
 import datetime
 import json
@@ -201,12 +202,27 @@ class DynamicDomainFetcher:
         stagnation_item_threshold: int = 2500,
         max_window_coverage: int = 85000,
         base_url: str = TRACXN_API_URL,
+        max_pivots: int = 64,
     ):
         self.key_manager = key_manager
-        self.post_fn = post_fn or requests.post
+        self._http_session: Optional[requests.Session] = None
+        if post_fn is not None:
+            self.post_fn = post_fn
+        else:
+            self._http_session = requests.Session()
+            self.post_fn = self._http_session.post
         self.stagnation_item_threshold = stagnation_item_threshold
         self.max_window_coverage = max_window_coverage
         self.base_url = base_url
+        self.max_pivots = max(8, int(max_pivots))
+
+    def close(self) -> None:
+        if self._http_session is not None:
+            try:
+                self._http_session.close()
+            except Exception:
+                pass
+            self._http_session = None
 
     def _execute_request(
         self,
@@ -307,7 +323,13 @@ class DynamicDomainFetcher:
             page_payload["size"] = page_size
 
             code, data = self._execute_request(page_payload)
+            # Persist 403000000 dataset fallback onto base query_payload to avoid 2x requests per page
+            if page_payload.get("dataset") != query_payload.get("dataset") and page_payload.get("dataset"):
+                query_payload["dataset"] = page_payload["dataset"]
             if code == 422:
+                if from_offset == 0:
+                    logger.warning(f"[{source_label}][{filter_name}] HTTP 422 at offset 0 (invalid filter/payload); aborting without temporal split.")
+                    break
                 logger.info(f"[{source_label}][{filter_name}] Hit Elasticsearch 100k offset limit (HTTP 422). Pivoting to temporal slicing.")
                 pivots_count += 1
                 root_stagnant = True
@@ -368,14 +390,14 @@ class DynamicDomainFetcher:
         )
 
         initial_windows = build_initial_temporal_windows()
-        window_stack: List[Tuple[datetime.datetime, datetime.datetime]] = []
+        window_stack: "deque[Tuple[datetime.datetime, datetime.datetime]]" = deque()
         for w_start, w_end in initial_windows:
             c_start, c_end = clamp_date_bounds(w_start, w_end, existing_cdate)
             if c_start < c_end:
                 window_stack.append((c_start, c_end))
 
-        while accepted_count < budget and window_stack:
-            w_start, w_end = window_stack.pop(0)
+        while accepted_count < budget and window_stack and pivots_count < self.max_pivots:
+            w_start, w_end = window_stack.popleft()
 
             # Probe window size
             win_payload = copy.deepcopy(query_payload)
@@ -391,11 +413,11 @@ class DynamicDomainFetcher:
             win_payload["size"] = page_size
 
             code, data = self._execute_request(win_payload)
+            if win_payload.get("dataset") != query_payload.get("dataset") and win_payload.get("dataset"):
+                query_payload["dataset"] = win_payload["dataset"]
             if code == 422:
-                # If window hits 422 on probe, split and retry
-                older, newer = split_temporal_window(w_start, w_end)
-                window_stack.insert(0, older)
-                window_stack.insert(0, newer)
+                # Offset 0 HTTP 422 is a query validation error, NEVER an ES 100k pagination error: skip window!
+                logger.warning(f"Window probe {w_start.date()} - {w_end.date()} returned HTTP 422 at offset 0; skipping window.")
                 pivots_count += 1
                 continue
 
@@ -410,8 +432,8 @@ class DynamicDomainFetcher:
             # If window coverage exceeds max_window_coverage and span is > 1 day, recursively split
             if win_total > self.max_window_coverage and (w_end - w_start).total_seconds() > 86400:
                 older, newer = split_temporal_window(w_start, w_end)
-                window_stack.insert(0, older)
-                window_stack.insert(0, newer)
+                window_stack.appendleft(older)
+                window_stack.appendleft(newer)
                 pivots_count += 1
                 continue
 

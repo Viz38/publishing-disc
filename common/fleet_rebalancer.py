@@ -139,19 +139,31 @@ class FleetNIMRebalancer:
             "Authorization": f"Bearer {self.auth_token}",
             "User-Agent": "DiscoveryFleetRebalancer/1.0",
         }
+        cf_id = os.getenv("CF_ACCESS_CLIENT_ID", "").strip()
+        cf_sec = os.getenv("CF_ACCESS_CLIENT_SECRET", "").strip()
+        if cf_id and cf_sec:
+            auth_header["CF-Access-Client-Id"] = cf_id
+            auth_header["CF-Access-Client-Secret"] = cf_sec
         is_cur_done = bool(self.is_nim_done_fn and self.is_nim_done_fn())
 
-        active_list = []
-        for s_num in [1, 2, 3, 4]:
-            is_act = await check_peer_sheet_active(
-                s_num,
-                self.current_sheet_num,
-                session,
-                auth_header,
-                is_current_nim_done=is_cur_done
-            )
-            if is_act:
-                active_list.append(s_num)
+        sheet_nums = [1, 2, 3, 4]
+        checks = await asyncio.gather(
+            *(
+                check_peer_sheet_active(
+                    s_num,
+                    self.current_sheet_num,
+                    session,
+                    auth_header,
+                    is_current_nim_done=is_cur_done,
+                )
+                for s_num in sheet_nums
+            ),
+            return_exceptions=True,
+        )
+        active_list = [
+            s_num for s_num, res in zip(sheet_nums, checks)
+            if (True if isinstance(res, Exception) else bool(res))
+        ]
 
         if not active_list or (not is_cur_done and self.current_sheet_num not in active_list):
             active_list = [self.current_sheet_num] if not is_cur_done else active_list or [self.current_sheet_num]

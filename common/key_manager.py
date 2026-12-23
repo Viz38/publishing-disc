@@ -1,11 +1,12 @@
 import os
 import json
 import time
+import hashlib
 import logging
 import asyncio
 import threading
 from collections import defaultdict, deque
-from typing import List, Optional, Dict, Set, Any
+from typing import List, Optional, Dict, Set, Any, Tuple
 import aiohttp
 
 logger = logging.getLogger(__name__)
@@ -44,49 +45,74 @@ def get_active_sheet_num(explicit: Optional[int] = None) -> Optional[int]:
     return None
 
 
+_SHEET_ACTIVE_CACHE: Dict[Tuple[int, str], Tuple[float, bool]] = {}
+_SHEET_ACTIVE_TTL_SEC = 5.0
+
+
 def _is_pid_alive(pid: int) -> bool:
     if not isinstance(pid, int) or pid <= 0:
         return False
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        pass
     except Exception:
         return False
+    # Check Linux /proc/<pid>/stat for zombie ('Z') state
+    proc_stat = f"/proc/{pid}/stat"
+    try:
+        if os.path.exists(proc_stat):
+            with open(proc_stat, "r", encoding="utf-8", errors="ignore") as f:
+                data = f.read()
+            rparen = data.rfind(")")
+            if rparen != -1:
+                fields = data[rparen + 1:].strip().split()
+                if fields and fields[0] == "Z":
+                    return False
+    except Exception:
+        pass
+    return True
 
 
-def is_sheet_active_on_host(sheet_num: int, root_dir: Optional[str] = None) -> bool:
+def is_sheet_active_on_host(sheet_num: int, root_dir: Optional[str] = None, use_cache: bool = True) -> bool:
     """
     Check whether a sibling sheet on the same local desktop is currently running.
     Returns False if idle, stopped, .stop_requested exists, or PID is dead.
+    Uses a short 5s TTL cache by default to avoid repeated disk scans during key syncs.
     """
     root = root_dir or _default_repo_root()
+    cache_key = (int(sheet_num), root)
+    now_mono = time.monotonic()
+    if use_cache:
+        cached = _SHEET_ACTIVE_CACHE.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < _SHEET_ACTIVE_TTL_SEC:
+            return cached[1]
+
     sheet_dir = os.path.join(root, f"Sheet{sheet_num}")
-    if os.path.exists(os.path.join(sheet_dir, ".stop_requested")):
-        return False
-    state_file = os.path.join(sheet_dir, ".active_state.json")
-    if not os.path.exists(state_file):
-        return False
-    try:
-        with open(state_file, "r", encoding="utf-8") as f:
-            st = json.load(f)
-        if not isinstance(st, dict):
-            return False
-        status_val = str(st.get("status") or "").strip().lower()
-        is_marked_active = bool(st.get("active")) or status_val in ("running", "starting")
-        if not is_marked_active:
-            return False
-        pid = st.get("pid")
-        if isinstance(pid, int) and pid > 0:
-            return _is_pid_alive(pid)
-        # No PID recorded: treat as active only if updated within the last 30 minutes
-        mtime = os.path.getmtime(state_file)
-        return (time.time() - mtime) < 1800
-    except Exception:
-        return False
+    active = False
+    if not os.path.exists(os.path.join(sheet_dir, ".stop_requested")):
+        state_file = os.path.join(sheet_dir, ".active_state.json")
+        if os.path.exists(state_file):
+            try:
+                with open(state_file, "r", encoding="utf-8") as f:
+                    st = json.load(f)
+                if isinstance(st, dict):
+                    status_val = str(st.get("status") or "").strip().lower()
+                    is_marked_active = bool(st.get("active")) or status_val in ("running", "starting")
+                    if is_marked_active:
+                        pid = st.get("pid")
+                        if isinstance(pid, int) and pid > 0:
+                            active = _is_pid_alive(pid)
+                        else:
+                            mtime = os.path.getmtime(state_file)
+                            active = (time.time() - mtime) < 1800
+            except Exception:
+                active = False
+
+    _SHEET_ACTIVE_CACHE[cache_key] = (now_mono, active)
+    return active
 
 
 def get_idle_sibling_sheets(sheet_num: int, root_dir: Optional[str] = None) -> List[int]:
@@ -208,6 +234,13 @@ class TracxnKeyManager:
         with self._lock:
             if cleaned == self.tokens:
                 return False
+            new_set = set(cleaned)
+            for old_t in list(self._penalties.keys()):
+                if old_t not in new_set:
+                    self._penalties.pop(old_t, None)
+            for old_t in list(self._call_history.keys()):
+                if old_t not in new_set:
+                    self._call_history.pop(old_t, None)
             self.tokens = cleaned
             self._index = (self._index % len(self.tokens)) if self.tokens else 0
             return True
@@ -637,7 +670,6 @@ class NIMKeyManager:
     def is_key_expired_or_invalid(cls, key: str) -> bool:
         if not key:
             return True
-        import hashlib
         k_hash = hashlib.sha256(str(key).strip().encode("utf-8")).hexdigest()
         return k_hash in cls.KNOWN_EXPIRED_NIM_KEY_HASHES
 
@@ -675,6 +707,9 @@ class NIMKeyManager:
         self._lock = threading.RLock()
         self._async_lock: Optional[asyncio.Lock] = None
         self._async_condition: Optional[asyncio.Condition] = None
+        self._async_conditions: Dict[int, asyncio.Condition] = {}
+        self._notify_pending: Set[int] = set()
+        self._notify_tasks: Set[asyncio.Task] = set()
 
     def set_keys(self, new_keys: List[str]) -> bool:
         """Thread-safely replace the active NIM key list (e.g., on sibling borrow/release). Returns True if changed."""
@@ -688,9 +723,18 @@ class NIMKeyManager:
         with self._lock:
             if cleaned == self.keys:
                 return False
+            new_set = set(cleaned)
+            # Prune removed keys' penalties & timestamps, but retain _in_flight until release_key() runs
+            for old_k in list(self._penalties.keys()):
+                if old_k not in new_set:
+                    self._penalties.pop(old_k, None)
+            for old_k in list(self._last_used.keys()):
+                if old_k not in new_set:
+                    self._last_used.pop(old_k, None)
             self.keys = cleaned
             self._index = (self._index % len(self.keys)) if self.keys else 0
-            return True
+        self._schedule_notify(wake_all=True)
+        return True
 
     def _get_async_lock(self) -> asyncio.Lock:
         if self._async_lock is None:
@@ -698,14 +742,43 @@ class NIMKeyManager:
         return self._async_lock
 
     def _get_async_condition(self) -> asyncio.Condition:
-        if self._async_condition is None:
-            self._async_condition = asyncio.Condition()
-        return self._async_condition
+        loop_id = id(asyncio.get_running_loop())
+        cond = self._async_conditions.get(loop_id)
+        if cond is None:
+            if len(self._async_conditions) > 16:
+                self._async_conditions.clear()
+            cond = asyncio.Condition()
+            self._async_conditions[loop_id] = cond
+            self._async_condition = cond
+        return cond
 
-    async def _notify_key_available(self) -> None:
-        if self._async_condition is not None:
-            async with self._async_condition:
-                self._async_condition.notify_all()
+    async def _notify_key_available(self, loop_id: int, wake_all: bool = False) -> None:
+        try:
+            cond = self._async_conditions.get(loop_id) or self._async_condition
+            if cond is not None:
+                async with cond:
+                    if wake_all:
+                        cond.notify_all()
+                    else:
+                        cond.notify(1)
+        finally:
+            self._notify_pending.discard(loop_id)
+
+    def _schedule_notify(self, wake_all: bool = False) -> None:
+        """Coalesced loop-safe wakeup without fire-and-forget task buildup or thundering herd."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop_id = id(loop)
+        if loop_id not in self._async_conditions and self._async_condition is None:
+            return
+        if not wake_all and loop_id in self._notify_pending:
+            return
+        self._notify_pending.add(loop_id)
+        task = loop.create_task(self._notify_key_available(loop_id, wake_all=wake_all))
+        self._notify_tasks.add(task)
+        task.add_done_callback(self._notify_tasks.discard)
 
     def release_key(self, key: str) -> None:
         """
@@ -718,12 +791,7 @@ class NIMKeyManager:
                 self._in_flight[key] -= 1
                 if self._in_flight[key] <= 0:
                     del self._in_flight[key]
-        if self._async_condition is not None:
-            try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(self._notify_key_available())
-            except RuntimeError:
-                pass
+        self._schedule_notify(wake_all=False)
 
     def get_total_keys(self) -> int:
         with self._lock:
@@ -786,11 +854,10 @@ class NIMKeyManager:
                 if k_str and k_str not in self.invalid_keys and not self.is_key_expired_or_invalid(k_str):
                     cleaned.append(k_str)
 
-            # Clean up tracking for removed keys
+            # Clean up tracking for removed keys (retain _in_flight until active requests call release_key)
             new_key_set = set(cleaned)
             removed_keys = [k for k in self.keys if k not in new_key_set]
             for rk in removed_keys:
-                self._in_flight.pop(rk, None)
                 self._last_used.pop(rk, None)
                 self._penalties.pop(rk, None)
 
@@ -802,12 +869,7 @@ class NIMKeyManager:
             count = len(self.keys)
 
         logger.info(f"NIMKeyManager keys updated dynamically to {count} keys.")
-        if self._async_condition is not None:
-            try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(self._notify_key_available())
-            except RuntimeError:
-                pass
+        self._schedule_notify(wake_all=True)
         return count
 
     async def validate_key(self, key: str, session: aiohttp.ClientSession) -> bool:
@@ -1350,27 +1412,45 @@ def sync_sheet_key_managers(
 ) -> Dict[str, Any]:
     """
     Reconciles active Tracxn & NIM key managers with the live state of same-desktop sibling sheets.
+    Computes idle_siblings ONCE per call (instead of 9x repeated disk scans).
     - Sibling idle/stopped -> borrows sibling's keys for maximum throughput.
     - Sibling running -> immediately releases borrowed keys so there is ZERO cross-sheet collision.
     """
     idle_sibs = get_idle_sibling_sheets(sheet_num, root_dir=root_dir)
+    active_sheets = [sheet_num] + [s for s in idle_sibs if s != sheet_num]
     changed = False
 
     if tracxn_km is not None:
-        desired_tc = get_sheet_tracxn_tokens(sheet_num, include_idle_sibling=True, root_dir=root_dir)
+        desired_tc: List[str] = []
+        for s_id in active_sheets:
+            desired_tc.extend(_load_single_sheet_tracxn_tokens(s_id))
+        desired_tc = list(dict.fromkeys(desired_tc))
         if desired_tc and tracxn_km.set_tokens(desired_tc):
             changed = True
 
+    stage_cache: Dict[str, List[str]] = {}
     if nim_stage_managers:
         for stage_name, mgr in nim_stage_managers.items():
             if mgr is None:
                 continue
-            desired_stage = get_sheet_nim_keys(stage_name, sheet_num, include_idle_sibling=True, root_dir=root_dir)
+            st_upper = str(stage_name or "").strip().upper()
+            desired_stage: List[str] = []
+            for s_id in active_sheets:
+                desired_stage.extend(_load_single_sheet_nim_keys(st_upper, s_id))
+            desired_stage = list(dict.fromkeys(desired_stage))
+            stage_cache[st_upper] = desired_stage
             if desired_stage and mgr.set_keys(desired_stage):
                 changed = True
 
     if combined_nim_km is not None:
-        desired_all = get_sheet_all_nim_keys(sheet_num, include_idle_sibling=True, root_dir=root_dir)
+        desired_all: List[str] = []
+        for st_upper in ("SD_LD", "IF", "FEED", "CDP"):
+            if st_upper in stage_cache:
+                desired_all.extend(stage_cache[st_upper])
+            else:
+                for s_id in active_sheets:
+                    desired_all.extend(_load_single_sheet_nim_keys(st_upper, s_id))
+        desired_all = list(dict.fromkeys(desired_all))
         if desired_all and combined_nim_km.set_keys(desired_all):
             changed = True
 

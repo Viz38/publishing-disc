@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -32,6 +33,12 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import aiohttp
 from bs4 import BeautifulSoup
+
+try:
+    import lxml  # noqa: F401
+    _BS4_PARSER = "lxml"
+except Exception:
+    _BS4_PARSER = "html.parser"
 
 from common.website_classifier import extract_registrable_domain
 
@@ -126,22 +133,33 @@ from common.sheet_registry import get_sheet_id
 RAILWAY_SPREADSHEET_ID = get_sheet_id("RAILWAY_SPREADSHEET_ID")
 CONFIG_SHEET_ID = get_sheet_id("CONFIG_SHEET_ID")
 _CACHED_CDP_PROMPTS: Optional[Dict[str, str]] = None
+_CDP_PROMPTS_LOCK = threading.Lock()
+_CDP_PROMPTS_FAIL_TS: float = 0.0
+_CDP_PROMPTS_FAIL_TTL: float = 60.0
 
 
 def load_cdp_prompts(gc: Any = None, sheet_id: Optional[str] = None) -> Dict[str, str]:
-    """Loads CDP prompts from 'Companies Data - Prompts' (with CSV fallback)."""
-    global _CACHED_CDP_PROMPTS
+    """Loads CDP prompts from 'Companies Data - Prompts' (with CSV fallback, cold-start lock & 60s negative TTL)."""
+    global _CACHED_CDP_PROMPTS, _CDP_PROMPTS_FAIL_TS
     if _CACHED_CDP_PROMPTS is not None:
         return _CACHED_CDP_PROMPTS
-    from common.prompt_store import sync_prompts_from_sheet
-    rows, _ = sync_prompts_from_sheet(gc, sheet_id=sheet_id)
-    parsed: Dict[str, str] = {}
-    for r in rows:
-        if r.get("tab") == "Companies Data - Prompts" and r.get("process_step"):
-            parsed[r["process_step"]] = r.get("prompt", "")
-    if parsed:
-        _CACHED_CDP_PROMPTS = parsed
-    return parsed
+    with _CDP_PROMPTS_LOCK:
+        if _CACHED_CDP_PROMPTS is not None:
+            return _CACHED_CDP_PROMPTS
+        if _CDP_PROMPTS_FAIL_TS > 0 and (time.monotonic() - _CDP_PROMPTS_FAIL_TS) < _CDP_PROMPTS_FAIL_TTL:
+            return {}
+        from common.prompt_store import sync_prompts_from_sheet
+        rows, _ = sync_prompts_from_sheet(gc, sheet_id=sheet_id)
+        parsed: Dict[str, str] = {}
+        for r in rows:
+            if r.get("tab") == "Companies Data - Prompts" and r.get("process_step"):
+                parsed[r["process_step"]] = r.get("prompt", "")
+        if parsed:
+            _CACHED_CDP_PROMPTS = parsed
+            _CDP_PROMPTS_FAIL_TS = 0.0
+        else:
+            _CDP_PROMPTS_FAIL_TS = time.monotonic()
+        return parsed
 
 _SOCIAL_PATTERNS = {
     "LinkedIn": re.compile(r"https?://(?:[a-z]{2,3}\.)?linkedin\.com/(?:company|in|school)/[A-Za-z0-9\-_%]+", re.I),
@@ -492,13 +510,14 @@ async def _ensure_not_public(
     domain_profile_id: str,
     stage: str = "",
     token: str = "",
+    stage_fetched: bool = False,
 ) -> bool:
     """
     If Tracxn stage is 'Public', flip isPublic=False using PUBLIC_REMOVAL_TOKEN before PUT.
-    Returns False ifPublic could not be cleared (e.g. PUBLIC_REMOVAL_TOKEN unset).
+    Skips duplicate /api/2.2/domains fetch when `stage_fetched=True` and stage != 'Public'.
     """
     if stage != "Public":
-        if stage:
+        if stage or stage_fetched:
             return True
         _, _, fetched_stage = await _fetch_existing_record_meta(session, domain, token=token)
         if fetched_stage != "Public":
@@ -726,7 +745,7 @@ async def publish_cdp_to_tracxn_async(
                     ) as lr:
                         if lr.status == 200:
                             ctype = str(lr.headers.get("Content-Type") or "image/png").split(";")[0].strip().lower()
-                            img_b = await lr.read()
+                            img_b = await lr.content.read(5 * 1024 * 1024)
                             if img_b and _looks_like_image_bytes(img_b):
                                 s3_u = await upload_logo_to_s3_async(img_b, domain, ctype, active_sess, write_tok)
                                 if s3_u:
@@ -735,7 +754,12 @@ async def publish_cdp_to_tracxn_async(
                     pass
 
         can_write = await _ensure_not_public(
-            active_sess, domain, str(domain_profile_id).strip(), stage=stage, token=write_tok
+            active_sess,
+            domain,
+            str(domain_profile_id).strip(),
+            stage=stage,
+            token=write_tok,
+            stage_fetched=(existing_tags is not None or bool(current_status) or bool(stage)),
         )
         if not can_write:
             return "BLOCKED_PUBLIC"
@@ -1157,7 +1181,7 @@ def extract_html_signals(raw_html: str, domain: str = "", address: str = "") -> 
         return {}
     dom_root = extract_registrable_domain(domain) or domain
     base_url = f"https://{dom_root}" if dom_root else ""
-    soup = BeautifulSoup(raw_html, "html.parser")
+    soup = BeautifulSoup(raw_html, _BS4_PARSER)
 
     company_name = ""
     fy = ""
@@ -1334,9 +1358,14 @@ async def fetch_about_contact_subpages_async(
             ) as resp:
                 if resp.status != 200:
                     return None, ""
-                sub_html = await resp.text(errors="replace")
-                sub_txt = BeautifulSoup(sub_html, "html.parser").get_text(" ", strip=True)
-                return extract_html_contacts_and_meta(sub_html, sub_txt, domain=domain), sub_txt[:3000]
+                raw_b = await resp.content.read(524_288)
+                sub_html = raw_b.decode("utf-8", errors="replace") if raw_b else ""
+                if not sub_html:
+                    return None, ""
+                def _parse_cdp_sub(h: str) -> Tuple[Dict[str, str], str]:
+                    sub_txt = BeautifulSoup(h, _BS4_PARSER).get_text(" ", strip=True)
+                    return extract_html_contacts_and_meta(h, sub_txt, domain=domain), sub_txt[:3000]
+                return await asyncio.to_thread(_parse_cdp_sub, sub_html)
         except Exception:
             return None, ""
 
@@ -1369,13 +1398,28 @@ def _get_dedicated_nvidia_keys() -> List[str]:
     return keys
 
 
+_CDP_NIM_SEMS: Dict[int, asyncio.Semaphore] = {}
+_CDP_NIM_KEY_COOLDOWN: Dict[str, float] = {}
+
+
+def _get_cdp_nim_sem() -> asyncio.Semaphore:
+    loop_id = id(asyncio.get_running_loop())
+    sem = _CDP_NIM_SEMS.get(loop_id)
+    if sem is None:
+        if len(_CDP_NIM_SEMS) > 32:
+            _CDP_NIM_SEMS.clear()
+        sem = asyncio.Semaphore(int(os.getenv("CDP_NIM_MAX_CONCURRENCY", "12")))
+        _CDP_NIM_SEMS[loop_id] = sem
+    return sem
+
+
 async def _call_dedicated_nvidia_nim(
     session: Optional[aiohttp.ClientSession],
     prompt: str,
     model: Optional[str] = None,
     max_tokens: int = 800,
 ) -> str:
-    """Call NVIDIA NIM using dedicated NVIDIA_KEY_1..27 keys with rotation on 429/5xx."""
+    """Call NVIDIA NIM using dedicated NVIDIA_KEY_1..27 keys with semaphore + per-key 429 cooldown."""
     keys = _get_dedicated_nvidia_keys()
     if not keys or session is None:
         return ""
@@ -1388,27 +1432,41 @@ async def _call_dedicated_nvidia_nim(
         "temperature": 0.1,
         "max_tokens": max_tokens,
     }
+    sem = _get_cdp_nim_sem()
     for attempt in range(min(4, len(keys))):
-        key = keys[(start_idx + attempt) % len(keys)]
+        now = time.monotonic()
+        chosen_key = None
+        for offset in range(len(keys)):
+            cand = keys[(start_idx + attempt + offset) % len(keys)]
+            if _CDP_NIM_KEY_COOLDOWN.get(cand, 0.0) <= now:
+                chosen_key = cand
+                break
+        key = chosen_key or keys[(start_idx + attempt) % len(keys)]
         try:
-            async with session.post(
-                endpoint,
-                json=payload,
-                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                timeout=aiohttp.ClientTimeout(total=45),
-                ssl=False,
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    choices = (data or {}).get("choices") or []
-                    if choices:
-                        msg = (choices[0].get("message") or {})
-                        content = str(msg.get("content") or "").strip()
-                        if content:
-                            return content
-                if resp.status in (429, 500, 502, 503, 504):
-                    await asyncio.sleep(0.5 * (attempt + 1))
-                    continue
+            async with sem:
+                async with session.post(
+                    endpoint,
+                    json=payload,
+                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                    timeout=aiohttp.ClientTimeout(total=45),
+                    ssl=False,
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        choices = (data or {}).get("choices") or []
+                        if choices:
+                            msg = (choices[0].get("message") or {})
+                            content = str(msg.get("content") or "").strip()
+                            if content:
+                                return content
+                    if resp.status == 429:
+                        _CDP_NIM_KEY_COOLDOWN[key] = time.monotonic() + 15.0
+                        await asyncio.sleep(0.5 * (attempt + 1))
+                        continue
+                    if resp.status in (500, 502, 503, 504):
+                        _CDP_NIM_KEY_COOLDOWN[key] = time.monotonic() + 5.0
+                        await asyncio.sleep(0.5 * (attempt + 1))
+                        continue
         except Exception:
             await asyncio.sleep(0.4)
     return ""
@@ -1649,6 +1707,8 @@ async def search_linkedin_url_async(
                         link = str(item.get("link") or "")
                         if "linkedin.com/company/" in link.lower():
                             return link.split("?")[0]
+                    # Clean Serper HTTP 200 miss: do NOT stall 12s falling through to DDG HTML
+                    return ""
         async with session.get(
             "https://html.duckduckgo.com/html/",
             params={"q": query},
@@ -1775,7 +1835,7 @@ async def validate_logo_url_async(
             ctype = str(resp.headers.get("Content-Type", "")).lower()
             if "text/html" in ctype or "application/json" in ctype:
                 return VAL_NOT_FOUND
-            img_bytes = await resp.read()
+            img_bytes = await resp.content.read(5 * 1024 * 1024)
             if "image/" in ctype or _looks_like_image_bytes(img_bytes[:256] if img_bytes else b""):
                 final_u = str(resp.url) or clean_url
                 if tracxn_token and img_bytes:
@@ -1822,7 +1882,9 @@ class RailwayBatchCoordinator:
             else os.getenv("RAILWAY_WAIT_TIMEOUT_SEC", "260")
         )
         self._ws = None
-        self._closed_cache: Dict[str, Dict[str, str]] = {}
+        from collections import OrderedDict
+        self._closed_cache: "OrderedDict[str, Dict[str, str]]" = OrderedDict()
+        self._closed_cache_max = 50000
         self._known_in_sheet: set = set()
         self._pending_append: Dict[str, Tuple[str, str]] = {}
         self._waiters: Dict[str, List[asyncio.Event]] = {}
@@ -1885,6 +1947,9 @@ class RailwayBatchCoordinator:
             for key in (r_dom, r_li):
                 if key:
                     self._closed_cache[key] = parsed
+                    self._closed_cache.move_to_end(key)
+                    while len(self._closed_cache) > self._closed_cache_max:
+                        self._closed_cache.popitem(last=False)
                     self._pending_append.pop(key, None)
                     for ev in self._waiters.get(key, []):
                         ev.set()
@@ -2033,6 +2098,11 @@ def _get_railway_coordinator(sheet_id: str, gc: Any) -> RailwayBatchCoordinator:
     key = (str(sheet_id).strip(), id(loop))
     coord = _RAILWAY_COORDINATORS.get(key)
     if coord is None or coord.gc is not gc:
+        if coord is not None:
+            # Stop old coordinator's background task cleanly before replacing on gc rotation
+            coord._stopped = True
+            if coord._bg_task and not coord._bg_task.done():
+                coord._bg_task.cancel()
         coord = RailwayBatchCoordinator(sheet_id=sheet_id, gc=gc)
         _RAILWAY_COORDINATORS[key] = coord
     return coord
@@ -2080,27 +2150,42 @@ def format_contact_details(contacts: Dict[str, List[str]]) -> str:
 
 
 def lookup_smcp_sqlite(domain: str, db_path: str = DEFAULT_SMCP_DB_PATH) -> Dict[str, str]:
-    """Free local lookup in smcp_lookup.sqlite3. Returns dict of matched fields or {}."""
+    """Free local lookup in smcp_lookup.sqlite3 (`lookup` table, pooled RO conn + indexed seek). Returns dict or {}."""
     clean_dom = extract_registrable_domain(domain)
-    if not clean_dom or not os.path.exists(db_path):
+    if not clean_dom or not db_path or not os.path.exists(db_path):
         return {}
-    con = None
     try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        cur = con.cursor()
-        cur.execute(
-            "SELECT linkedInUrl, companyName, headquarters, foundedYear, logo, website "
-            "FROM smcp WHERE domain = ? LIMIT 1",
-            (clean_dom,),
-        )
-        row = cur.fetchone()
-    finally:
-        if con is not None:
-            con.close()
-    try:
+        from pathlib import Path as _Path
+        from common.cpt_extractor import _get_ro_sqlite_conn, _get_smcp_index_flags
+
+        db_file = _Path(db_path)
+        conn = _get_ro_sqlite_conn(db_file, row_factory=True)
+        if conn is None:
+            return {}
+        cur = conn.cursor()
+        row = None
+        for cand in (clean_dom, f"www.{clean_dom}"):
+            cur.execute("SELECT * FROM lookup WHERE domain = ? LIMIT 1", (cand,))
+            row = cur.fetchone()
+            if row:
+                break
+        if row is None:
+            has_rd_idx, _ = _get_smcp_index_flags(db_file, conn)
+            if has_rd_idx:
+                cur.execute("SELECT * FROM lookup WHERE root_domain = ? LIMIT 1", (clean_dom,))
+                row = cur.fetchone()
         if not row:
             return {}
-        li_url, cname, hq, fy, logo, website = [str(x or "").strip() for x in row]
+        keys = set(row.keys())
+        li_url = str(row["linkedin_url"] if "linkedin_url" in keys else (row["linkedInUrl"] if "linkedInUrl" in keys else "") or "").strip()
+        cname = str(row["company_name"] if "company_name" in keys else (row["companyName"] if "companyName" in keys else "") or "").strip()
+        hq = str(row["headquarters"] if "headquarters" in keys else "" or "").strip()
+        cc = str(row["country_code"] if "country_code" in keys else "" or "").strip()
+        if hq and cc and cc.lower() not in hq.lower():
+            hq = f"{hq}, {cc}"
+        fy = str(row["founded_year"] if "founded_year" in keys else (row["foundedYear"] if "foundedYear" in keys else "") or "").strip()
+        logo = str(row["logo_url"] if "logo_url" in keys else (row["logo"] if "logo" in keys else "") or "").strip()
+        website = str(row["website"] if "website" in keys else "" or "").strip()
         if website:
             w_root = extract_registrable_domain(website)
             if w_root and w_root != clean_dom:
@@ -2195,8 +2280,15 @@ async def run_cdp_for_domain_async(
     published_status = _existing(COL_PUBLISHED_STATUS)
     contact_details = ""
 
-    # Tier 1 (Lowest Cost): SMCP SQLite/API + Website HTML LinkedIn -> Railway LinkedIn-profile scrape
-    smcp = lookup_smcp_sqlite(domain)
+    # Tier 1 (Lowest Cost): Parallelize independent SMCP SQLite lookup + HTML signal extraction
+    smcp_task = asyncio.to_thread(lookup_smcp_sqlite, domain)
+    html_task = asyncio.to_thread(extract_html_signals, raw_html, domain) if raw_html else None
+    if html_task is not None:
+        smcp, html_sig = await asyncio.gather(smcp_task, html_task)
+    else:
+        smcp = await smcp_task
+        html_sig = {}
+
     if not smcp and tracxn_token and session is not None:
         smcp = await query_smcp_api_async(domain, session, tracxn_token=tracxn_token)
     if smcp.get("mismatch") == VAL_MISMATCH:
@@ -2207,13 +2299,20 @@ async def run_cdp_for_domain_async(
         logo = logo or smcp.get("logo", "")
         address = address or smcp.get("address", "")
 
-    html_sig = extract_html_signals(raw_html, domain=domain) if raw_html else {}
     socials, contacts = extract_social_and_contact_from_raw(raw_data, domain=domain)
     for k, v in (html_sig.get("socials") or {}).items():
         if k not in socials:
             socials[k] = v
     if smcp.get("linkedin") and "LinkedIn" not in socials:
         socials["LinkedIn"] = smcp["linkedin"]
+
+    # Keep a compact HTML excerpt for NIM QA and release multi-hundred-KB raw_html before long waits
+    html_excerpt = raw_html[:12000] if raw_html else ""
+    if raw_html and session is not None and (not fy or not address or not contacts["emails"] or not contacts["phones"]):
+        sub_meta, sub_txt = await fetch_about_contact_subpages_async(session, domain, raw_html)
+    else:
+        sub_meta, sub_txt = {}, ""
+    raw_html = ""
 
     if socials.get("LinkedIn") and gc is not None and (not company_name or not fy or not address or not logo):
         rw = await fetch_railway_linkedin_data_async(domain, socials["LinkedIn"], gc=gc)
@@ -2235,27 +2334,25 @@ async def run_cdp_for_domain_async(
     if html_sig.get("phones"):
         contacts["phones"] = _clean_list_dedup(contacts["phones"] + html_sig["phones"], limit=3)
 
-    if raw_html and session is not None and (not fy or not address or not contacts["emails"] or not contacts["phones"]):
-        sub_meta, sub_txt = await fetch_about_contact_subpages_async(session, domain, raw_html)
-        if sub_meta:
-            company_name = company_name or sub_meta.get("company_name", "")
-            fy = fy or sub_meta.get("fy", "")
-            address = address or sub_meta.get("address", "")
-            logo = logo or sub_meta.get("logo", "")
-            if sub_meta.get("linkedin") and "LinkedIn" not in socials:
-                socials["LinkedIn"] = sub_meta["linkedin"]
-            if sub_meta.get("email"):
-                contacts["emails"] = _clean_list_dedup(
-                    contacts["emails"] + [e.strip() for e in sub_meta["email"].split(",") if e.strip()],
-                    limit=3,
-                )
-            if sub_meta.get("phone"):
-                contacts["phones"] = _clean_list_dedup(
-                    contacts["phones"] + [p.strip() for p in sub_meta["phone"].split(",") if p.strip()],
-                    limit=3,
-                )
-        if sub_txt:
-            raw_data = f"{raw_data}\n\n{sub_txt}" if raw_data else sub_txt
+    if sub_meta:
+        company_name = company_name or sub_meta.get("company_name", "")
+        fy = fy or sub_meta.get("fy", "")
+        address = address or sub_meta.get("address", "")
+        logo = logo or sub_meta.get("logo", "")
+        if sub_meta.get("linkedin") and "LinkedIn" not in socials:
+            socials["LinkedIn"] = sub_meta["linkedin"]
+        if sub_meta.get("email"):
+            contacts["emails"] = _clean_list_dedup(
+                contacts["emails"] + [e.strip() for e in sub_meta["email"].split(",") if e.strip()],
+                limit=3,
+            )
+        if sub_meta.get("phone"):
+            contacts["phones"] = _clean_list_dedup(
+                contacts["phones"] + [p.strip() for p in sub_meta["phone"].split(",") if p.strip()],
+                limit=3,
+            )
+    if sub_txt:
+        raw_data = f"{raw_data}\n\n{sub_txt}" if raw_data else sub_txt
 
     if raw_data and (not company_name or not fy or not address or not logo):
         gem = await extract_cdp_with_gemini_async(
@@ -2270,9 +2367,25 @@ async def run_cdp_for_domain_async(
         if not logo and gem.get("logo") and gem["logo"].upper() != VAL_NOT_FOUND:
             logo = gem["logo"]
 
-    # Tier 3 (Higher Cost): CompanyEnrich -> DDGS -> Serper (+ Railway if new LinkedIn found)
-    if (not company_name or not fy or not address or not logo or "LinkedIn" not in socials) and session is not None:
+    # Tier 3 (Higher Cost): Parallel CompanyEnrich + LinkedIn Search when both needed
+    need_ce = (not company_name or not fy or not address or not logo or "LinkedIn" not in socials) and session is not None
+    need_li_search = ("LinkedIn" not in socials) and session is not None
+    if need_ce and need_li_search:
+        ce, li_found_early = await asyncio.gather(
+            query_companyenrich_async(domain, session),
+            search_linkedin_url_async(domain, session),
+        )
+    elif need_ce:
         ce = await query_companyenrich_async(domain, session)
+        li_found_early = ""
+    elif need_li_search:
+        ce = {}
+        li_found_early = await search_linkedin_url_async(domain, session)
+    else:
+        ce = {}
+        li_found_early = ""
+
+    if ce:
         company_name = company_name or ce.get("company_name", "")
         fy = fy or ce.get("fy", "")
         address = address or ce.get("address", "")
@@ -2280,17 +2393,15 @@ async def run_cdp_for_domain_async(
         if ce.get("linkedin") and "LinkedIn" not in socials:
             socials["LinkedIn"] = ce["linkedin"]
 
-    if "LinkedIn" not in socials and session is not None:
-        li_found = await search_linkedin_url_async(domain, session)
-        if li_found:
-            socials["LinkedIn"] = li_found
-            if gc is not None and (not company_name or not fy or not address or not logo):
-                rw = await fetch_railway_linkedin_data_async(domain, li_found, gc=gc)
-                if rw.get("mismatch") != VAL_MISMATCH:
-                    company_name = company_name or rw.get("company_name", "")
-                    fy = fy or rw.get("fy", "")
-                    address = address or rw.get("address", "")
-                    logo = logo or rw.get("logo", "")
+    if "LinkedIn" not in socials and li_found_early:
+        socials["LinkedIn"] = li_found_early
+        if gc is not None and (not company_name or not fy or not address or not logo):
+            rw = await fetch_railway_linkedin_data_async(domain, li_found_early, gc=gc)
+            if rw.get("mismatch") != VAL_MISMATCH:
+                company_name = company_name or rw.get("company_name", "")
+                fy = fy or rw.get("fy", "")
+                address = address or rw.get("address", "")
+                logo = logo or rw.get("logo", "")
 
     # Normalize phones with resolved domain + address context into compact E.164
     if contacts.get("phones"):
@@ -2369,10 +2480,10 @@ async def run_cdp_for_domain_async(
     }
 
     # 8. Strict NIM QA Audit & Reformatting (NVIDIA_KEY_1..27) if keys configured
-    if session is not None and _get_dedicated_nvidia_keys() and (raw_html or raw_data):
+    if session is not None and _get_dedicated_nvidia_keys() and (html_excerpt or raw_data):
         pre_logo = result_cdp["logo"]
         result_cdp = await verify_and_correct_cdp_with_nim_async(
-            session, domain, result_cdp, raw_data, raw_html=raw_html
+            session, domain, result_cdp, raw_data[:12000], raw_html=html_excerpt
         )
         new_logo = result_cdp["logo"]
         if new_logo not in (VAL_NOT_FOUND, VAL_MISMATCH) and new_logo != pre_logo:

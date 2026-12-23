@@ -8,6 +8,12 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urldefrag
 import aiohttp
 from bs4 import BeautifulSoup
+
+try:
+    import lxml  # noqa: F401
+    _BS4_PARSER = "lxml"
+except Exception:
+    _BS4_PARSER = "html.parser"
 from common.raw_data_cleaner import (
     clean_waterfall_html_dom,
     clean_waterfall_text,
@@ -60,13 +66,23 @@ _camoufox_semaphore = asyncio.Semaphore(max(1, int(os.getenv("MAX_CAMOUFOX_CONCU
 _playwright_semaphore = asyncio.Semaphore(max(1, int(os.getenv("MAX_PLAYWRIGHT_CONCURRENCY", "4"))))
 
 
+_BG_TEARDOWN_TASKS: set = set()
+
+
+def _track_bg_task(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _BG_TEARDOWN_TASKS.add(task)
+    task.add_done_callback(_BG_TEARDOWN_TASKS.discard)
+    return task
+
+
 class PersistentPlaywrightPool:
     """
     Reuses a single headless Chromium browser instance per process/event loop instead of
     cold-booting a full Chromium process tree on every URL.
     Each URL runs in an isolated BrowserContext + Page (blocking images/media/fonts/CSS),
-    always closes page & context in try/finally, and recycles the browser after
-    `max_pages_per_browser` pages to eliminate long-running Chromium memory creep.
+    always closes page & context in try/finally, and recycles the browser cleanly via an
+    asyncio.Condition drain gate after `max_pages_per_browser` pages.
     """
 
     def __init__(
@@ -82,12 +98,12 @@ class PersistentPlaywrightPool:
         self._pages_served = 0
         self._active_contexts = 0
         self._recycle_pending = False
-        self._lock: Optional[asyncio.Lock] = None
+        self._cond: Optional[asyncio.Condition] = None
 
-    def _get_lock(self) -> asyncio.Lock:
-        if self._lock is None:
-            self._lock = asyncio.Lock()
-        return self._lock
+    def _get_cond(self) -> asyncio.Condition:
+        if self._cond is None:
+            self._cond = asyncio.Condition()
+        return self._cond
 
     async def _close_browser_unlocked(self) -> None:
         browser = self._browser
@@ -96,12 +112,17 @@ class PersistentPlaywrightPool:
         self._recycle_pending = False
         if browser is not None:
             try:
-                await browser.close()
+                await asyncio.wait_for(browser.close(), timeout=5.0)
             except Exception:
                 pass
 
     async def _ensure_browser(self):
-        async with self._get_lock():
+        cond = self._get_cond()
+        async with cond:
+            # Gate new admissions while a recycle is pending so active slots drain cleanly to 0
+            while self._browser is not None and self._recycle_pending and self._active_contexts > 0:
+                await cond.wait()
+
             if self._browser is not None:
                 is_conn = True
                 if hasattr(self._browser, "is_connected"):
@@ -109,30 +130,48 @@ class PersistentPlaywrightPool:
                         is_conn = bool(self._browser.is_connected())
                     except Exception:
                         is_conn = False
-                if not is_conn:
+                if not is_conn and self._active_contexts == 0:
+                    await self._close_browser_unlocked()
+                elif not is_conn:
+                    self._recycle_pending = True
+                    while self._active_contexts > 0:
+                        await cond.wait()
                     await self._close_browser_unlocked()
                 elif self._recycle_pending and self._active_contexts == 0:
                     await self._close_browser_unlocked()
 
             if self._browser is None:
-                if self._launcher_fn is not None:
-                    self._browser = await self._launcher_fn()
-                else:
-                    if self._pw is None:
-                        self._pw_cm = async_playwright()
-                        self._pw = await self._pw_cm.__aenter__()
-                    self._browser = await self._pw.chromium.launch(
-                        headless=True,
-                        args=[
-                            "--disable-blink-features=AutomationControlled",
-                            "--disable-dev-shm-usage",
-                            "--disable-gpu",
-                            "--no-sandbox",
-                            "--disable-extensions",
-                            "--disable-background-networking",
-                            "--disable-renderer-backgrounding",
-                        ],
-                    )
+                try:
+                    if self._launcher_fn is not None:
+                        self._browser = await self._launcher_fn()
+                    else:
+                        if self._pw is None:
+                            self._pw_cm = async_playwright()
+                            self._pw = await self._pw_cm.__aenter__()
+                        self._browser = await self._pw.chromium.launch(
+                            headless=True,
+                            args=[
+                                "--disable-blink-features=AutomationControlled",
+                                "--disable-dev-shm-usage",
+                                "--disable-gpu",
+                                "--no-sandbox",
+                                "--disable-extensions",
+                                "--disable-background-networking",
+                                "--disable-renderer-backgrounding",
+                            ],
+                        )
+                except BaseException:
+                    # Clean up partial Playwright driver/browser handle if cancelled or launch fails
+                    await self._close_browser_unlocked()
+                    if self._pw_cm is not None:
+                        try:
+                            await asyncio.wait_for(self._pw_cm.__aexit__(None, None, None), timeout=5.0)
+                        except Exception:
+                            pass
+                        self._pw_cm = None
+                        self._pw = None
+                    cond.notify_all()
+                    raise
                 self._pages_served = 0
                 self._recycle_pending = False
 
@@ -143,10 +182,16 @@ class PersistentPlaywrightPool:
             return self._browser
 
     async def _release_context_slot(self, crashed: bool = False) -> None:
-        async with self._get_lock():
+        cond = self._get_cond()
+        async with cond:
             self._active_contexts = max(0, self._active_contexts - 1)
-            if (crashed or self._recycle_pending) and self._active_contexts == 0:
+            if crashed:
+                self._recycle_pending = True
+            if self._recycle_pending and self._active_contexts == 0:
                 await self._close_browser_unlocked()
+                cond.notify_all()
+            elif self._active_contexts == 0:
+                cond.notify_all()
 
     @asynccontextmanager
     async def acquire_page(self, user_agent: str, block_resources: bool = True):
@@ -187,13 +232,18 @@ class PersistentPlaywrightPool:
         finally:
             async def _safe_teardown(_p=page, _c=context, _cr=crashed):
                 if _p is not None:
+                    if hasattr(_p, "unroute_all"):
+                        try:
+                            await asyncio.wait_for(_p.unroute_all(behavior="ignoreErrors"), timeout=2.0)
+                        except Exception:
+                            pass
                     try:
-                        await _p.close()
+                        await asyncio.wait_for(_p.close(), timeout=5.0)
                     except Exception:
                         pass
                 if _c is not None:
                     try:
-                        await _c.close()
+                        await asyncio.wait_for(_c.close(), timeout=5.0)
                     except Exception:
                         pass
                 try:
@@ -204,46 +254,60 @@ class PersistentPlaywrightPool:
             try:
                 cur_task = asyncio.current_task()
                 if cur_task is not None and hasattr(cur_task, "cancelling") and cur_task.cancelling():
-                    # Task is being cancelled (e.g. outer wait_for timeout): fire-and-forget teardown
-                    # without swallowing CancelledError so Python 3.11+ wait_for converts it to TimeoutError cleanly.
-                    asyncio.create_task(_safe_teardown())
+                    _track_bg_task(_safe_teardown())
                 else:
                     await _safe_teardown()
             except Exception:
                 self._active_contexts = max(0, self._active_contexts - 1)
 
     async def close(self) -> None:
-        async with self._get_lock():
+        cond = self._get_cond()
+        async with cond:
             await self._close_browser_unlocked()
             if self._pw_cm is not None:
                 try:
-                    await self._pw_cm.__aexit__(None, None, None)
+                    await asyncio.wait_for(self._pw_cm.__aexit__(None, None, None), timeout=5.0)
                 except Exception:
                     pass
                 self._pw_cm = None
                 self._pw = None
+            cond.notify_all()
 
 
-_PLAYWRIGHT_POOLS: Dict[int, PersistentPlaywrightPool] = {}
+_PLAYWRIGHT_POOLS: Dict[Any, PersistentPlaywrightPool] = {}
+
+
+def _prune_dead_loop_keys(registry: Dict[Any, Any]) -> None:
+    dead = []
+    for k in list(registry.keys()):
+        lp = k[0] if isinstance(k, tuple) else k
+        if hasattr(lp, "is_closed"):
+            try:
+                if lp.is_closed():
+                    dead.append(k)
+            except Exception:
+                pass
+    for k in dead:
+        registry.pop(k, None)
 
 
 def _get_playwright_pool() -> PersistentPlaywrightPool:
     loop = asyncio.get_running_loop()
-    key = id(loop)
-    pool = _PLAYWRIGHT_POOLS.get(key)
+    _prune_dead_loop_keys(_PLAYWRIGHT_POOLS)
+    pool = _PLAYWRIGHT_POOLS.get(loop)
     if pool is None:
         max_pages = max(10, int(os.getenv("PLAYWRIGHT_MAX_PAGES_PER_BROWSER", "100")))
         pool = PersistentPlaywrightPool(max_pages_per_browser=max_pages)
-        _PLAYWRIGHT_POOLS[key] = pool
+        _PLAYWRIGHT_POOLS[loop] = pool
     return pool
 
 
 class PersistentCamoufoxPool:
     """
     Out-of-band persistent Camoufox browser pool per event loop.
-    Avoids cold-booting a Firefox binary on every URL, recycles automatically after
-    `max_pages_per_browser` navigations or high system RAM (>88%), and ensures
-    strict `page.close()` cleanup in `try/finally`.
+    Isolates each URL in its own BrowserContext, gates admissions during recycle/high RAM
+    so active slots drain cleanly to 0, checks browser.is_connected() instead of crash-killing
+    Firefox on routine navigation timeouts, and enforces bounded close timeouts.
     """
 
     def __init__(
@@ -255,7 +319,6 @@ class PersistentCamoufoxPool:
     ):
         self.max_pages_per_browser = max(1, int(max_pages_per_browser))
         self.stealth = bool(stealth)
-        # Stealth mode keeps images enabled (block_images=False) so WAFs checking asset loads are not tripped
         self.block_images = (not self.stealth) if block_images is None else bool(block_images)
         self._launcher_fn = launcher_fn
         self._cm = None
@@ -263,12 +326,12 @@ class PersistentCamoufoxPool:
         self._pages_served = 0
         self._active_pages = 0
         self._recycle_pending = False
-        self._lock: Optional[asyncio.Lock] = None
+        self._cond: Optional[asyncio.Condition] = None
 
-    def _get_lock(self) -> asyncio.Lock:
-        if self._lock is None:
-            self._lock = asyncio.Lock()
-        return self._lock
+    def _get_cond(self) -> asyncio.Condition:
+        if self._cond is None:
+            self._cond = asyncio.Condition()
+        return self._cond
 
     async def _close_browser_unlocked(self) -> None:
         cm = self._cm
@@ -279,13 +342,13 @@ class PersistentCamoufoxPool:
         self._recycle_pending = False
         if cm is not None:
             try:
-                await cm.__aexit__(None, None, None)
+                await asyncio.wait_for(cm.__aexit__(None, None, None), timeout=5.0)
                 return
             except Exception:
                 pass
         if browser is not None:
             try:
-                await browser.close()
+                await asyncio.wait_for(browser.close(), timeout=5.0)
             except Exception:
                 pass
 
@@ -298,22 +361,38 @@ class PersistentCamoufoxPool:
             return False
 
     async def _ensure_browser(self):
-        async with self._get_lock():
+        cond = self._get_cond()
+        async with cond:
+            if self._browser is not None and self._ram_exceeded():
+                self._recycle_pending = True
+            while self._browser is not None and self._recycle_pending and self._active_pages > 0:
+                await cond.wait()
             if self._browser is not None:
-                if (self._recycle_pending or self._ram_exceeded()) and self._active_pages == 0:
+                is_conn = True
+                if hasattr(self._browser, "is_connected"):
+                    try:
+                        is_conn = bool(self._browser.is_connected())
+                    except Exception:
+                        is_conn = False
+                if (not is_conn or self._recycle_pending or self._ram_exceeded()) and self._active_pages == 0:
                     await self._close_browser_unlocked()
             if self._browser is None:
-                if self._launcher_fn is not None:
-                    self._browser = await self._launcher_fn()
-                else:
-                    from camoufox.async_api import AsyncCamoufox
-                    self._cm = AsyncCamoufox(
-                        headless=True,
-                        humanize=self.stealth,
-                        block_images=self.block_images,
-                        i_know_what_im_doing=True,
-                    )
-                    self._browser = await self._cm.__aenter__()
+                try:
+                    if self._launcher_fn is not None:
+                        self._browser = await self._launcher_fn()
+                    else:
+                        from camoufox.async_api import AsyncCamoufox
+                        self._cm = AsyncCamoufox(
+                            headless=True,
+                            humanize=self.stealth,
+                            block_images=self.block_images,
+                            i_know_what_im_doing=True,
+                        )
+                        self._browser = await self._cm.__aenter__()
+                except BaseException:
+                    await self._close_browser_unlocked()
+                    cond.notify_all()
+                    raise
                 self._pages_served = 0
                 self._recycle_pending = False
             self._active_pages += 1
@@ -323,27 +402,49 @@ class PersistentCamoufoxPool:
             return self._browser
 
     async def _release_page_slot(self, crashed: bool = False) -> None:
-        async with self._get_lock():
+        cond = self._get_cond()
+        async with cond:
             self._active_pages = max(0, self._active_pages - 1)
-            if (crashed or self._recycle_pending or self._ram_exceeded()) and self._active_pages == 0:
+            if crashed or self._ram_exceeded():
+                self._recycle_pending = True
+            if self._recycle_pending and self._active_pages == 0:
                 await self._close_browser_unlocked()
+                cond.notify_all()
+            elif self._active_pages == 0:
+                cond.notify_all()
 
     @asynccontextmanager
     async def acquire_page(self):
         browser = await self._ensure_browser()
+        context = None
         page = None
         crashed = False
         try:
-            page = await browser.new_page()
+            if hasattr(browser, "new_context"):
+                context = await browser.new_context(ignore_https_errors=True)
+                page = await context.new_page()
+            else:
+                page = await browser.new_page()
             yield page
         except Exception:
-            crashed = True
+            if hasattr(browser, "is_connected"):
+                try:
+                    crashed = not browser.is_connected()
+                except Exception:
+                    crashed = True
+            else:
+                crashed = False
             raise
         finally:
-            async def _safe_camoufox_teardown(_p=page, _cr=crashed):
+            async def _safe_camoufox_teardown(_p=page, _c=context, _cr=crashed):
                 if _p is not None:
                     try:
-                        await _p.close()
+                        await asyncio.wait_for(_p.close(), timeout=5.0)
+                    except Exception:
+                        pass
+                if _c is not None:
+                    try:
+                        await asyncio.wait_for(_c.close(), timeout=5.0)
                     except Exception:
                         pass
                 try:
@@ -354,23 +455,61 @@ class PersistentCamoufoxPool:
             try:
                 cur_task = asyncio.current_task()
                 if cur_task is not None and hasattr(cur_task, "cancelling") and cur_task.cancelling():
-                    asyncio.create_task(_safe_camoufox_teardown())
+                    _track_bg_task(_safe_camoufox_teardown())
                 else:
                     await _safe_camoufox_teardown()
             except Exception:
                 self._active_pages = max(0, self._active_pages - 1)
 
     async def close(self) -> None:
-        async with self._get_lock():
+        cond = self._get_cond()
+        async with cond:
             await self._close_browser_unlocked()
+            cond.notify_all()
 
 
-_CAMOUFOX_POOLS: Dict[Tuple[int, bool], PersistentCamoufoxPool] = {}
+from concurrent.futures import ThreadPoolExecutor
+
+_CAMOUFOX_POOLS: Dict[Any, PersistentCamoufoxPool] = {}
+_CURL_CFFI_SESSIONS: Dict[Any, Any] = {}
+_DNS_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_SCRAPLING_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_MAX_LAST_HTML_CHARS = 524_288  # 512 KB RAM cap on retained raw HTML
+
+
+def _get_dns_executor() -> ThreadPoolExecutor:
+    global _DNS_EXECUTOR
+    if _DNS_EXECUTOR is None:
+        _DNS_EXECUTOR = ThreadPoolExecutor(max_workers=32, thread_name_prefix="wf-dns")
+    return _DNS_EXECUTOR
+
+
+def _get_scrapling_executor() -> ThreadPoolExecutor:
+    global _SCRAPLING_EXECUTOR
+    if _SCRAPLING_EXECUTOR is None:
+        _SCRAPLING_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="wf-scrapling")
+    return _SCRAPLING_EXECUTOR
+
+
+def _get_curl_cffi_session() -> Any:
+    if not CURL_CFFI_AVAILABLE or CurlCffiAsyncSession is None:
+        return None
+    loop = asyncio.get_running_loop()
+    _prune_dead_loop_keys(_CURL_CFFI_SESSIONS)
+    sess = _CURL_CFFI_SESSIONS.get(loop)
+    if sess is None:
+        try:
+            sess = CurlCffiAsyncSession(impersonate="chrome", verify=False, max_clients=64)
+        except TypeError:
+            sess = CurlCffiAsyncSession(impersonate="chrome", verify=False)
+        _CURL_CFFI_SESSIONS[loop] = sess
+    return sess
 
 
 def _get_camoufox_pool(stealth: bool = False) -> PersistentCamoufoxPool:
     loop = asyncio.get_running_loop()
-    key = (id(loop), bool(stealth))
+    _prune_dead_loop_keys(_CAMOUFOX_POOLS)
+    key = (loop, bool(stealth))
     pool = _CAMOUFOX_POOLS.get(key)
     if pool is None:
         max_pages = max(10, int(os.getenv("CAMOUFOX_MAX_PAGES_PER_BROWSER", "80")))
@@ -381,6 +520,49 @@ def _get_camoufox_pool(stealth: bool = False) -> PersistentCamoufoxPool:
         )
         _CAMOUFOX_POOLS[key] = pool
     return pool
+
+
+async def close_all_browser_pools() -> None:
+    """Closes all Playwright, Camoufox, and pooled curl_cffi sessions for the current event loop."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    pw_keys = [k for k in list(_PLAYWRIGHT_POOLS.keys()) if loop is None or k is loop]
+    for k in pw_keys:
+        pool = _PLAYWRIGHT_POOLS.pop(k, None)
+        if pool is not None:
+            try:
+                await pool.close()
+            except Exception:
+                pass
+
+    cf_keys = [k for k in list(_CAMOUFOX_POOLS.keys()) if loop is None or (isinstance(k, tuple) and k[0] is loop)]
+    for k in cf_keys:
+        pool = _CAMOUFOX_POOLS.pop(k, None)
+        if pool is not None:
+            try:
+                await pool.close()
+            except Exception:
+                pass
+
+    curl_keys = [k for k in list(_CURL_CFFI_SESSIONS.keys()) if loop is None or k is loop]
+    for k in curl_keys:
+        cs = _CURL_CFFI_SESSIONS.pop(k, None)
+        if cs is not None:
+            try:
+                await cs.close()
+            except Exception:
+                pass
+
+    if _BG_TEARDOWN_TASKS:
+        pending = [t for t in list(_BG_TEARDOWN_TASKS) if not t.done()]
+        if pending:
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=5.0)
+            except Exception:
+                pass
 
 
 _HARD_DNS_ERRNOS = frozenset(
@@ -410,13 +592,20 @@ async def async_dns_resolve_check(domain: str, timeout_sec: float = 4.0) -> bool
 
     alt_host = host[4:] if host.startswith("www.") else f"www.{host}"
     loop = asyncio.get_running_loop()
+    use_loop_getaddrinfo = "getaddrinfo" in getattr(loop, "__dict__", {})
 
     async def _resolve_one(h: str) -> Optional[bool]:
         try:
-            res = await asyncio.wait_for(
-                loop.getaddrinfo(h, 80, type=socket.SOCK_STREAM),
-                timeout=timeout_sec,
-            )
+            if use_loop_getaddrinfo:
+                res = await asyncio.wait_for(
+                    loop.getaddrinfo(h, 80, type=socket.SOCK_STREAM),
+                    timeout=timeout_sec,
+                )
+            else:
+                res = await asyncio.wait_for(
+                    loop.run_in_executor(_get_dns_executor(), socket.getaddrinfo, h, 80, 0, socket.SOCK_STREAM),
+                    timeout=timeout_sec,
+                )
             return bool(res)
         except socket.gaierror as ge:
             if not _HARD_DNS_ERRNOS or ge.errno in _HARD_DNS_ERRNOS:
@@ -656,8 +845,8 @@ def extract_internal_urls_from_markdown(
     """Extracts prioritized internal URLs from markdown links and bare URLs."""
     if not markdown or not base_url:
         return []
-    md_links = re.findall(r"\[[^\]]*\]\(([^)\s]+)\)", markdown)
-    bare_links = re.findall(r"https?://[^\s\)\]>\"']+", markdown)
+    md_links = re.findall(r"\[[^\[\]\n]{0,300}\]\(([^)\s\n]{1,1000})\)", markdown)
+    bare_links = re.findall(r"https?://[^\s\)\]>\"']{1,1000}", markdown)
     combined = md_links + bare_links
     return select_priority_internal_urls(combined, base_url, max_pages=max_pages)
 
@@ -671,7 +860,7 @@ def clean_html_to_text(html: str, base_url: str) -> Tuple[str, List[str]]:
         return "", []
 
     try:
-        soup = BeautifulSoup(html, "html.parser")
+        soup = BeautifulSoup(html, _BS4_PARSER)
     except Exception:
         return "", []
 
@@ -796,24 +985,35 @@ def is_parked_domain(html: str, text: str) -> bool:
 
 _CAMOUFOX_DISABLED_RUNTIME = False
 _CAMOUFOX_DISABLE_LOGGED = False
+_CAMOUFOX_INSTALLED_CACHE: Optional[bool] = None
+
+_PLAYWRIGHT_DISABLED_RUNTIME = False
+_PLAYWRIGHT_DISABLE_LOGGED = False
 
 
 def _is_camoufox_binary_installed() -> bool:
     """
     Returns True only if the Camoufox/Camoucat browser binary is already extracted locally.
-    Never triggers a runtime 1.3 GB download inside production scraping workers.
+    Result is cached after first check to avoid repeated filesystem stats on the event loop.
     """
+    global _CAMOUFOX_INSTALLED_CACHE
     if os.getenv("DISABLE_CAMOUFOX", "false").strip().lower() in ("true", "1", "yes"):
         return False
+    if _CAMOUFOX_INSTALLED_CACHE is not None:
+        return _CAMOUFOX_INSTALLED_CACHE
     try:
         from camoufox import pkgman
         if hasattr(pkgman, "camoufox_path"):
             p = pkgman.camoufox_path(download_if_missing=False)
-            return bool(p and os.path.exists(str(p)))
+            _CAMOUFOX_INSTALLED_CACHE = bool(p and os.path.exists(str(p)))
+            return _CAMOUFOX_INSTALLED_CACHE
         if hasattr(pkgman, "installed_verstr"):
-            return bool(pkgman.installed_verstr())
+            _CAMOUFOX_INSTALLED_CACHE = bool(pkgman.installed_verstr())
+            return _CAMOUFOX_INSTALLED_CACHE
     except Exception:
+        _CAMOUFOX_INSTALLED_CACHE = False
         return False
+    _CAMOUFOX_INSTALLED_CACHE = False
     return False
 
 
@@ -840,6 +1040,33 @@ def _should_trip_camoufox_circuit(exc: Exception) -> bool:
     )
 
 
+def _disable_playwright_for_runtime(reason: str) -> None:
+    global _PLAYWRIGHT_DISABLED_RUNTIME, _PLAYWRIGHT_DISABLE_LOGGED
+    _PLAYWRIGHT_DISABLED_RUNTIME = True
+    if not _PLAYWRIGHT_DISABLE_LOGGED:
+        _PLAYWRIGHT_DISABLE_LOGGED = True
+        logger.warning(f"Disabling Playwright Chromium for this process ({reason}); relying on Camoufox/HTTP.")
+
+
+def _should_trip_playwright_circuit(exc: Exception) -> bool:
+    s = str(exc or "").lower()
+    return any(
+        sig in s
+        for sig in (
+            "executable doesn't exist",
+            "executable does not exist",
+            "playwright install",
+            "error while loading shared libraries",
+            "cannot open shared object file",
+            "errno 122",
+            "disk quota exceeded",
+            "failed to launch",
+            "browsertype.launch",
+            "no such file or directory",
+        )
+    )
+
+
 class WaterfallScraper:
     """
     Progressive Multi-Tier Scraper modeled after Tracxn Scraper - Waterfall:
@@ -862,6 +1089,20 @@ class WaterfallScraper:
         }
 
         self.last_html = ""
+        self._parsed_cache: Dict[Tuple[str, int, str], Tuple[str, List[str]]] = {}
+
+    def _cache_parsed(self, url: str, html: str, text: str, links: List[str]) -> None:
+        key = (url, len(html), html[:128])
+        if len(self._parsed_cache) >= 32:
+            self._parsed_cache.clear()
+        self._parsed_cache[key] = (text, links)
+
+    async def _get_or_parse_html(self, html: str, url: str) -> Tuple[str, List[str]]:
+        key = (url, len(html), html[:128])
+        cached = self._parsed_cache.pop(key, None)
+        if cached is not None:
+            return cached
+        return await asyncio.to_thread(clean_html_to_text, html, url)
 
     @staticmethod
     def _root_host(url_or_host: str) -> str:
@@ -942,42 +1183,83 @@ class WaterfallScraper:
         return False
 
     @staticmethod
-    def _usable_text_len(html: Optional[str], url: str, reject_challenges: bool = True) -> int:
+    def _parse_usable_html(html: Optional[str], url: str, reject_challenges: bool = True) -> Tuple[int, str, List[str]]:
         if WaterfallScraper._is_browser_or_proxy_error(html):
-            return 0
-        txt, _ = clean_html_to_text(html or "", url)
+            return 0, "", []
+        txt, links = clean_html_to_text(html or "", url)
         if reject_challenges and WaterfallScraper._is_bot_challenge_or_js_shell(html, txt):
-            return 0
-        return len(txt.strip())
+            return 0, "", []
+        return len(txt.strip()), txt, links
+
+    @staticmethod
+    def _usable_text_len(html: Optional[str], url: str, reject_challenges: bool = True) -> int:
+        c_len, _, _ = WaterfallScraper._parse_usable_html(html, url, reject_challenges)
+        return c_len
 
     async def _try_curl_cffi(
         self, url: str, timeout_sec: float = 12.0
     ) -> Tuple[Optional[str], str, Optional[Exception]]:
-        """Tier 0A: Chrome TLS/HTTP2 impersonation via curl_cffi (bypasses WAF TLS blocks)."""
-        if not CURL_CFFI_AVAILABLE or CurlCffiAsyncSession is None:
+        """Tier 0A: Pooled Chrome TLS/HTTP2 impersonation via curl_cffi with bounded streaming reads."""
+        csession = _get_curl_cffi_session()
+        if csession is None:
             return None, "", None
+        resp = None
         try:
-            async with CurlCffiAsyncSession(impersonate="chrome", verify=False) as csession:
+            try:
+                resp = await csession.get(
+                    url,
+                    headers=self.headers,
+                    timeout=timeout_sec,
+                    allow_redirects=True,
+                    stream=True,
+                )
+            except TypeError:
                 resp = await csession.get(
                     url,
                     headers=self.headers,
                     timeout=timeout_sec,
                     allow_redirects=True,
                 )
-                final_url = str(getattr(resp, "url", "") or url)
-                self.last_final_url = final_url
-                if self._is_external_redirect(url, final_url):
-                    return None, "REDIRECTING", None
-                if getattr(resp, "status_code", 0) == 200:
-                    ctype = str((getattr(resp, "headers", None) or {}).get("content-type", "") or "").lower()
-                    if any(ctype.startswith(p) for p in _BINARY_CONTENT_PREFIXES):
-                        return None, "", None
+            final_url = str(getattr(resp, "url", "") or url)
+            self.last_final_url = final_url
+            if self._is_external_redirect(url, final_url):
+                return None, "REDIRECTING", None
+            if getattr(resp, "status_code", 0) == 200:
+                ctype = str((getattr(resp, "headers", None) or {}).get("content-type", "") or "").lower()
+                if any(ctype.startswith(p) for p in _BINARY_CONTENT_PREFIXES):
+                    return None, "", None
+                if hasattr(resp, "aiter_content"):
+                    chunks: List[bytes] = []
+                    read_total = 0
+                    async for chunk in resp.aiter_content(chunk_size=32768):
+                        if not chunk:
+                            continue
+                        remaining = MAX_HTTP_BODY_BYTES - read_total
+                        if remaining <= 0:
+                            break
+                        chunks.append(chunk[:remaining])
+                        read_total += min(len(chunk), remaining)
+                        if read_total >= MAX_HTTP_BODY_BYTES:
+                            break
+                    raw_bytes = b"".join(chunks)
+                else:
                     raw_bytes = (getattr(resp, "content", b"") or b"")[:MAX_HTTP_BODY_BYTES]
-                    text = decode_html_bytes(raw_bytes, ctype) if raw_bytes else ""
-                    if text and text.strip():
-                        return text, "HTTP_TLS", None
+                text = decode_html_bytes(raw_bytes, ctype) if raw_bytes else ""
+                if text and text.strip():
+                    return text, "HTTP_TLS", None
         except Exception as e:
             return None, "", e
+        finally:
+            if resp is not None:
+                aclose = getattr(resp, "aclose", None)
+                close_fn = getattr(resp, "close", None)
+                try:
+                    if callable(aclose):
+                        await aclose()
+                    elif callable(close_fn):
+                        close_fn()
+                except Exception:
+                    pass
         return None, "", None
 
     async def _try_http(
@@ -1037,10 +1319,13 @@ class WaterfallScraper:
                 status_c = getattr(resp, "status", 200)
                 if status_c and int(status_c) >= 400:
                     return None, ""
-                return getattr(resp, "text", None), "Scrapling"
+                raw_txt = getattr(resp, "text", None)
+                if isinstance(raw_txt, str) and len(raw_txt) > MAX_HTTP_BODY_BYTES:
+                    raw_txt = raw_txt[:MAX_HTTP_BODY_BYTES]
+                return raw_txt, "Scrapling"
 
             html, meth = await asyncio.wait_for(
-                loop.run_in_executor(None, _sync_fetch), timeout=timeout_sec + 2.0
+                loop.run_in_executor(_get_scrapling_executor(), _sync_fetch), timeout=timeout_sec + 2.0
             )
             if meth == "REDIRECTING":
                 return None, "REDIRECTING"
@@ -1100,7 +1385,7 @@ class WaterfallScraper:
 
     async def _try_playwright(self, url: str, timeout_sec: float = 18.0) -> Tuple[Optional[str], str]:
         """Tier 4: Headless Playwright Chromium fallback using persistent browser pool & lightweight text polling."""
-        if not PLAYWRIGHT_AVAILABLE:
+        if not PLAYWRIGHT_AVAILABLE or _PLAYWRIGHT_DISABLED_RUNTIME:
             return None, ""
         try:
             async with _playwright_semaphore:
@@ -1111,9 +1396,11 @@ class WaterfallScraper:
                         wait_until="domcontentloaded",
                         timeout=int(timeout_sec * 1000),
                     )
-                    for _ in range(7):
-                        await page.wait_for_timeout(600)
+                    for step in range(7):
+                        if step > 0:
+                            await page.wait_for_timeout(600)
                         if self._is_external_redirect(url, page.url):
+                            self.last_final_url = page.url
                             return None, "REDIRECTING"
                         try:
                             vis_len = await page.evaluate(
@@ -1123,9 +1410,10 @@ class WaterfallScraper:
                             vis_len = 0
                         if isinstance(vis_len, (int, float)) and vis_len >= 120:
                             candidate = await page.content()
-                            if not self._is_browser_or_proxy_error(candidate):
+                            if not self._is_browser_or_proxy_error(candidate) and not self._is_bot_challenge_or_js_shell(candidate, candidate[:700]):
                                 return candidate, "Playwright"
                     if self._is_external_redirect(url, page.url):
+                        self.last_final_url = page.url
                         return None, "REDIRECTING"
                     content = await page.content()
                     if self._is_browser_or_proxy_error(content):
@@ -1136,8 +1424,9 @@ class WaterfallScraper:
                             return None, ""
                     if content and content.strip():
                         return content, "Playwright"
-        except Exception:
-            pass
+        except Exception as exc:
+            if _should_trip_playwright_circuit(exc):
+                _disable_playwright_for_runtime(str(exc)[:140])
         return None, ""
 
     async def fetch(
@@ -1156,13 +1445,16 @@ class WaterfallScraper:
             nonlocal best_html, best_method, best_len
             if not candidate_html or self._is_browser_or_proxy_error(candidate_html):
                 return False
-            c_len = await asyncio.to_thread(self._usable_text_len, candidate_html, url, reject_challenges)
+            c_len, parsed_txt, parsed_links = await asyncio.to_thread(
+                self._parse_usable_html, candidate_html, url, reject_challenges
+            )
             if c_len <= 0:
                 return False
             if best_html is None or c_len > best_len:
                 best_html = candidate_html
                 best_method = candidate_method
                 best_len = c_len
+                self._cache_parsed(url, candidate_html, parsed_txt, parsed_links)
             return c_len >= min_clean_chars
 
         # Tier 0: Fast Async HTTP (curl_cffi Chrome TLS -> aiohttp)
@@ -1221,6 +1513,20 @@ class WaterfallScraper:
     ) -> Tuple[str, str, str]:
         """Scrapes full domain (homepage + subpages) and also returns raw HTML."""
         self.last_html = ""
+        self._parsed_cache: Dict[Tuple[str, int, str], Tuple[str, List[str]]] = {}
+
+    def _cache_parsed(self, url: str, html: str, text: str, links: List[str]) -> None:
+        key = (url, len(html), html[:128])
+        if len(self._parsed_cache) >= 32:
+            self._parsed_cache.clear()
+        self._parsed_cache[key] = (text, links)
+
+    async def _get_or_parse_html(self, html: str, url: str) -> Tuple[str, List[str]]:
+        key = (url, len(html), html[:128])
+        cached = self._parsed_cache.pop(key, None)
+        if cached is not None:
+            return cached
+        return await asyncio.to_thread(clean_html_to_text, html, url)
         text, method = await self.scrape_domain(
             session, domain, scrape_subpages=scrape_subpages, max_subpages=max_subpages
         )
@@ -1251,10 +1557,11 @@ class WaterfallScraper:
             logger.info(f"Fast-failing domain {domain_clean} ({method}).")
             return "", str(method).upper()
 
-        # Fallback to HTTP if HTTPS failed completely (and not a permanent DNS error)
+        # Fallback to HTTP if HTTPS failed completely (and not a permanent DNS error).
+        # Use http_only=True so dead/blackholed hosts do NOT burn a second 70s full browser waterfall (140s -> 12-75s).
         if not html and start_url.startswith("https://"):
             http_fallback = "http://" + start_url[8:]
-            html, method = await self.fetch(session, http_fallback, min_clean_chars=400)
+            html, method = await self.fetch(session, http_fallback, min_clean_chars=400, http_only=True)
             if str(method or "").upper() in ("FAILED_DNS", "REDIRECTING"):
                 return "", str(method).upper()
             if html:
@@ -1263,8 +1570,9 @@ class WaterfallScraper:
         if not html:
             return "", "FAILED"
 
-        main_text, inner_links = await asyncio.to_thread(clean_html_to_text, html, start_url)
-        html_sections: List[str] = [html]
+        main_text, inner_links = await self._get_or_parse_html(html, start_url)
+        html_sections: List[str] = [html[:_MAX_LAST_HTML_CHARS]]
+        html_total_len = len(html_sections[0])
 
         # Check for parked domain
         if is_parked_domain(html, main_text):
@@ -1281,9 +1589,17 @@ class WaterfallScraper:
                 sem = asyncio.Semaphore(3)
                 # Fast HTTP/Scrapling-only subpage mode when homepage succeeded via HTTP (avoids 18x browser boots)
                 sub_http_only = str(method or "").upper() in ("HTTP", "HTTP_TLS", "SCRAPLING")
+                collected_chars = len(main_text)
+                seen_texts = {main_text[:200]} if main_text else set()
+                stop_subpages = asyncio.Event()
 
                 async def _fetch_sub(u: str) -> Tuple[str, str, str]:
+                    nonlocal collected_chars
+                    if stop_subpages.is_set() or collected_chars >= self.max_chars:
+                        return u, "", ""
                     async with sem:
+                        if stop_subpages.is_set() or collected_chars >= self.max_chars:
+                            return u, "", ""
                         try:
                             sub_html, _ = await asyncio.wait_for(
                                 self.fetch(session, u, min_clean_chars=100, http_only=sub_http_only),
@@ -1293,11 +1609,14 @@ class WaterfallScraper:
                             return u, "", ""
                         if not sub_html:
                             return u, "", ""
-                        sub_text, _ = await asyncio.to_thread(clean_html_to_text, sub_html, u)
+                        sub_text, _ = await self._get_or_parse_html(sub_html, u)
+                        if sub_text and len(sub_text) >= 40:
+                            collected_chars += len(sub_text)
+                            if collected_chars >= self.max_chars:
+                                stop_subpages.set()
                         return u, sub_text, sub_html
 
                 sub_results = await asyncio.gather(*[_fetch_sub(u) for u in sub_urls], return_exceptions=True)
-                seen_texts = {main_text[:200]} if main_text else set()
                 cur_len = len(main_text)
                 for res in sub_results:
                     if cur_len >= self.max_chars:
@@ -1308,10 +1627,12 @@ class WaterfallScraper:
                             seen_texts.add(sub_t[:200])
                             sections.append(f"--- PAGE: {sub_u} ---\n{sub_t}")
                             cur_len += len(sub_t)
-                            if sub_h:
-                                html_sections.append(sub_h)
+                            if sub_h and html_total_len < _MAX_LAST_HTML_CHARS:
+                                rem = _MAX_LAST_HTML_CHARS - html_total_len
+                                html_sections.append(sub_h[:rem])
+                                html_total_len += min(len(sub_h), rem)
 
-        self.last_html = "\n".join(html_sections)
+        self.last_html = ("\n".join(html_sections))[:_MAX_LAST_HTML_CHARS]
         clubbed = "\n\n".join(sections) if sections else main_text
         return clubbed[: self.max_chars], method
 
@@ -1397,7 +1718,7 @@ class WaterfallScraper:
                 "error_reason": "Local HTTP probe blocked/empty; escalating to Tech Crawler",
             }
 
-        main_text, inner_links = await asyncio.to_thread(clean_html_to_text, html, start_url)
+        main_text, inner_links = await self._get_or_parse_html(html, start_url)
         if is_parked_domain(html, main_text):
             return {
                 "status": "PARKED",
@@ -1464,9 +1785,16 @@ class WaterfallScraper:
 
         sem = asyncio.Semaphore(max(1, int(max_concurrency)))
         timeout_val = max(1.0, float(per_url_timeout or 15.0))
+        collected_chars = 0
+        stop_ev = asyncio.Event()
 
         async def _fetch_one(target_url: str) -> Tuple[str, str, str, str]:
+            nonlocal collected_chars
+            if stop_ev.is_set() or collected_chars >= self.max_chars:
+                return target_url, "", "", "SKIPPED_CAP"
             async with sem:
+                if stop_ev.is_set() or collected_chars >= self.max_chars:
+                    return target_url, "", "", "SKIPPED_CAP"
                 try:
                     html, method = await asyncio.wait_for(
                         self.fetch(session, target_url, http_only=http_only),
@@ -1480,15 +1808,19 @@ class WaterfallScraper:
                     return target_url, "", "", "FAILED"
                 if not html or str(method or "").upper() in ("FAILED_DNS", "REDIRECTING", "FAILED"):
                     return target_url, "", "", method or "FAILED"
-                text, _ = await asyncio.to_thread(clean_html_to_text, html, target_url)
+                text, _ = await self._get_or_parse_html(html, target_url)
                 if not text or len(text.strip()) < 40 or is_parked_domain(html, text):
                     return target_url, "", "", method or "EMPTY"
+                collected_chars += len(text.strip())
+                if collected_chars >= self.max_chars:
+                    stop_ev.set()
                 return target_url, text.strip(), html, method or "HTTP"
 
         results = await asyncio.gather(*[_fetch_one(u) for u in clean_urls], return_exceptions=True)
 
         sections: List[str] = []
         html_sections: List[str] = []
+        html_len = 0
         seen_prefixes = set()
         methods: List[str] = []
         recovered = 0
@@ -1505,13 +1837,15 @@ class WaterfallScraper:
                 sec = f"--- PAGE: {u} ---\n{txt}"
                 sections.append(sec)
                 cur_len += len(sec) + 2
-                if raw_h:
-                    html_sections.append(raw_h)
+                if raw_h and html_len < _MAX_LAST_HTML_CHARS:
+                    rem = _MAX_LAST_HTML_CHARS - html_len
+                    html_sections.append(raw_h[:rem])
+                    html_len += min(len(raw_h), rem)
                 if meth:
                     methods.append(meth)
                 recovered += 1
 
-        self.last_html = "\n".join(html_sections)
+        self.last_html = ("\n".join(html_sections))[:_MAX_LAST_HTML_CHARS]
         top_method = methods[0] if methods else "FAILED"
         summary = f"{top_method} ({recovered}/{len(clean_urls)})"
         return "\n\n".join(sections)[: self.max_chars], self.last_html, summary

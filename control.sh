@@ -710,9 +710,12 @@ create_runner() {
     fi
 
     local f_sheet_num="${f_path##*Sheet}"
+    mkdir -p "$BASE_DIR/.tmp"
     cat <<EOF > "$runner"
 #!/bin/bash
 cd "$f_path"
+mkdir -p "$BASE_DIR/.tmp"
+export TMPDIR="$BASE_DIR/.tmp"
 export PYTHONPATH="$BASE_DIR:$f_path:\$PYTHONPATH"
 export PYTHONUNBUFFERED=1
 export WORKER_IDENTITY="$IDENTITY"
@@ -934,6 +937,11 @@ while true; do
             if [ -f "$BASE_DIR/.venv/bin/camoufox" ]; then
                 echo -e "   ▶ Pre-fetching Camoufox stealth browser binaries..."
                 "$BASE_DIR/.venv/bin/camoufox" fetch >> "$SETUP_LOG" 2>&1 || true
+            fi
+
+            if [ -f "$BASE_DIR/.venv/bin/playwright" ]; then
+                echo -e "   ▶ Installing Playwright Chromium browser binary..."
+                "$BASE_DIR/.venv/bin/playwright" install chromium >> "$SETUP_LOG" 2>&1 || true
             fi
 
             for f in "${FOLDERS[@]}"; do

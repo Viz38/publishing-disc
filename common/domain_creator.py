@@ -15,15 +15,49 @@ sheets before downstream domain validation, curation, and publishing checks:
 """
 
 import asyncio
+import atexit
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 import re
+import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import requests
+from requests.adapters import HTTPAdapter
 
 logger = logging.getLogger("DomainCreator")
+
+_SHARED_KEY_MANAGER_LOCK = threading.Lock()
+_SHARED_KEY_MANAGER: Any = None
+_SHARED_HTTP_SESSION: Optional[requests.Session] = None
+
+
+def _get_shared_http_session() -> requests.Session:
+    global _SHARED_HTTP_SESSION
+    if _SHARED_HTTP_SESSION is None:
+        with _SHARED_KEY_MANAGER_LOCK:
+            if _SHARED_HTTP_SESSION is None:
+                s = requests.Session()
+                adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
+                s.mount("https://", adapter)
+                s.mount("http://", adapter)
+                _SHARED_HTTP_SESSION = s
+    return _SHARED_HTTP_SESSION
+
+
+def _close_shared_http_session() -> None:
+    global _SHARED_HTTP_SESSION
+    if _SHARED_HTTP_SESSION is not None:
+        try:
+            _SHARED_HTTP_SESSION.close()
+        except Exception:
+            pass
+        _SHARED_HTTP_SESSION = None
+
+
+atexit.register(_close_shared_http_session)
 
 DOMAINS_API_URL = "https://platform.tracxn.com/api/2.2/domains"
 COMPANIES_V4_API_URL = "https://platform.tracxn.com/api/4.0/companies"
@@ -126,15 +160,19 @@ def build_prefixes_to_try(domain: str) -> List[str]:
 
 
 def _resolve_token_source(token: Optional[str] = None, key_manager: Any = None):
+    global _SHARED_KEY_MANAGER
     if token and str(token).strip():
         return None, str(token).strip()
     if key_manager is not None:
         return key_manager, None
     try:
-        from common.key_manager import TracxnKeyManager
-        km = TracxnKeyManager()
-        if getattr(km, "tokens", None):
-            return km, None
+        if _SHARED_KEY_MANAGER is None:
+            with _SHARED_KEY_MANAGER_LOCK:
+                if _SHARED_KEY_MANAGER is None:
+                    from common.key_manager import TracxnKeyManager
+                    _SHARED_KEY_MANAGER = TracxnKeyManager()
+        if getattr(_SHARED_KEY_MANAGER, "tokens", None):
+            return _SHARED_KEY_MANAGER, None
     except Exception:
         pass
     env_tok = os.getenv("TRACXN_API_TOKEN", "").strip()
@@ -167,12 +205,13 @@ def _call_json_with_rotation(
     last_status = 0
     last_text = ""
 
+    sess = _get_shared_http_session()
     for attempt in range(max_attempts):
         tok = km.get_next_token() if km else static_tok
         if not tok:
             return 0, {}, "No Tracxn API token available"
         try:
-            fn = requests.put if method.lower() == "put" else requests.post
+            fn = sess.put if method.lower() == "put" else sess.post
             resp = fn(url, json=payload, headers=_build_headers(tok), timeout=timeout)
             last_status = resp.status_code
             last_text = getattr(resp, "text", "") or ""
@@ -514,6 +553,7 @@ def ensure_domains_on_tracxn(
     )
 
     results: Dict[str, Dict[str, Any]] = dict(invalid_results)
+    to_create: List[str] = []
 
     for dom in ordered_domains:
         if dom in existing_map:
@@ -568,26 +608,26 @@ def ensure_domains_on_tracxn(
                 }
                 continue
 
-        if is_double_dot_domain(dom):
-            created = create_virtual_domain(
-                dom,
+        to_create.append(dom)
+
+    def _create_one(d: str) -> Tuple[str, Dict[str, Any]]:
+        if is_double_dot_domain(d):
+            return d, create_virtual_domain(
+                d,
                 virtual_domain_type=virtual_domain_type,
                 token=token,
                 key_manager=key_manager,
             )
-            if created.get("domain_profile_id"):
-                associated_vd_map[dom] = created["domain_profile_id"]
-        else:
-            created = create_single_dot_domain(dom, token=token, key_manager=key_manager)
-            if created.get("domain_profile_id"):
-                existing_map[dom] = {
-                    "id": created["domain_profile_id"],
-                    "is_published": False,
-                    "is_virtual_domain": False,
-                    "tracxn_domain": dom,
-                }
+        return d, create_single_dot_domain(d, token=token, key_manager=key_manager)
 
-        results[dom] = created
+    if len(to_create) <= 1:
+        for dom in to_create:
+            _, created = _create_one(dom)
+            results[dom] = created
+    else:
+        with ThreadPoolExecutor(max_workers=min(6, len(to_create))) as pool:
+            for dom, created in pool.map(_create_one, to_create):
+                results[dom] = created
 
     return results
 

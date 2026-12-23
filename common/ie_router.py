@@ -273,18 +273,63 @@ def _to_int_safe(val: Any) -> int:
         return 0
 
 
+class IECycleContext:
+    """
+    Cycle-scoped in-memory snapshot cache shared across sync_ie_clear_times() and
+    dispatch_pending_ie_from_main_sheet() within a single 5-minute monitor cycle.
+    Eliminates duplicate roster, IE Console, and Main Sheet Google Sheets API reads.
+    """
+
+    def __init__(self) -> None:
+        self.roster_cache: Dict[str, Tuple[Any, Any, List[Dict[str, Any]]]] = {}
+        self.sh_by_sid: Dict[str, Any] = {}
+        self.ws_by_key: Dict[Tuple[str, str], Any] = {}
+        self.rows_by_key: Dict[Tuple[str, str], List[List[Any]]] = {}
+
+    async def open_spreadsheet(self, agc: Any, sid: str) -> Any:
+        if sid not in self.sh_by_sid:
+            self.sh_by_sid[sid] = await _open_by_key_with_failover(agc, sid)
+        return self.sh_by_sid[sid]
+
+    async def get_worksheet_and_rows(
+        self, agc: Any, sid: str, tab_name: str
+    ) -> Tuple[Any, Any, List[List[Any]]]:
+        key = (sid, tab_name)
+        sh = await self.open_spreadsheet(agc, sid)
+        if key not in self.ws_by_key:
+            self.ws_by_key[key] = await sh.worksheet(tab_name)
+        ws = self.ws_by_key[key]
+        if key not in self.rows_by_key:
+            self.rows_by_key[key] = [list(r) for r in await _ws_get_all_values(ws)]
+        return sh, ws, self.rows_by_key[key]
+
+    def set_rows(self, sid: str, tab_name: str, rows: List[List[Any]]) -> None:
+        self.rows_by_key[(sid, tab_name)] = rows
+
+
 async def _load_roster_entries(
     agc: Any,
     roster_sheet_id: str = IE_ROSTER_SHEET_ID,
     *,
     include_out: bool = False,
     require_capability: bool = True,
+    cycle_ctx: Optional[IECycleContext] = None,
 ) -> Tuple[Any, Any, List[Dict[str, Any]]]:
     agc = await _ensure_agc(agc)
     target_roster_id = _clean(roster_sheet_id) or IE_ROSTER_SHEET_ID
     if not target_roster_id:
         return None, None, []
-    sh = await _open_by_key_with_failover(agc, target_roster_id)
+
+    if cycle_ctx is not None and target_roster_id in cycle_ctx.roster_cache:
+        sh, ws, all_entries = cycle_ctx.roster_cache[target_roster_id]
+        filtered = [
+            dict(e) for e in all_entries
+            if (include_out or e.get("availability") == "in")
+            and (not require_capability or e.get("can_curation") or e.get("can_company"))
+        ]
+        return sh, ws, filtered
+
+    sh = await (cycle_ctx.open_spreadsheet(agc, target_roster_id) if cycle_ctx is not None else _open_by_key_with_failover(agc, target_roster_id))
     ws = await sh.worksheet(IE_ROSTER_TAB_NAME)
     rows = await _ws_get_all_values(ws)
 
@@ -304,7 +349,7 @@ async def _load_roster_entries(
             n_cells = []
 
     manager_emails = extract_manager_emails_from_roster_rows(rows)
-    entries: List[Dict[str, Any]] = []
+    all_parsed: List[Dict[str, Any]] = []
     for idx, row in enumerate(rows[1:], start=2):
         if not row or len(row) < 5:
             continue
@@ -312,13 +357,11 @@ async def _load_roster_entries(
         email = _clean(row[1]).lower()
         avail = _clean(row[2]).lower()
         esc_avail = _clean(row[17] if len(row) > 17 else "").lower()
-        if not name or (not include_out and avail != "in"):
+        if not name:
             continue
 
         can_curation = _clean(row[3]).lower() == "yes"
         can_company = _clean(row[4]).lower() == "yes"
-        if require_capability and not (can_curation or can_company):
-            continue
 
         meta_i = idx - 2
         n_cell = n_cells[meta_i].get("values", [{}])[0] if meta_i < len(n_cells) and n_cells[meta_i].get("values") else {}
@@ -330,7 +373,7 @@ async def _load_roster_entries(
         manager_email = _parse_first_manager_email(row[16] if len(row) > 16 else "")
         is_mgr = (email in manager_emails) or bool(_MANAGER_ROLE_TAG_RE.search(name))
 
-        entries.append({
+        all_parsed.append({
             "row_number": idx,
             "name": name,
             "email": email,
@@ -345,12 +388,26 @@ async def _load_roster_entries(
             "assigned_count": _to_int_safe(row[18] if len(row) > 18 else 0),
             "completed_count": _to_int_safe(row[19] if len(row) > 19 else 0),
         })
+
+    if cycle_ctx is not None:
+        cycle_ctx.roster_cache[target_roster_id] = (sh, ws, all_parsed)
+
+    entries = [
+        dict(e) for e in all_parsed
+        if (include_out or e.get("availability") == "in")
+        and (not require_capability or e.get("can_curation") or e.get("can_company"))
+    ]
     return sh, ws, entries
 
 
-async def load_available_ies(agc: Any, roster_sheet_id: str = IE_ROSTER_SHEET_ID) -> List[Dict[str, Any]]:
+async def load_available_ies(
+    agc: Any,
+    roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+    *,
+    cycle_ctx: Optional[IECycleContext] = None,
+) -> List[Dict[str, Any]]:
     _, _, entries = await _load_roster_entries(
-        agc, roster_sheet_id=roster_sheet_id, include_out=False, require_capability=True
+        agc, roster_sheet_id=roster_sheet_id, include_out=False, require_capability=True, cycle_ctx=cycle_ctx
     )
     return [e for e in entries if (e["can_curation"] or e["can_company"]) and not e.get("is_manager")]
 
@@ -680,11 +737,13 @@ async def dispatch_manual_curation_batches(
     assigned_time: str = "",
     max_batch: int = MAX_BATCH_SIZE,
     on_sheet_assigned: Optional[Callable[[Dict[str, Dict[str, str]]], Awaitable[None]]] = None,
+    roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+    cycle_ctx: Optional[IECycleContext] = None,
 ) -> Dict[str, Any]:
     if not assigned_time:
         assigned_time = get_ist_now_str()
     agc = await _ensure_agc(agc)
-    ies = await load_available_ies(agc)
+    ies = await load_available_ies(agc, roster_sheet_id=roster_sheet_id, cycle_ctx=cycle_ctx)
     if not ies or not pending_domains:
         return {"assigned_curation": 0, "assigned_company": 0, "assigned_domains": [], "assigned_details": {}}
 
@@ -699,11 +758,14 @@ async def dispatch_manual_curation_batches(
         sid = ie["sheet_id"]
         try:
             if sid not in ws_cache:
-                sh = await _open_by_key_with_failover(agc, sid)
+                if cycle_ctx is not None:
+                    sh, ws, ws_rows = await cycle_ctx.get_worksheet_and_rows(agc, sid, IE_CONSOLE_TAB_NAME)
+                else:
+                    sh = await _open_by_key_with_failover(agc, sid)
+                    ws = await sh.worksheet(IE_CONSOLE_TAB_NAME)
+                    ws_rows = await _ws_get_all_values(ws)
                 sh_cache[sid] = sh
-                ws = await sh.worksheet(IE_CONSOLE_TAB_NAME)
                 ws_cache[sid] = ws
-                ws_rows = await _ws_get_all_values(ws)
                 ws_rows_by_sid[sid] = ws_rows
                 existing_domains_by_sid[sid] = {
                     _ie_col(r, IE_IDX_DOMAIN, 1).lower()
@@ -1028,12 +1090,13 @@ async def sync_ie_clear_times(
     roster_sheet_id: str = IE_ROSTER_SHEET_ID,
     now_ist: str = "",
     main_sheet_id: str = "",
+    cycle_ctx: Optional[IECycleContext] = None,
 ) -> int:
     if not now_ist:
         now_ist = get_ist_now_str()
     agc = await _ensure_agc(agc)
     _, _, entries = await _load_roster_entries(
-        agc, roster_sheet_id=roster_sheet_id, include_out=True, require_capability=False
+        agc, roster_sheet_id=roster_sheet_id, include_out=True, require_capability=False, cycle_ctx=cycle_ctx
     )
     if not entries:
         return 0
@@ -1057,11 +1120,14 @@ async def sync_ie_clear_times(
         if not sid:
             continue
         try:
-            target = await _open_by_key_with_failover(agc, sid)
-            ws = await target.worksheet(IE_CONSOLE_TAB_NAME)
+            if cycle_ctx is not None:
+                _sh, ws, rows = await cycle_ctx.get_worksheet_and_rows(agc, sid, IE_CONSOLE_TAB_NAME)
+            else:
+                target = await _open_by_key_with_failover(agc, sid)
+                ws = await target.worksheet(IE_CONSOLE_TAB_NAME)
+                rows = [list(r) for r in await _ws_get_all_values(ws)]
             ws_by_sid[sid] = ws
-            rows = await _ws_get_all_values(ws)
-            rows_by_sid[sid] = [list(r) for r in rows]
+            rows_by_sid[sid] = rows
             for r_num, row in enumerate(rows[2:], 3):
                 domain = _ie_col(row, IE_IDX_DOMAIN, 1)
                 clear_time = _ie_col(row, IE_IDX_CLEAR_TIME, 5)
@@ -1488,6 +1554,8 @@ async def dispatch_pending_ie_from_main_sheet(
     agc: Any,
     main_sheet_id: str = "",
     start_row: int = 3,
+    roster_sheet_id: str = IE_ROSTER_SHEET_ID,
+    cycle_ctx: Optional[IECycleContext] = None,
 ) -> Dict[str, Any]:
     """
     Scan Main Sheet(s) (`CF_IF_Engine_Database`) for Manual Work == 'Yes', filter strictly
@@ -1498,9 +1566,12 @@ async def dispatch_pending_ie_from_main_sheet(
 
     for t_sid in _get_target_main_sheet_ids(main_sheet_id):
         try:
-            sh = await _open_by_key_with_failover(agc, t_sid)
-            ws = await sh.worksheet(MAIN_CONSOLE_TAB_NAME)
-            all_rows = await _ws_get_all_values(ws)
+            if cycle_ctx is not None:
+                sh, ws, all_rows = await cycle_ctx.get_worksheet_and_rows(agc, t_sid, MAIN_CONSOLE_TAB_NAME)
+            else:
+                sh = await _open_by_key_with_failover(agc, t_sid)
+                ws = await sh.worksheet(MAIN_CONSOLE_TAB_NAME)
+                all_rows = await _ws_get_all_values(ws)
         except Exception as err:
             logging.warning(f"IE Dispatch: Could not read Main Sheet {t_sid}: {err}")
             continue
@@ -1614,7 +1685,13 @@ async def dispatch_pending_ie_from_main_sheet(
             if ups:
                 await _ws.batch_update(ups, value_input_option="USER_ENTERED")
 
-        res = await dispatch_manual_curation_batches(agc, candidates, on_sheet_assigned=_on_assigned)
+        res = await dispatch_manual_curation_batches(
+            agc,
+            candidates,
+            on_sheet_assigned=_on_assigned,
+            roster_sheet_id=roster_sheet_id,
+            cycle_ctx=cycle_ctx,
+        )
         combined["assigned_curation"] += res.get("assigned_curation", 0)
         combined["assigned_company"] += res.get("assigned_company", 0)
         combined["assigned_domains"].extend(res.get("assigned_domains", []))
@@ -1800,14 +1877,15 @@ async def run_ie_clear_time_monitor(agc: Any, interval_seconds: int = 300) -> No
         if paused:
             logging.info("IE Monitor: Paused during midnight reset window awaiting IE - Assignment History completion.")
         else:
+            cycle_ctx = IECycleContext()
             try:
-                cleared = await sync_ie_clear_times(agc)
+                cleared = await sync_ie_clear_times(agc, cycle_ctx=cycle_ctx)
                 if cleared:
                     logging.info(f"IE Clear Time Monitor: Stamped Clear Time for {cleared} rows.")
             except Exception as err:
                 logging.error(f"IE Clear Time Monitor error: {err}")
             try:
-                dispatch_res = await dispatch_pending_ie_from_main_sheet(agc)
+                dispatch_res = await dispatch_pending_ie_from_main_sheet(agc, cycle_ctx=cycle_ctx)
                 assigned = len(dispatch_res.get("assigned_domains", []) if isinstance(dispatch_res, dict) else [])
                 if assigned:
                     logging.info(f"IE 5-Min Dispatch Monitor: Assigned {assigned} P0 domain(s) to 'In' IEs.")

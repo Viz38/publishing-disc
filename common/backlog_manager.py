@@ -1,9 +1,15 @@
+import asyncio
 import csv
 import os
 import json
 import logging
 import tempfile
+from contextlib import contextmanager
 from typing import List, Dict, Any, Optional, Sequence
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
 
 from common.dashboard_metrics import (
     IDX_CF_IF_STATUS,
@@ -47,13 +53,30 @@ class BacklogManager:
             logger.error(f"Error loading backlog from {self.filepath}: {e}")
             return []
 
+    @contextmanager
+    def _file_lock(self):
+        lock_path = f"{self.filepath}.lock"
+        os.makedirs(os.path.dirname(os.path.abspath(self.filepath)), exist_ok=True)
+        if _fcntl is None:
+            yield
+            return
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            try:
+                _fcntl.flock(lf.fileno(), _fcntl.LOCK_EX)
+                yield
+            finally:
+                try:
+                    _fcntl.flock(lf.fileno(), _fcntl.LOCK_UN)
+                except Exception:
+                    pass
+
     def _atomic_write(self, data: List[Dict[str, Any]]) -> None:
         dir_name = os.path.dirname(os.path.abspath(self.filepath))
         os.makedirs(dir_name, exist_ok=True)
         temp_fd, temp_path = tempfile.mkstemp(dir=dir_name, prefix=".backlog_tmp_")
         try:
             with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
+                json.dump(data, f, separators=(",", ":"), ensure_ascii=False)
             os.replace(temp_path, self.filepath)
         except Exception as e:
             if os.path.exists(temp_path):
@@ -67,48 +90,55 @@ class BacklogManager:
     def save_scraped_backlog(self, new_items: List[Dict[str, Any]]) -> int:
         """
         Saves domains where scraping completed but NIM summary was pending.
-        De-duplicates by domain.
+        De-duplicates by domain and enforces MAX_CUMULATIVE_BACKLOG ceiling under cross-process lock.
         """
         if not new_items:
             return 0
 
-        existing = self.load_backlog()
-        existing_domains = {item["domain"] for item in existing if "domain" in item}
+        with self._file_lock():
+            existing = self.load_backlog()
+            existing_domains = {item["domain"] for item in existing if "domain" in item}
 
-        added = 0
-        for item in new_items:
-            domain = item.get("domain")
-            if domain and domain not in existing_domains:
-                existing.append(item)
-                existing_domains.add(domain)
-                added += 1
+            added = 0
+            for item in new_items:
+                if len(existing) >= self.MAX_CUMULATIVE_BACKLOG:
+                    break
+                domain = item.get("domain")
+                if domain and domain not in existing_domains:
+                    existing.append(item)
+                    existing_domains.add(domain)
+                    added += 1
 
-        self._atomic_write(existing)
-        logger.info(f"Saved {added} new scraped backlog items (total backlog: {len(existing)}) to {self.filepath}")
-        return added
+            if len(existing) > self.MAX_CUMULATIVE_BACKLOG:
+                existing = existing[: self.MAX_CUMULATIVE_BACKLOG]
+
+            self._atomic_write(existing)
+            logger.info(f"Saved {added} new scraped backlog items (total backlog: {len(existing)}) to {self.filepath}")
+            return added
 
     def get_backlog_for_injection(self, max_cap: int = MAX_CUMULATIVE_BACKLOG) -> List[Dict[str, Any]]:
         """
         Returns up to max_cap backlog items for injection into the new daily list.
         Strictly enforces the 5,000 domain cumulative backlog ceiling.
         """
-        backlog = self.load_backlog()
-        cap = min(max_cap, self.MAX_CUMULATIVE_BACKLOG)
-        return backlog[:cap]
+        with self._file_lock():
+            backlog = self.load_backlog()
+            cap = min(max_cap, self.MAX_CUMULATIVE_BACKLOG)
+            return backlog[:cap]
 
     def clear_injected(self, injected_items: List[Dict[str, Any]]) -> None:
         """
-        Removes successfully injected items from the backlog.
+        Removes successfully injected items from the backlog under cross-process lock.
         """
         if not injected_items:
             return
 
         injected_domains = {item["domain"] for item in injected_items if "domain" in item}
-        current_backlog = self.load_backlog()
-        remaining = [item for item in current_backlog if item.get("domain") not in injected_domains]
-
-        self._atomic_write(remaining)
-        logger.info(f"Cleared {len(injected_domains)} items from backlog. Remaining: {len(remaining)}")
+        with self._file_lock():
+            current_backlog = self.load_backlog()
+            remaining = [item for item in current_backlog if item.get("domain") not in injected_domains]
+            self._atomic_write(remaining)
+            logger.info(f"Cleared {len(injected_domains)} items from backlog. Remaining: {len(remaining)}")
 
     def extract_uncompleted_items_from_rows(
         self,
@@ -247,7 +277,7 @@ class BacklogManager:
             last_row = max(2, len(col_a))
 
             filtered_items = [it for it in items_to_inject if normalize_domain(it.get("domain", "")) not in existing_domains]
-            append_rows = [self._build_57_row_from_item(it, cache=cache) for it in filtered_items]
+            append_rows = [self._build_57_row_from_item(it, cache=None) for it in filtered_items]
             if append_rows:
                 start_row = last_row + 1
                 end_row = start_row + len(append_rows) - 1
@@ -260,6 +290,20 @@ class BacklogManager:
                     ce = cs + len(chunk) - 1
                     worksheet.update(range_name=f"A{cs}:BJ{ce}", values=chunk)
                 logger.info(f"Appended {len(append_rows)} 62-col carry-over backlog domains to {sheet_name} at row {start_row}")
+                # Hydrate local cache ONLY after GSheet write succeeds
+                if cache is not None:
+                    for it in filtered_items:
+                        raw_data = str(it.get("raw_content", "") or "").strip()
+                        dom = str(it.get("domain", "") or "").strip()
+                        if raw_data and dom:
+                            try:
+                                cache.save_record(dom, {
+                                    "tc_job_id": str(it.get("tc_job_id", "") or "").strip(),
+                                    "tc_status": "SUCCESS",
+                                    "scrappingBeautySoup": raw_data[:49500],
+                                })
+                            except Exception as ce:
+                                logger.warning(f"Could not hydrate carry-over raw data to cache for {dom}: {ce}")
 
             self.clear_injected(items_to_inject)
             return len(append_rows)
@@ -276,7 +320,8 @@ class BacklogManager:
         sheet_dir: Optional[str] = None,
         cache: Any = None,
     ) -> int:
-        return self.append_backlog_to_sheet_or_csv(
+        return await asyncio.to_thread(
+            self.append_backlog_to_sheet_or_csv,
             gspread_client=gspread_client,
             sheet_id=sheet_id,
             sheet_name=sheet_name,

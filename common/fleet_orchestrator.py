@@ -31,6 +31,16 @@ from common.advance_precrawl import (
 )
 
 logger = logging.getLogger("FleetOrchestrator")
+_BG_TC_TASKS: Set[asyncio.Task] = set()
+_SHEET_JOB_LOCKS: Dict[int, asyncio.Lock] = {}
+
+
+def _get_sheet_job_lock(sheet_num: int) -> asyncio.Lock:
+    lock = _SHEET_JOB_LOCKS.get(sheet_num)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SHEET_JOB_LOCKS[sheet_num] = lock
+    return lock
 
 def build_fleet_nodes() -> Dict[int, Dict[str, Any]]:
     from common.key_manager import get_fleet_sheet_count
@@ -119,8 +129,9 @@ async def get_peer_staged_domains(peer_sheet_nums: Optional[List[int]] = None, c
     targets = peer_sheet_nums or [1, 2, 3, 4]
     combined_domains = set()
 
-    # 1. Local filesystem check (only for sheets local to this machine)
-    if check_local_disk:
+    # 1. Local filesystem check (only for sheets local to this machine, offloaded to thread)
+    def _read_local_disk_domains() -> Set[str]:
+        found: Set[str] = set()
         for num in targets:
             if is_node_local(num):
                 folder = FLEET_NODES.get(num, {}).get("folder")
@@ -133,7 +144,7 @@ async def get_peer_staged_domains(peer_sheet_nums: Optional[List[int]] = None, c
                                 if isinstance(data, list):
                                     for d in data:
                                         if d and isinstance(d, str):
-                                            combined_domains.add(d.strip().lower())
+                                            found.add(d.strip().lower())
                         except Exception as e:
                             logger.debug(f"Could not read local {staged_json}: {e}")
 
@@ -144,9 +155,13 @@ async def get_peer_staged_domains(peer_sheet_nums: Optional[List[int]] = None, c
                             with open(precrawl_csv, "r", encoding="utf-8") as cf:
                                 for row in csv.reader(cf):
                                     if row and row[0].strip():
-                                        combined_domains.add(row[0].strip().lower())
+                                        found.add(row[0].strip().lower())
                         except Exception as e:
                             logger.debug(f"Could not read local {precrawl_csv}: {e}")
+        return found
+
+    if check_local_disk:
+        combined_domains.update(await asyncio.to_thread(_read_local_disk_domains))
 
     # 2. REST API queries
     async with httpx.AsyncClient(timeout=30.0, verify=False) as client:
@@ -192,9 +207,9 @@ async def fetch_and_stage_sheet(sheet_num: int, exclusions: Set[str]) -> List[Li
     elapsed = time.time() - t0
 
     domains = [r[0].strip().lower() for r in rows if r and r[0]]
-    save_staged_domains_json(folder, domains)
+    await asyncio.to_thread(save_staged_domains_json, folder, domains)
     # Also save raw pre-crawl CSV so domains are immediately persistent on disk
-    save_precrawl_to_csv(folder, rows)
+    await asyncio.to_thread(save_precrawl_to_csv, folder, rows)
 
     logger.info(f"✅ [Fetch Relay] {name} claimed {len(rows)} domains in {elapsed:.1f}s.")
     return rows
@@ -202,37 +217,46 @@ async def fetch_and_stage_sheet(sheet_num: int, exclusions: Set[str]) -> List[Li
 async def dispatch_job_generation_task(sheet_num: int, rows: Optional[List[List[str]]] = None) -> bool:
     """
     Dispatches background Tech Crawler Job ID generation for the given sheet.
-    Does NOT block subsequent sheet domain fetching.
+    Guarded by a per-sheet lock and tracked in a strong-ref set so tasks cannot be GC'd or duplicated.
     """
     node = FLEET_NODES[sheet_num]
     folder = node["folder"]
     name = node["name"]
+    lock = _get_sheet_job_lock(sheet_num)
+    if lock.locked():
+        logger.info(f"ℹ️ [Job ID Generation] Already running for {name}; skipping duplicate dispatch.")
+        return False
 
     logger.info(f"🚀 [Job ID Generation] Launching background Tech Crawler Job generation for {name}...")
 
     async def _run_tc_job():
-        try:
-            target_rows = rows
-            if not target_rows:
-                # Load from next_day_pre_crawl.csv
-                import csv
-                csv_path = os.path.join(BASE_DIR, folder, "next_day_pre_crawl.csv")
-                if os.path.exists(csv_path):
-                    with open(csv_path, "r", encoding="utf-8") as cf:
-                        target_rows = list(csv.reader(cf))
-            if not target_rows:
-                logger.warning(f"No rows found to generate Job IDs for {name}!")
-                return
+        async with lock:
+            try:
+                target_rows = rows
+                if not target_rows:
+                    def _load_rows_sync() -> Optional[List[List[str]]]:
+                        import csv
+                        csv_path = os.path.join(BASE_DIR, folder, "next_day_pre_crawl.csv")
+                        if os.path.exists(csv_path):
+                            with open(csv_path, "r", encoding="utf-8") as cf:
+                                return list(csv.reader(cf))
+                        return None
+                    target_rows = await asyncio.to_thread(_load_rows_sync)
+                if not target_rows:
+                    logger.warning(f"No rows found to generate Job IDs for {name}!")
+                    return
 
-            logger.info(f"Starting Tech Crawler Job ID generation for {len(target_rows)} rows on {name}...")
-            rows_with_jobs = await generate_job_ids_for_rows(target_rows, concurrency=25, save_folder=folder)
-            save_precrawl_to_csv(folder, rows_with_jobs)
-            logger.info(f"🏆 [Job ID Generation] Complete for {name}: {len(rows_with_jobs)} domains saved with Job IDs.")
-        except Exception as e:
-            logger.error(f"Error in background TC job generation for {name}: {e}")
+                logger.info(f"Starting Tech Crawler Job ID generation for {len(target_rows)} rows on {name}...")
+                rows_with_jobs = await generate_job_ids_for_rows(target_rows, concurrency=25, save_folder=folder)
+                await asyncio.to_thread(save_precrawl_to_csv, folder, rows_with_jobs)
+                logger.info(f"🏆 [Job ID Generation] Complete for {name}: {len(rows_with_jobs)} domains saved with Job IDs.")
+            except Exception as e:
+                logger.error(f"Error in background TC job generation for {name}: {e}")
 
-    # Launch as completely detached background task
-    asyncio.create_task(_run_tc_job())
+    # Track strong reference so GC cannot silently cancel mid-flight background job
+    task = asyncio.create_task(_run_tc_job())
+    _BG_TC_TASKS.add(task)
+    task.add_done_callback(_BG_TC_TASKS.discard)
     return True
 
 async def orchestrate_fleet_precrawl_relay() -> Dict[str, Any]:
@@ -250,7 +274,7 @@ async def orchestrate_fleet_precrawl_relay() -> Dict[str, Any]:
     logger.info("==================================================================")
     t_start = time.time()
 
-    exclusions = initialize_fleet_exclusion_pool()
+    exclusions = await asyncio.to_thread(initialize_fleet_exclusion_pool)
     initial_exclusions_count = len(exclusions)
 
     sheet_domains: Dict[int, List[str]] = {}

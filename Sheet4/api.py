@@ -59,14 +59,33 @@ from common.daily_lifecycle import (
     snapshot_sheet_before_clear,
 )
 from common.sheet_registry import get_sheet_str
+from common.system_hygiene import (
+    build_rotating_file_handler,
+    run_periodic_hygiene,
+    terminate_process_group,
+)
 
 EXEC_STATE_FILE = os.path.join(BASE_DIR, ".execution_state.json")
 EXEC_TRACKER = ExecutionTracker(EXEC_STATE_FILE)
 BACKLOG_MANAGER = BacklogManager(os.path.join(BASE_DIR, ".scraped_backlog.json"))
 
-try:
-    LOCAL_CACHE = LocalSheetCache(CACHE_FILE)
-except Exception as _ce:
+# Lazy-loaded LocalSheetCache: avoids pinning ~400 MB RSS in uvicorn supervisor at startup.
+LOCAL_CACHE: Optional[LocalSheetCache] = None
+
+
+def _get_local_cache() -> Optional[LocalSheetCache]:
+    global LOCAL_CACHE
+    if LOCAL_CACHE is None:
+        try:
+            LOCAL_CACHE = LocalSheetCache(CACHE_FILE)
+        except Exception as _ce:
+            logger.warning(f"Lazy LocalSheetCache init failed: {_ce}")
+            LOCAL_CACHE = None
+    return LOCAL_CACHE
+
+
+def _release_local_cache() -> None:
+    global LOCAL_CACHE
     LOCAL_CACHE = None
 
 if not os.path.exists(api_log_path):
@@ -81,7 +100,7 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler(api_log_path, mode="a"),
+        build_rotating_file_handler(api_log_path),
         logging.StreamHandler()
     ]
 )
@@ -116,6 +135,7 @@ async def _daily_5am_ist_watchdog():
     last_cleared_date = None
     last_snapshot_date = None
     last_auto_start_attempt_ts = 0.0
+    last_hygiene_ts = time.monotonic()
     local_eligible_recs = []
     FLUSH_FILE = os.path.join(BASE_DIR, ".flush_requested")
     sheet_num = get_sheet_num_from_dir(BASE_DIR)
@@ -158,13 +178,7 @@ async def _daily_5am_ist_watchdog():
                         )
                         if active_pid:
                             try:
-                                os.kill(active_pid, signal.SIGTERM)
-                                await asyncio.sleep(1)
-                                try:
-                                    os.kill(active_pid, 0)
-                                    os.kill(active_pid, signal.SIGKILL)
-                                except OSError:
-                                    pass
+                                await asyncio.to_thread(terminate_process_group, active_pid, 3.0)
                             except Exception as e:
                                 logger.error(f"Error terminating PID {active_pid}: {e}")
 
@@ -201,7 +215,7 @@ async def _daily_5am_ist_watchdog():
                             sync_gc=sync_gc,
                             sheet_id=target_sheet_id,
                             sheet_name=target_sheet_name,
-                            local_cache=LOCAL_CACHE,
+                            local_cache=_get_local_cache(),
                             backlog_manager=BACKLOG_MANAGER,
                             snapshot_date=current_date_str,
                         )
@@ -250,14 +264,35 @@ async def _daily_5am_ist_watchdog():
                     except Exception as ce:
                         logger.error(f"Error during 12:00 AM sheet cleanup: {ce}")
 
-                # 3. Rotate daily cache once per day during the 12:00 AM window
-                if last_rotated_date != current_date_str and LOCAL_CACHE:
+                # 3. Rotate daily cache once per day during the 12:00 AM window & run full storage hygiene
+                if last_rotated_date != current_date_str:
                     try:
-                        archived = LOCAL_CACHE.rotate_daily_cache(ARCHIVE_CACHE_DIR, current_dt=now_ist)
+                        cache_obj = _get_local_cache()
+                        if cache_obj:
+                            archived = await asyncio.to_thread(
+                                cache_obj.rotate_daily_cache, ARCHIVE_CACHE_DIR, current_dt=now_ist
+                            )
+                            logger.info(f"📦 12:00 AM IST Daily Cache Rotation complete. Archived to {archived}, fresh cache active.")
+                        _release_local_cache()
+                        await asyncio.to_thread(
+                            run_periodic_hygiene,
+                            ROOT_DIR,
+                            60.0,
+                            30.0,
+                            True,
+                            7,
+                        )
                         last_rotated_date = current_date_str
-                        logger.info(f"📦 12:00 AM IST Daily Cache Rotation complete. Archived to {archived}, fresh cache active.")
-                    except Exception as re:
-                        logger.error(f"Error during daily cache rotation: {re}")
+                    except Exception as re_err:
+                        logger.error(f"Error during daily cache rotation/hygiene: {re_err}")
+
+            # Periodic hourly temp-artifact & orphan-browser hygiene
+            if (time.monotonic() - last_hygiene_ts) >= 3600.0:
+                last_hygiene_ts = time.monotonic()
+                try:
+                    await asyncio.to_thread(run_periodic_hygiene, ROOT_DIR, 60.0, 30.0, False, 7)
+                except Exception as he:
+                    logger.debug(f"Hourly hygiene check skipped: {he}")
 
             # 4. Autonomous Daily Guardian (Self-healing daily restart & rollover)
             saved_exec_state = EXEC_TRACKER.get_state()
@@ -380,6 +415,7 @@ async def _startup_precrawl_check() -> None:
 
 @app.on_event("startup")
 async def startup_event():
+    asyncio.create_task(asyncio.to_thread(run_periodic_hygiene, ROOT_DIR, 60.0, 30.0, False, 7))
     asyncio.create_task(_auto_migrate_ops_49col_on_startup())
     asyncio.create_task(_daily_5am_ist_watchdog())
     asyncio.create_task(_startup_precrawl_check())
@@ -455,10 +491,9 @@ def get_device_active_sheets() -> int:
                     adata = json.load(f)
                 pid = adata.get("pid")
                 if pid:
-                    try:
-                        os.kill(pid, 0)
+                    if is_pid_alive(int(pid)):
                         is_folder_active = True
-                    except OSError:
+                    else:
                         try: os.remove(act_file)
                         except Exception: pass
             except Exception:
@@ -518,7 +553,8 @@ async def run_pipeline_task(request: RunRequest):
                 *cmd,
                 stdout=out_f,
                 stderr=err_f,
-                cwd=BASE_DIR
+                cwd=BASE_DIR,
+                start_new_session=True,
             )
             state["active_pid"] = process.pid
             logger.info(f"Filter-V2 pipeline running with PID {process.pid}")
@@ -764,8 +800,8 @@ async def _cancel():
     if state["active_pid"]:
         if state.get("is_stopping"):
             try:
-                os.kill(state["active_pid"], signal.SIGKILL)
-                logger.info(f"Force killed PID {state['active_pid']}")
+                await asyncio.to_thread(terminate_process_group, state["active_pid"], 0.0)
+                logger.info(f"Force killed process group for PID {state['active_pid']}")
             except Exception as e:
                 logger.error(f"Failed to kill: {e}")
             state["status"] = "idle"
@@ -789,8 +825,16 @@ async def _cancel():
         except Exception: pass
 
         try:
-            os.kill(state["active_pid"], signal.SIGTERM)
-            logger.info(f"Sent SIGTERM to PID {state['active_pid']}")
+            pid_to_stop = state["active_pid"]
+            try:
+                pgid = os.getpgid(pid_to_stop)
+                if pgid != os.getpgid(0) and hasattr(os, "killpg"):
+                    os.killpg(pgid, signal.SIGTERM)
+                else:
+                    os.kill(pid_to_stop, signal.SIGTERM)
+            except Exception:
+                os.kill(pid_to_stop, signal.SIGTERM)
+            logger.info(f"Sent SIGTERM to process group for PID {pid_to_stop}")
         except Exception: pass
 
         return {"status": "stopping", "message": "Graceful stop requested."}
@@ -938,7 +982,7 @@ async def run_clear_and_fetch_task(sheet_id: str):
                 sheet_id,
                 target_sheet_name,
                 BASE_DIR,
-                LOCAL_CACHE,
+                _get_local_cache(),
             )
             if carried_over > 0:
                 count = (count or 0) + carried_over
@@ -1045,8 +1089,9 @@ async def deduplicate_fleet_route():
 @app.get("/fleet/cache/{domain}", dependencies=[Depends(verify_token)])
 async def get_fleet_cache(domain: str):
     clean_d = str(domain).strip().lower()
-    if LOCAL_CACHE:
-        rec = LOCAL_CACHE.get(clean_d)
+    cache_obj = _get_local_cache()
+    if cache_obj:
+        rec = cache_obj.get(clean_d)
         if rec:
             return {"status": "ok", "found": True, "domain": clean_d, "record": rec}
     return {"status": "ok", "found": False, "domain": clean_d, "record": None}
@@ -1171,7 +1216,7 @@ async def fleet_eligible_domains_route(date: Optional[str] = None):
         sync_gc=sync_gc,
         sheet_id=settings.CF_SHEET_ID,
         sheet_name=target_sheet_name,
-        local_cache=LOCAL_CACHE,
+        local_cache=_get_local_cache(),
         date_param=date,
     )
 

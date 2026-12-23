@@ -22,11 +22,13 @@ Also provides:
 """
 
 import asyncio
+import atexit
 import json
 import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 import unicodedata
 from datetime import datetime
@@ -37,6 +39,12 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 import aiohttp
 from bs4 import BeautifulSoup
 
+try:
+    import lxml  # noqa: F401
+    _BS4_PARSER = "lxml"
+except Exception:
+    _BS4_PARSER = "html.parser"
+
 logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -44,11 +52,131 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 SMCP_DB_PATH = BASE_DIR / "smcp_lookup.sqlite3"
 LOGO_PICKS_PATH = BASE_DIR / "logo_picks.json"
 RW_CACHE_PATH = BASE_DIR / "rw_cache.json"
+RW_CACHE_DB_PATH = BASE_DIR / "rw_cache.sqlite3"
 CE_CACHE_PATH = BASE_DIR / "ce_cache.json"
 DDGS_CANDIDATES_PATH = BASE_DIR / "ddgs_candidates.json"
 SERPER_CANDIDATES_PATH = BASE_DIR / "serper_candidates.json"
 TC_DB_PATH = BASE_DIR / "tc_content.db"
 TC_CACHE_JSON_PATH = BASE_DIR / "tc_content_cache.json"
+
+_SQLITE_TLS = threading.local()
+_SQLITE_OPEN_CONNS_LOCK = threading.Lock()
+_SQLITE_OPEN_CONNS: List[sqlite3.Connection] = []
+_SMCP_INDEX_CAPABILITY: Dict[Tuple[str, float], Tuple[bool, bool]] = {}
+_RW_DB_INITIALIZED_PATH: Optional[str] = None
+_RW_DB_LOCK = threading.Lock()
+
+
+def _close_all_sqlite_ro_conns() -> None:
+    with _SQLITE_OPEN_CONNS_LOCK:
+        for c in list(_SQLITE_OPEN_CONNS):
+            try:
+                c.close()
+            except Exception:
+                pass
+        _SQLITE_OPEN_CONNS.clear()
+
+
+atexit.register(_close_all_sqlite_ro_conns)
+
+
+def _get_ro_sqlite_conn(db_file: Path, row_factory: bool = True) -> Optional[sqlite3.Connection]:
+    """Thread-local read-only SQLite connection pool (avoids per-call open/close overhead)."""
+    if not db_file.exists():
+        return None
+    key = (str(db_file.resolve()), bool(row_factory))
+    cache = getattr(_SQLITE_TLS, "conns", None)
+    if cache is None:
+        cache = {}
+        _SQLITE_TLS.conns = cache
+    conn = cache.get(key)
+    if conn is not None:
+        return conn
+    try:
+        conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=5.0)
+        if row_factory:
+            conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA cache_size=-32000")
+        conn.execute("PRAGMA mmap_size=268435456")
+        cache[key] = conn
+        with _SQLITE_OPEN_CONNS_LOCK:
+            _SQLITE_OPEN_CONNS.append(conn)
+        return conn
+    except Exception:
+        return None
+
+
+def _get_smcp_index_flags(db_file: Path, conn: sqlite3.Connection) -> Tuple[bool, bool]:
+    """Checks (cached by db_path + mtime) whether idx_lookup_root_domain and idx_lookup_li_slug exist."""
+    try:
+        mtime = db_file.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    cap_key = (str(db_file.resolve()), mtime)
+    cached = _SMCP_INDEX_CAPABILITY.get(cap_key)
+    if cached is not None:
+        return cached
+    try:
+        cur = conn.cursor()
+        indexes = {row[1] for row in cur.execute("PRAGMA index_list(lookup)").fetchall()}
+        cols = {row[1] for row in cur.execute("PRAGMA table_info(lookup)").fetchall()}
+        has_rd = ("idx_lookup_root_domain" in indexes) and ("root_domain" in cols)
+        has_li = ("idx_lookup_li_slug" in indexes) and ("linkedin_slug" in cols)
+        flags = (has_rd, has_li)
+    except Exception:
+        flags = (False, False)
+    _SMCP_INDEX_CAPABILITY[cap_key] = flags
+    return flags
+
+
+def _ensure_rw_cache_db() -> Path:
+    """Initializes rw_cache.sqlite3 in WAL mode and seeds once from legacy rw_cache.json if present."""
+    global _RW_DB_INITIALIZED_PATH
+    db_path = Path(RW_CACHE_DB_PATH)
+    resolved = str(db_path)
+    if _RW_DB_INITIALIZED_PATH == resolved and db_path.exists():
+        return db_path
+    with _RW_DB_LOCK:
+        if _RW_DB_INITIALIZED_PATH == resolved and db_path.exists():
+            return db_path
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS rw_cache ("
+                "li_key TEXT PRIMARY KEY, "
+                "raw_url TEXT, "
+                "payload_json TEXT NOT NULL, "
+                "updated_at REAL NOT NULL)"
+            )
+            cur = conn.cursor()
+            cnt = cur.execute("SELECT COUNT(*) FROM rw_cache").fetchone()[0]
+            legacy_file = Path(RW_CACHE_PATH)
+            if cnt == 0 and legacy_file.exists():
+                raw = _load_json_cache(legacy_file)
+                if isinstance(raw, dict) and raw:
+                    now_ts = time.time()
+                    rows = []
+                    for li_url, payload in raw.items():
+                        if not isinstance(payload, dict):
+                            continue
+                        li_k = _norm_linkedin_key(li_url)
+                        if li_k:
+                            rows.append((li_k, str(li_url), json.dumps(payload, ensure_ascii=False), now_ts))
+                    if rows:
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO rw_cache(li_key, raw_url, payload_json, updated_at) VALUES (?, ?, ?, ?)",
+                            rows,
+                        )
+            conn.commit()
+        finally:
+            conn.close()
+        _RW_DB_INITIALIZED_PATH = resolved
+    return db_path
 
 SMCP_API_URL = "https://platform.tracxn.com/api/4.0/socialmediainternal"
 from common.sheet_registry import get_sheet_id, get_sheet_str
@@ -265,6 +393,7 @@ def _get_logo_picks() -> Dict[str, str]:
                     idx[dom] = url
 
     _LOGO_PICKS_BY_DOMAIN = idx
+    _JSON_CACHE.pop(str(Path(LOGO_PICKS_PATH)), None)
     return idx
 
 
@@ -273,46 +402,64 @@ def _get_rw_cache_by_linkedin() -> Dict[str, Dict[str, Any]]:
     if _RW_CACHE_BY_LINKEDIN is not None:
         return _RW_CACHE_BY_LINKEDIN
 
-    raw = _load_json_cache(Path(RW_CACHE_PATH))
     idx: Dict[str, Dict[str, Any]] = {}
-    if isinstance(raw, dict):
-        for li_url, payload in raw.items():
-            if not isinstance(payload, dict):
-                continue
-            li_k = _norm_linkedin_key(li_url)
-            if li_k:
-                idx[li_k] = payload
+    try:
+        db_path = _ensure_rw_cache_db()
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        try:
+            for li_k, payload_json in conn.execute("SELECT li_key, payload_json FROM rw_cache"):
+                try:
+                    payload = json.loads(payload_json)
+                    if isinstance(payload, dict) and li_k:
+                        idx[str(li_k)] = payload
+                except Exception:
+                    continue
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.debug(f"Falling back to rw_cache.json read: {e}")
+        raw = _load_json_cache(Path(RW_CACHE_PATH))
+        if isinstance(raw, dict):
+            for li_url, payload in raw.items():
+                if not isinstance(payload, dict):
+                    continue
+                li_k = _norm_linkedin_key(li_url)
+                if li_k:
+                    idx[li_k] = payload
     _RW_CACHE_BY_LINKEDIN = idx
+    _JSON_CACHE.pop(str(Path(RW_CACHE_PATH)), None)
     return idx
 
 
 async def _save_rw_cache_entry(linkedin_url: str, entry: Dict[str, Any]) -> None:
-    """Persist a closed Railway scrape result into `rw_cache.json` and in-memory index."""
+    """Persist a closed Railway scrape result into SQLite WAL (`rw_cache.sqlite3`) and in-memory index (O(1))."""
     li_k = _norm_linkedin_key(linkedin_url)
     if not li_k or not isinstance(entry, dict):
         return
     idx = _get_rw_cache_by_linkedin()
     idx[li_k] = entry
 
-    rw_file = Path(RW_CACHE_PATH)
-    cache_key = str(rw_file)
-    _, _, cache_lock = _get_railway_locks()
-    async with cache_lock:
-        raw = _load_json_cache(rw_file)
-        if not isinstance(raw, dict):
-            raw = {}
-        store_key = str(linkedin_url or "").strip() or f"https://www.{li_k}"
-        raw[store_key] = entry
-        _JSON_CACHE[cache_key] = raw
-        try:
-            def _write_rw_sync():
-                rw_file.parent.mkdir(parents=True, exist_ok=True)
-                tmp_file = rw_file.with_name(f".{rw_file.name}.tmp.{os.getpid()}")
-                tmp_file.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
-                os.replace(tmp_file, rw_file)
-            await asyncio.to_thread(_write_rw_sync)
-        except Exception as e:
-            logger.debug(f"Failed saving rw_cache.json entry for {linkedin_url}: {e}")
+    store_key = str(linkedin_url or "").strip() or f"https://www.{li_k}"
+    payload_txt = json.dumps(entry, ensure_ascii=False)
+
+    def _upsert_rw_sqlite() -> None:
+        db_path = _ensure_rw_cache_db()
+        with _RW_DB_LOCK:
+            conn = sqlite3.connect(str(db_path), timeout=5.0)
+            try:
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute(
+                    "INSERT OR REPLACE INTO rw_cache(li_key, raw_url, payload_json, updated_at) VALUES (?, ?, ?, ?)",
+                    (li_k, store_key, payload_txt, time.time()),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    try:
+        await asyncio.to_thread(_upsert_rw_sqlite)
+    except Exception as e:
+        logger.debug(f"Failed saving rw_cache.sqlite3 entry for {linkedin_url}: {e}")
 
 
 def _extract_rw_fields(domain: str, rec: Dict[str, Any]) -> Tuple[Optional[bool], Dict[str, str]]:
@@ -360,6 +507,8 @@ def _get_candidate_linkedin_map() -> Dict[str, str]:
                 if dom and li and "linkedin.com" in li.lower() and dom not in idx:
                     idx[dom] = li
     _CANDIDATE_LI_BY_DOMAIN = idx
+    for path_cand in (Path(SERPER_CANDIDATES_PATH), Path(DDGS_CANDIDATES_PATH)):
+        _JSON_CACHE.pop(str(path_cand), None)
     return idx
 
 
@@ -404,16 +553,15 @@ def _parse_smcp_row(row: sqlite3.Row) -> Tuple[str, str, Dict[str, str]]:
 
 
 def _lookup_smcp_sqlite(domain: str, db_path: Optional[Path] = None) -> Dict[str, str]:
-    """Query `smcp_lookup.sqlite3` by domain/website with strict root-domain verification."""
+    """Query `smcp_lookup.sqlite3` via fast PK / indexed `root_domain` seek (never runs unindexed LIKE full scans)."""
     db_file = Path(db_path) if db_path else Path(SMCP_DB_PATH)
-    if not db_file.exists():
-        return {}
     dom = _norm_domain(domain)
-    if not dom:
+    if not dom or not db_file.exists():
+        return {}
+    conn = _get_ro_sqlite_conn(db_file, row_factory=True)
+    if conn is None:
         return {}
     try:
-        conn = sqlite3.connect(str(db_file), timeout=5.0)
-        conn.row_factory = sqlite3.Row
         cur = conn.cursor()
         matched_fields: Dict[str, str] = {}
         for cand in (dom, f"www.{dom}"):
@@ -425,13 +573,14 @@ def _lookup_smcp_sqlite(domain: str, db_path: Optional[Path] = None) -> Dict[str
                     matched_fields = fields
                     break
         if not matched_fields:
-            cur.execute("SELECT * FROM lookup WHERE website LIKE ? LIMIT 10", (f"%{dom}%",))
-            for row in cur.fetchall():
-                r_dom, r_site, fields = _parse_smcp_row(row)
-                if _domains_root_match(dom, r_site or r_dom):
-                    matched_fields = fields
-                    break
-        conn.close()
+            has_rd_idx, _ = _get_smcp_index_flags(db_file, conn)
+            if has_rd_idx:
+                cur.execute("SELECT * FROM lookup WHERE root_domain = ? LIMIT 10", (dom,))
+                for row in cur.fetchall():
+                    r_dom, r_site, fields = _parse_smcp_row(row)
+                    if _domains_root_match(dom, r_site or r_dom):
+                        matched_fields = fields
+                        break
         return matched_fields
     except Exception as e:
         logger.debug(f"SQLite smcp_lookup query failed for {domain}: {e}")
@@ -444,9 +593,8 @@ def _lookup_smcp_by_linkedin(
     db_path: Optional[Path] = None,
 ) -> Tuple[Optional[bool], Dict[str, str]]:
     """
-    Look up a LinkedIn company URL in `smcp_lookup.sqlite3` and validate root domain match.
-    Returns `(True, fields)` if root domain matches, `(False, {})` if SQLite assigns it to
-    another domain, or `(None, {})` if absent.
+    Look up a LinkedIn company URL in `smcp_lookup.sqlite3` via indexed `linkedin_slug` seek.
+    Never executes an unindexed LIKE '%...%' full-table scan across 4.53M rows.
     """
     li_k = _norm_linkedin_key(linkedin_url)
     db_file = Path(db_path) if db_path else Path(SMCP_DB_PATH)
@@ -455,13 +603,16 @@ def _lookup_smcp_by_linkedin(
     slug = li_k.split("/")[-1]
     if not slug:
         return None, {}
+    conn = _get_ro_sqlite_conn(db_file, row_factory=True)
+    if conn is None:
+        return None, {}
     try:
-        conn = sqlite3.connect(str(db_file), timeout=5.0)
-        conn.row_factory = sqlite3.Row
+        _, has_li_idx = _get_smcp_index_flags(db_file, conn)
+        if not has_li_idx:
+            return None, {}
         cur = conn.cursor()
-        cur.execute("SELECT * FROM lookup WHERE lower(linkedin_url) LIKE ? LIMIT 20", (f"%{slug}%",))
+        cur.execute("SELECT * FROM lookup WHERE linkedin_slug = ? LIMIT 20", (slug.lower(),))
         rows = cur.fetchall()
-        conn.close()
         for row in rows:
             r_dom, r_site, fields = _parse_smcp_row(row)
             if _norm_linkedin_key(fields.get("linkedin", "")) != li_k:
@@ -476,16 +627,16 @@ def _lookup_smcp_by_linkedin(
 
 
 def _lookup_tc_content_db(domain: str, db_path: Optional[Path] = None) -> Tuple[str, str]:
-    """Return `(raw_html, markdown)` from `tc_content.db` (or `tc_content_cache.json`)."""
+    """Return `(raw_html, markdown)` from `tc_content.db` (pooled RO conn) or `tc_content_cache.json`."""
     global _TC_JSON_CACHE
     dom = _norm_domain(domain)
     if not dom:
         return "", ""
 
     db_file = Path(db_path) if db_path else Path(TC_DB_PATH)
-    if db_file.exists():
+    conn = _get_ro_sqlite_conn(db_file, row_factory=False)
+    if conn is not None:
         try:
-            conn = sqlite3.connect(str(db_file), timeout=5.0)
             cur = conn.cursor()
             for cand in (dom, f"www.{dom}"):
                 cur.execute(
@@ -494,15 +645,15 @@ def _lookup_tc_content_db(domain: str, db_path: Optional[Path] = None) -> Tuple[
                 )
                 row = cur.fetchone()
                 if row:
-                    conn.close()
                     return str(row[0] or ""), str(row[1] or "")
-            conn.close()
         except Exception as e:
             logger.debug(f"tc_content.db lookup failed for {domain}: {e}")
 
     if _TC_JSON_CACHE is None:
-        raw = _load_json_cache(Path(TC_CACHE_JSON_PATH))
+        tc_path = Path(TC_CACHE_JSON_PATH)
+        raw = _load_json_cache(tc_path)
         _TC_JSON_CACHE = raw if isinstance(raw, dict) else {}
+        _JSON_CACHE.pop(str(tc_path), None)
     rec = _TC_JSON_CACHE.get(dom) or _TC_JSON_CACHE.get(f"www.{dom}")
     if isinstance(rec, dict):
         return str(rec.get("html") or ""), str(rec.get("md") or "")
@@ -978,7 +1129,7 @@ def extract_html_contacts_and_meta(raw_html: str = "", cleaned_text: str = "", d
     visible_text_parts: List[str] = []
     if raw_html and raw_html.strip():
         try:
-            soup = BeautifulSoup(raw_html, "html.parser")
+            soup = BeautifulSoup(raw_html, _BS4_PARSER)
 
             # 1. JSON-LD Organization / LocalBusiness schema
             for ld in soup.find_all("script", attrs={"type": re.compile(r"ld\+json", re.I)}):
@@ -1375,7 +1526,7 @@ def _extract_about_contact_urls(raw_html: str, domain: str, limit: int = 3) -> L
     scored: List[Tuple[int, str]] = []
     seen = set()
     try:
-        soup = BeautifulSoup(raw_html, "html.parser")
+        soup = BeautifulSoup(raw_html, _BS4_PARSER)
         for a_tag in soup.find_all("a", href=True):
             href = str(a_tag.get("href") or "").strip()
             if not href or href.startswith(("mailto:", "tel:", "javascript:", "#")):
@@ -1418,8 +1569,8 @@ async def _fetch_about_contact_subpages(
     }
 
     def _parse_subpage(sub_html: str) -> Tuple[Dict[str, str], str]:
+        sp = BeautifulSoup(sub_html, _BS4_PARSER)
         meta = extract_html_contacts_and_meta(raw_html=sub_html, domain=domain)
-        sp = BeautifulSoup(sub_html, "html.parser")
         for tag in sp(["script", "style", "noscript"]):
             tag.decompose()
         txt = re.sub(r"\s+", " ", sp.get_text(" ", strip=True)).strip()
@@ -1630,7 +1781,9 @@ class CptRailwayBatchCoordinator:
             else os.getenv("RAILWAY_WAIT_TIMEOUT_SEC", "140.0")
         )
         self._ws = None
-        self._rows_by_li: Dict[str, Tuple[int, Dict[str, Any], str]] = {}
+        from collections import OrderedDict
+        self._rows_by_li: "OrderedDict[str, Tuple[int, Dict[str, Any], str]]" = OrderedDict()
+        self._rows_by_li_max = 50000
         self._known_li_keys: set = set()
         self._pending_append: Dict[str, Tuple[str, str]] = {}
         self._waiters: Dict[str, List[asyncio.Event]] = {}
@@ -1677,6 +1830,9 @@ class CptRailwayBatchCoordinator:
                             reopen_reqs.append({"range": f"{col_l}{r_idx}:{col_l}{r_idx}", "values": [[""]]})
                         continue
                 self._rows_by_li[li_k] = (r_idx, parsed, li_raw)
+                self._rows_by_li.move_to_end(li_k)
+                while len(self._rows_by_li) > self._rows_by_li_max:
+                    self._rows_by_li.popitem(last=False)
                 self._pending_append.pop(li_k, None)
                 for ev in self._waiters.get(li_k, []):
                     ev.set()
@@ -1691,6 +1847,10 @@ class CptRailwayBatchCoordinator:
             self._last_refresh = time.monotonic()
         except Exception as e:
             self._ws = None
+            try:
+                _RAILWAY_WS_CACHE.pop(id(asyncio.get_running_loop()), None)
+            except RuntimeError:
+                pass
             logger.debug(f"CptRailwayBatchCoordinator refresh error: {e}")
 
     async def _flush_pending_once(self) -> None:
@@ -1724,6 +1884,10 @@ class CptRailwayBatchCoordinator:
             self._last_flush = time.monotonic()
         except Exception as e:
             self._ws = None
+            try:
+                _RAILWAY_WS_CACHE.pop(id(asyncio.get_running_loop()), None)
+            except RuntimeError:
+                pass
             for li_k, dom, li_raw in to_write:
                 self._pending_append.setdefault(li_k, (dom, li_raw))
             logger.debug(f"CptRailwayBatchCoordinator batch append_rows error: {e}")
@@ -1860,7 +2024,9 @@ class CptRailwayApiBatcher:
         )
         self.batch_window_sec = max(0.01, float(batch_window_sec))
         self.max_batch_size = max(1, int(max_batch_size))
-        self._mem_cache: Dict[str, Dict[str, Any]] = {}
+        from collections import OrderedDict
+        self._mem_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._mem_cache_max = 50000
         self._pending: Dict[str, Tuple[str, str, asyncio.Future]] = {}
         self._lock: Optional[asyncio.Lock] = None
         self._flush_task: Optional[asyncio.Task] = None
@@ -1895,7 +2061,8 @@ class CptRailwayApiBatcher:
         try:
             sess = self._session
             own_sess = False
-            if sess is None:
+            if sess is None or getattr(sess, "closed", False):
+                self._session = None
                 sess = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
                 own_sess = True
             try:
@@ -1913,26 +2080,29 @@ class CptRailwayApiBatcher:
                     await sess.close()
         except Exception as e:
             logger.debug(f"CptRailwayApiBatcher batch POST error: {e}")
-
-        for li_k, dom, li_raw, fut in batch:
-            entry = results_map.get(li_k)
-            if isinstance(entry, dict) and entry.get("status") == "done":
-                fields = entry.get("fields") or {}
-                cache_entry = {
-                    "ticket": "closed",
-                    "name": fields.get("name", ""),
-                    "website": fields.get("website", ""),
-                    "fy": fields.get("founded_year", ""),
-                    "location": fields.get("headquarters", ""),
-                    "countryCode": fields.get("country_code", ""),
-                    "logo": fields.get("logo", ""),
-                }
-                self._mem_cache[li_k] = cache_entry
-                if not fut.done():
-                    fut.set_result(cache_entry)
-            else:
-                if not fut.done():
-                    fut.set_result(None)
+        finally:
+            for li_k, dom, li_raw, fut in batch:
+                entry = results_map.get(li_k)
+                if isinstance(entry, dict) and entry.get("status") == "done":
+                    fields = entry.get("fields") or {}
+                    cache_entry = {
+                        "ticket": "closed",
+                        "name": fields.get("name", ""),
+                        "website": fields.get("website", ""),
+                        "fy": fields.get("founded_year", ""),
+                        "location": fields.get("headquarters", ""),
+                        "countryCode": fields.get("country_code", ""),
+                        "logo": fields.get("logo", ""),
+                    }
+                    self._mem_cache[li_k] = cache_entry
+                    self._mem_cache.move_to_end(li_k)
+                    while len(self._mem_cache) > self._mem_cache_max:
+                        self._mem_cache.popitem(last=False)
+                    if not fut.done():
+                        fut.set_result(cache_entry)
+                else:
+                    if not fut.done():
+                        fut.set_result(None)
 
     async def validate_and_enrich(
         self, session: Optional[aiohttp.ClientSession], domain: str, linkedin_url: str
@@ -1945,11 +2115,12 @@ class CptRailwayApiBatcher:
 
         cached = self._mem_cache.get(li_k)
         if isinstance(cached, dict):
+            self._mem_cache.move_to_end(li_k)
             matched, rw_fields = _extract_rw_fields(dom, cached)
             return ("MATCH", rw_fields) if matched else ("MISMATCH", {})
 
         async with self._get_lock():
-            if session is not None:
+            if session is not None and not getattr(session, "closed", False):
                 self._session = session
             existing = self._pending.get(li_k)
             if existing is not None:
@@ -1965,7 +2136,10 @@ class CptRailwayApiBatcher:
                 elif self._flush_task is None or self._flush_task.done():
                     self._flush_task = asyncio.create_task(self._flush_batch(self.batch_window_sec))
 
-        entry = await asyncio.shield(fut)
+        try:
+            entry = await asyncio.wait_for(asyncio.shield(fut), timeout=35.0)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            return "SKIPPED", {}
         if isinstance(entry, dict):
             matched, rw_fields = _extract_rw_fields(dom, entry)
             return ("MATCH", rw_fields) if matched else ("MISMATCH", {})
@@ -1980,6 +2154,10 @@ class CptRailwayApiBatcher:
             except asyncio.CancelledError:
                 pass
             self._flush_task = None
+        for _, _, fut in list(self._pending.values()):
+            if not fut.done():
+                fut.set_result(None)
+        self._pending.clear()
 
 
 _CPT_RAILWAY_API_BATCHERS: Dict[Tuple[int, str], CptRailwayApiBatcher] = {}
@@ -2023,8 +2201,8 @@ async def _validate_and_enrich_linkedin_via_railway(
         if matched is False:
             return "MISMATCH", {}
 
-    # 2. Local SQLite (`smcp_lookup.sqlite3`) keyed by LinkedIn URL
-    sql_matched, sql_fields = _lookup_smcp_by_linkedin(li_raw, dom)
+    # 2. Local SQLite (`smcp_lookup.sqlite3`) keyed by LinkedIn URL (offloaded to thread)
+    sql_matched, sql_fields = await asyncio.to_thread(_lookup_smcp_by_linkedin, li_raw, dom)
     if sql_matched is True:
         return "MATCH", sql_fields
 
@@ -2212,8 +2390,9 @@ async def extract_company_data_points(
                 if result.get(k) and result.get(k) != before_vals.get(k):
                     field_sources[k] = "linkedin"
 
-    # 1. Local SQLite (`smcp_lookup.sqlite3`)
-    _merge_external(_lookup_smcp_sqlite(dom), source_label="downloaded_data")
+    # 1. Local SQLite (`smcp_lookup.sqlite3`, offloaded to thread)
+    smcp_local = await asyncio.to_thread(_lookup_smcp_sqlite, dom)
+    _merge_external(smcp_local, source_label="downloaded_data")
 
     # 2. `logo_picks.json` (domain-indexed)
     if not result["logo"]:
@@ -2248,7 +2427,7 @@ async def extract_company_data_points(
     effective_html = str(raw_html or "")[:MAX_CDP_HTML_CHARS]
     effective_text = str(cleaned_text or "")
     if not effective_html:
-        db_html, db_md = _lookup_tc_content_db(dom)
+        db_html, db_md = await asyncio.to_thread(_lookup_tc_content_db, dom)
         effective_html = str(db_html or "")[:MAX_CDP_HTML_CHARS]
         if not effective_text and db_md:
             effective_text = db_md
@@ -2301,7 +2480,7 @@ async def extract_company_data_points(
     if not llm_input and effective_html:
         def _strip_html_txt(h: str) -> str:
             try:
-                return BeautifulSoup(h[:120_000], "html.parser").get_text(" ", strip=True)[:6000]
+                return BeautifulSoup(h[:120_000], _BS4_PARSER).get_text(" ", strip=True)[:6000]
             except Exception:
                 return ""
         llm_input = await asyncio.to_thread(_strip_html_txt, effective_html)
@@ -2335,9 +2514,19 @@ async def extract_company_data_points(
         result["phone"] = normalize_phone_e164(result["phone"], domain=dom, address=result["address"])
 
     # 9. Single Combined Extract + Strict QA Verification Gate (50% fewer CDP NIM calls)
+    # Skip redundant NIM QA when all 4 core fields are already SMCP/LinkedIn-verified & formatted cleanly
+    _trusted_sources = {"smcp", "linkedin", "railway", "rw_cache"}
+    _all_core_verified = bool(
+        result.get("company_name")
+        and result.get("fy")
+        and result.get("logo")
+        and result.get("address")
+        and not _needs_address_prompt_formatting(result["address"])
+        and all(field_sources.get(f, "") in _trusted_sources for f in ("company_name", "fy", "logo", "address"))
+    )
     has_scraped_context = bool((llm_input and len(llm_input.strip()) >= 50) or (html_excerpt_for_llm and len(html_excerpt_for_llm.strip()) >= 50))
     nim_qa_ran = False
-    if session is not None and has_scraped_context:
+    if session is not None and has_scraped_context and not _all_core_verified:
         nim_qa_ran = True
         _before_qa = {k: result.get(k, "") for k in result}
         result = await _verify_and_correct_cdp_with_nim(
@@ -2635,12 +2824,40 @@ async def _ensure_not_public(
     session: aiohttp.ClientSession,
     domain: str,
     domain_profile_id: str,
+    *,
+    stage: str = "",
+    stage_fetched: bool = False,
 ) -> bool:
     """
     Safety guard from console_write_api.py: if Tracxn stage is 'Public' and
     PUBLIC_REMOVAL_TOKEN is configured, flip isPublic=False before updating profile.
+    Reuses `stage` when already fetched by `_fetch_existing_record_detail` (avoids duplicate /domains POST).
     """
     pub_tok = os.getenv("PUBLIC_REMOVAL_TOKEN", "").strip()
+    if stage_fetched:
+        if stage != "Public":
+            return True
+        if not pub_tok:
+            logger.warning(f"Domain {domain} is stage Public and PUBLIC_REMOVAL_TOKEN is unset; skipping PUT.")
+            return False
+        try:
+            async with session.put(
+                WRITE_EP,
+                json={"id": domain_profile_id, "isPublic": {"value": False}},
+                headers={
+                    "accessToken": pub_tok,
+                    "Content-Type": "application/json",
+                    "cache-control": "no-cache",
+                    "X-Request-Source": _XREQ_SRC,
+                },
+                timeout=aiohttp.ClientTimeout(total=20),
+                ssl=False,
+            ) as put_r:
+                return put_r.status == 200 or "Successfully updated" in (await put_r.text())
+        except Exception as e:
+            logger.debug(f"Public stage removal failed for {domain}: {e}")
+            return False
+
     read_tokens = _get_tracxn_write_tokens(pub_tok)
     if not read_tokens:
         return True
@@ -2839,8 +3056,9 @@ async def _upload_logo_to_tracxn_s3(
     try:
         async with session.get(logo_url, timeout=aiohttp.ClientTimeout(total=12), ssl=False) as img_resp:
             if img_resp.status != 200:
+                await img_resp.read()
                 return ""
-            img_bytes = await img_resp.read()
+            img_bytes = await img_resp.content.read(5 * 1024 * 1024)
             ctype = (img_resp.headers.get("Content-Type") or "image/png").split(";")[0].strip().lower()
     except Exception:
         return ""
@@ -2986,6 +3204,8 @@ async def _fetch_existing_record_detail(
             return {
                 "tags": clean,
                 "status": str(rec.get("status") or "").strip().upper(),
+                "stage": str(rec.get("stage") or "").strip(),
+                "stage_fetched": True,
                 "has_sd": has_sd,
                 "has_ld": has_ld,
                 "is_virtual_domain": is_vd,
@@ -3035,6 +3255,7 @@ async def execute_cpt_write_api(
     publish_eligible: bool = False,
     hashtags: Optional[List[str]] = None,
     dry_run: bool = False,
+    tracxn_token: str = "",
 ) -> Dict[str, Any]:
     """
     Write Company Data Points (AB..AI) to Tracxn `PUT /data/entities/2.0/domain-profile`
@@ -3044,10 +3265,10 @@ async def execute_cpt_write_api(
     """
     if not domain or not domain_profile_id:
         return {"ok": False, "status": "MISSING_ID"}
-    if not dry_run and os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() != "true":
+    if not dry_run and not tracxn_token and os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() != "true":
         return {"ok": False, "status": "DISABLED"}
 
-    tokens = _get_tracxn_write_tokens()
+    tokens = _get_tracxn_write_tokens(tracxn_token)
     if not tokens and not dry_run:
         return {"ok": False, "status": "MISSING_TOKEN"}
     token = tokens[0] if tokens else ""
@@ -3059,6 +3280,7 @@ async def execute_cpt_write_api(
     # Ensure unformatted IE/manual address and phone are run through NIM prompt + E.164 normalizer before Tracxn lookup/write
     need_addr_fmt = bool(addr_val and _needs_address_prompt_formatting(addr_val))
     need_phone_fmt = bool(raw_phone and (re.search(r"[a-zA-Z]", raw_phone) or not normalize_phone_e164(raw_phone, domain=dom_norm, address=addr_val)))
+    already_formatted_addr = False
     if not dry_run and session is not None and (need_addr_fmt or need_phone_fmt):
         fmt_addr, fmt_phone = await format_ie_address_and_phone(
             session,
@@ -3066,8 +3288,10 @@ async def execute_cpt_write_api(
             address=addr_val if need_addr_fmt else "",
             phone=raw_phone if need_phone_fmt else "",
         )
-        if need_addr_fmt and fmt_addr:
-            addr_val = fmt_addr
+        if need_addr_fmt:
+            already_formatted_addr = True
+            if fmt_addr:
+                addr_val = fmt_addr
         if need_phone_fmt and fmt_phone:
             raw_phone = fmt_phone
 
@@ -3097,6 +3321,8 @@ async def execute_cpt_write_api(
     has_sd = False
     has_ld = False
     is_virtual_domain = False
+    detail_stage = ""
+    stage_fetched = False
     if not dry_run and session is not None and token:
         existing_tags, current_status = await _fetch_existing_record_meta(
             session, domain, token=token, domain_profile_id=domain_profile_id
@@ -3105,6 +3331,8 @@ async def execute_cpt_write_api(
         has_sd = bool(detail.get("has_sd"))
         has_ld = bool(detail.get("has_ld"))
         is_virtual_domain = bool(detail.get("is_virtual_domain"))
+        detail_stage = str(detail.get("stage") or "").strip()
+        stage_fetched = bool(detail.get("stage_fetched"))
         working_tok = str(detail.get("working_token") or "").strip()
         if working_tok:
             token = working_tok
@@ -3126,9 +3354,9 @@ async def execute_cpt_write_api(
         hm["domain"] = {"value": dom_norm}
     sd_val = str(cdp_data.get("sd") or "").strip()
     ld_val = str(cdp_data.get("ld") or "").strip()
-    if sd_val:
+    if sd_val and not has_sd:
         hm["shortDescription"] = {"value": sd_val}
-    if ld_val:
+    if ld_val and not has_ld:
         hm["description"] = {"value": ld_val}
 
     if existing_tags is not None:
@@ -3152,7 +3380,7 @@ async def execute_cpt_write_api(
 
     if session is not None and not dry_run and addr_val and token:
         loc_id = await _resolve_location_id(session, addr_val, token)
-        if not loc_id:
+        if not loc_id and not already_formatted_addr:
             fmt_addr, _ = await format_ie_address_and_phone(session, domain=dom_norm, address=addr_val)
             if fmt_addr and fmt_addr != addr_val:
                 addr_val = fmt_addr
@@ -3169,7 +3397,9 @@ async def execute_cpt_write_api(
     if session is None:
         return {"ok": False, "status": "NO_SESSION"}
 
-    can_write = await _ensure_not_public(session, domain, domain_profile_id)
+    can_write = await _ensure_not_public(
+        session, domain, domain_profile_id, stage=detail_stage, stage_fetched=stage_fetched
+    )
     if not can_write:
         return {"ok": False, "status": "BLOCKED_PUBLIC"}
 

@@ -9,6 +9,8 @@ from publishing-sr into Discovery Engine while using Main Fleet Gemini models.
 import logging
 import os
 import re
+import threading
+import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger("SRIntegration")
@@ -481,9 +483,14 @@ def parse_consolidated_prompts(
     return result
 
 
+_CONSOLIDATED_PROMPTS_LOCK = threading.Lock()
+_CONSOLIDATED_PROMPTS_FAIL_TS: float = 0.0
+_CONSOLIDATED_PROMPTS_FAIL_TTL: float = 60.0
+
+
 def load_consolidated_prompts(gc: Any = None, sheet_id: Optional[str] = None) -> Dict[str, Any]:
-    """Loads and caches Discovery & SR prompts from the consolidated prompt repository."""
-    global _CACHED_CONSOLIDATED_PROMPTS, _CACHED_SD_LD_PROMPT
+    """Loads and caches Discovery & SR prompts from the consolidated prompt repository (with cold-start lock & 60s negative TTL)."""
+    global _CACHED_CONSOLIDATED_PROMPTS, _CACHED_SD_LD_PROMPT, _CONSOLIDATED_PROMPTS_FAIL_TS
     if _CACHED_CONSOLIDATED_PROMPTS is not None:
         return _CACHED_CONSOLIDATED_PROMPTS
 
@@ -491,18 +498,25 @@ def load_consolidated_prompts(gc: Any = None, sheet_id: Optional[str] = None) ->
     if gc is None or not sid:
         return {"discovery": {"summarization": "", "industry_prediction": "", "if_validation": "", "feed_by_industry": {}}, "sr": {}}
 
-    try:
-        sh = gc.open_by_key(sid)
-        disc_rows = sh.worksheet("Discovery - Prompts").get_all_values()
-        sr_rows = sh.worksheet("SR - Prompts").get_all_values()
-        parsed = parse_consolidated_prompts(disc_rows, sr_rows)
-        _CACHED_CONSOLIDATED_PROMPTS = parsed
-        if parsed["sr"].get("sd_ld"):
-            _CACHED_SD_LD_PROMPT = parsed["sr"]["sd_ld"]
-        return parsed
-    except Exception as e:
-        logger.warning(f"Could not load consolidated prompts from {sid}: {e}")
-        return {"discovery": {"summarization": "", "industry_prediction": "", "if_validation": "", "feed_by_industry": {}}, "sr": {}}
+    with _CONSOLIDATED_PROMPTS_LOCK:
+        if _CACHED_CONSOLIDATED_PROMPTS is not None:
+            return _CACHED_CONSOLIDATED_PROMPTS
+        if _CONSOLIDATED_PROMPTS_FAIL_TS > 0 and (time.monotonic() - _CONSOLIDATED_PROMPTS_FAIL_TS) < _CONSOLIDATED_PROMPTS_FAIL_TTL:
+            return {"discovery": {"summarization": "", "industry_prediction": "", "if_validation": "", "feed_by_industry": {}}, "sr": {}}
+        try:
+            sh = gc.open_by_key(sid)
+            disc_rows = sh.worksheet("Discovery - Prompts").get_all_values()
+            sr_rows = sh.worksheet("SR - Prompts").get_all_values()
+            parsed = parse_consolidated_prompts(disc_rows, sr_rows)
+            _CACHED_CONSOLIDATED_PROMPTS = parsed
+            _CONSOLIDATED_PROMPTS_FAIL_TS = 0.0
+            if parsed["sr"].get("sd_ld"):
+                _CACHED_SD_LD_PROMPT = parsed["sr"]["sd_ld"]
+            return parsed
+        except Exception as e:
+            _CONSOLIDATED_PROMPTS_FAIL_TS = time.monotonic()
+            logger.warning(f"Could not load consolidated prompts from {sid}: {e}")
+            return {"discovery": {"summarization": "", "industry_prediction": "", "if_validation": "", "feed_by_industry": {}}, "sr": {}}
 
 
 def load_sr_sd_ld_prompt(gc: Any = None, prompts_sheet_id: Optional[str] = None) -> str:
@@ -669,6 +683,7 @@ async def sync_sr_profile_descriptions_async(
         close_sess = True
     try:
         async with active_sess.put(url, json=payload, headers=headers, ssl=False) as resp:
+            await resp.read()
             if resp.status == 200:
                 return True
             logger.warning(f"SR profile update returned HTTP {resp.status} for {domain_profile_id}")

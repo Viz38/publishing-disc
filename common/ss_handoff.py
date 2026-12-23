@@ -69,6 +69,8 @@ _SCOPES = [
 ]
 
 _HANDOFF_LOCK = asyncio.Lock()
+_IN_FLIGHT_DOMAINS: set = set()
+_AGC_MGR_CACHE: Dict[str, gspread_asyncio.AsyncioGspreadClientManager] = {}
 _TICKET_META_CACHE: Dict[str, Any] = {
     "ts": 0.0,
     "by_ticket": {},
@@ -123,13 +125,18 @@ def _normalize_curation_type(raw_val: Any) -> str:
 
 
 def _build_agc_for_env(env_var: str) -> Optional[gspread_asyncio.AsyncioGspreadClientManager]:
+    cached = _AGC_MGR_CACHE.get(env_var)
+    if cached is not None:
+        return cached
     raw = os.getenv(env_var, "").strip()
     if not raw:
         return None
     try:
         info = json.loads(raw)
         creds = Credentials.from_service_account_info(info, scopes=_SCOPES)
-        return gspread_asyncio.AsyncioGspreadClientManager(lambda c=creds: c)
+        mgr = gspread_asyncio.AsyncioGspreadClientManager(lambda c=creds: c)
+        _AGC_MGR_CACHE[env_var] = mgr
+        return mgr
     except Exception as exc:
         logger.debug(f"SS Handoff: failed loading {env_var}: {exc}")
         return None
@@ -653,8 +660,11 @@ async def push_published_domains_to_ss(
 
     import time as _time
 
+    loop_id = id(asyncio.get_running_loop())
+    reserved_norms: List[str] = []
+
+    # Phase 1 (short lock): resolve cached worksheet & filter/reserve pending domains
     async with _HANDOFF_LOCK:
-        loop_id = id(asyncio.get_running_loop())
         cache_entry = _SS_WS_CACHE.get(loop_id)
         now_m = _time.monotonic()
         if (
@@ -687,14 +697,21 @@ async def push_published_domains_to_ss(
                     "existing_domains": existing_domains,
                 }
 
-        pending = [
-            rec for rec in clean_recs
-            if _norm_domain(rec.get("domain", "")) not in existing_domains
-            and _clean(rec.get("domain", "")).lower() not in existing_domains
-        ]
-        if not pending:
-            return 0
+        pending = []
+        for rec in clean_recs:
+            dn = _norm_domain(rec.get("domain", ""))
+            dl = _clean(rec.get("domain", "")).lower()
+            if dn in existing_domains or dl in existing_domains or dn in _IN_FLIGHT_DOMAINS:
+                continue
+            _IN_FLIGHT_DOMAINS.add(dn)
+            reserved_norms.append(dn)
+            pending.append(rec)
 
+    if not pending:
+        return 0
+
+    # Phase 2 (UNLOCKED): perform Tracxn curation/tdpId lookups & retry sleeps concurrently
+    try:
         close_session = False
         if session is None:
             session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False))
@@ -757,8 +774,16 @@ async def push_published_domains_to_ss(
                     rec_with_meta["sf"] = api_sf
             rows_to_append.append(build_ss_handoff_row(rec_with_meta, {}, ctype, shared_ts))
 
-        if rows_to_append:
-            # Final uniqueness guard before append (also catches any domain added by another host mid-call)
+        if not rows_to_append:
+            return 0
+
+        # Phase 3 (short lock): deduplicate and append rows cleanly to the worksheet
+        async with _HANDOFF_LOCK:
+            cache_entry = _SS_WS_CACHE.get(loop_id)
+            if agc is None and cache_entry is not None and cache_entry.get("ws") is not None:
+                ws = cache_entry["ws"]
+                existing_domains = cache_entry["existing_domains"]
+
             final_rows: List[List[str]] = []
             seen_final: set = set()
             for r_app in rows_to_append:
@@ -782,4 +807,6 @@ async def push_published_domains_to_ss(
                     existing_domains.add(_norm_domain(d_raw))
             logger.info(f"📤 SS Handoff: Appended {len(final_rows)} unique published domain(s) to '{getattr(ws, 'title', SS_HANDOFF_TAB_NAME)}'.")
             return len(final_rows)
-        return 0
+    finally:
+        for dn in reserved_norms:
+            _IN_FLIGHT_DOMAINS.discard(dn)

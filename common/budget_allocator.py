@@ -10,11 +10,17 @@ and legacy 2-header-row `Production Budget Allocation` / `Test Fleet` layouts.
 
 import logging
 import os
+import threading
+import time
 from typing import Dict, List, Optional, Tuple
 
 from common.sheet_registry import get_main_sheet_ids, get_sheet_id, get_sheet_int, get_sheet_str
 
 logger = logging.getLogger(__name__)
+
+_PAYLOAD_ROWS_LOCK = threading.Lock()
+_PAYLOAD_ROWS_CACHE: Dict[Tuple[str, str, int], Tuple[float, List[List[str]], str]] = {}
+_PAYLOAD_ROWS_TTL_SEC = 60.0
 
 
 def get_master_budget_sheet_id() -> str:
@@ -112,6 +118,13 @@ def load_payload_rows_for_sheet(
     if not master_sid:
         logger.error(f"[{sheet_name}] PAYLOAD_BUDGET_SHEET_ID is not configured in .env.")
         return [], "Missing PAYLOAD_BUDGET_SHEET_ID in .env"
+
+    cache_key = (master_sid, target_ws_name, resolved_num)
+    now_m = time.monotonic()
+    with _PAYLOAD_ROWS_LOCK:
+        cached = _PAYLOAD_ROWS_CACHE.get(cache_key)
+        if cached is not None and (now_m - cached[0]) < _PAYLOAD_ROWS_TTL_SEC:
+            return [list(r) for r in cached[1]], cached[2]
 
     try:
         logger.info(
@@ -250,10 +263,13 @@ def load_payload_rows_for_sheet(
                 platform_link,
             ])
 
+        source_label = f"Env Master ({master_sid}) -> '{target_ws_name}' (Sheet {resolved_num})"
+        with _PAYLOAD_ROWS_LOCK:
+            _PAYLOAD_ROWS_CACHE[cache_key] = (time.monotonic(), [list(r) for r in transformed_rows], source_label)
         logger.info(
             f"[{sheet_name}] Loaded {len(transformed_rows) - 2} master payloads for {fleet_label} Sheet {resolved_num}."
         )
-        return transformed_rows, f"Env Master ({master_sid}) -> '{target_ws_name}' (Sheet {resolved_num})"
+        return transformed_rows, source_label
     except Exception as e:
         logger.error(f"[{sheet_name}] Failed loading master payloads from {master_sid}: {e}")
         return [], f"Failed to load master payloads ({e})"

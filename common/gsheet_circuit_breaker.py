@@ -77,26 +77,78 @@ def check_sheet_responsiveness(sheet_id: str, sheet_name: Optional[str] = None) 
         from common.pipeline_engine import get_service_account_credentials
         import googleapiclient.discovery
         creds = get_service_account_credentials(["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"])
-        service = googleapiclient.discovery.build("sheets", "v4", credentials=creds, cache_discovery=False)
-        res = service.spreadsheets().values().get(
-            spreadsheetId=sheet_id,
-            range=f"{target_tab}!A1:B2"
-        ).execute()
+        with googleapiclient.discovery.build("sheets", "v4", credentials=creds, cache_discovery=False) as service:
+            service.spreadsheets().values().get(
+                spreadsheetId=sheet_id,
+                range=f"{target_tab}!A1:B2"
+            ).execute()
         return True
     except Exception as e:
         logging.warning(f"[GSheetCircuitBreaker] Probe failed for sheet {sheet_id} [{target_tab}]: {e}")
         return False
 
-def flush_pending_backlog_to_sheet(sheet_dir: str, sheet_id: str, sheet_name: Optional[str] = None) -> int:
+def _restore_staging_to_sync_file(staging_file: str, sync_file: str, lock: Optional[threading.Lock] = None) -> None:
+    """Safely merges unflushed staging rows back into sync_file on failure without losing concurrent writes."""
+    def _do_restore():
+        if not os.path.exists(staging_file):
+            return
+        try:
+            if not os.path.exists(sync_file) or os.path.getsize(sync_file) == 0:
+                os.replace(staging_file, sync_file)
+                return
+            with open(staging_file, "r", encoding="utf-8", errors="ignore") as src, open(
+                sync_file, "a", encoding="utf-8", newline=""
+            ) as dst:
+                reader = csv.reader(src)
+                next(reader, None)  # skip header
+                writer = csv.writer(dst)
+                for row in reader:
+                    if row:
+                        writer.writerow(row)
+            try:
+                os.remove(staging_file)
+            except OSError:
+                pass
+        except Exception as re_err:
+            logging.warning(f"[GSheetCircuitBreaker] Could not restore staging file {staging_file}: {re_err}")
+
+    if lock is not None:
+        with lock:
+            _do_restore()
+    else:
+        _do_restore()
+
+
+def flush_pending_backlog_to_sheet(
+    sheet_dir: str,
+    sheet_id: str,
+    sheet_name: Optional[str] = None,
+    lock: Optional[threading.Lock] = None,
+) -> int:
     """
-    Flushes pending rows from pending_gsheet_sync.csv to the Google Sheet,
-    safely masking Col AD, and rotating pending_gsheet_sync.csv to .bak.
+    Atomically stages pending_gsheet_sync.csv (under optional lock) before flushing to Google Sheets,
+    masking Col AD, and rotating the staged file to .bak. Re-raises on flush failure after restoring
+    unsent rows so callers do not falsely clear .csv_only_mode.
     """
     target_tab = sheet_name or get_sheet_str("CF_EXTRACTING_SHEET_NAME")
     if not sheet_dir or not sheet_id:
         return 0
     sync_file = os.path.join(sheet_dir, "pending_gsheet_sync.csv")
-    if not os.path.exists(sync_file) or os.path.getsize(sync_file) == 0:
+    staging_file = f"{sync_file}.flushing_{os.getpid()}_{int(time.time() * 1000)}"
+
+    def _stage() -> bool:
+        if not os.path.exists(sync_file) or os.path.getsize(sync_file) == 0:
+            return False
+        os.replace(sync_file, staging_file)
+        return True
+
+    if lock is not None:
+        with lock:
+            staged = _stage()
+    else:
+        staged = _stage()
+
+    if not staged:
         return 0
 
     try:
@@ -104,10 +156,9 @@ def flush_pending_backlog_to_sheet(sheet_dir: str, sheet_id: str, sheet_name: Op
         from openpyxl.utils import get_column_letter as col_to_letter
         import googleapiclient.discovery
         creds = get_service_account_credentials(["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"])
-        service = googleapiclient.discovery.build("sheets", "v4", credentials=creds, cache_discovery=False)
 
         batch_updates = []
-        with open(sync_file, "r", encoding="utf-8", errors="ignore") as f:
+        with open(staging_file, "r", encoding="utf-8", errors="ignore") as f:
             reader = csv.reader(f)
             header = next(reader, None)
             for r in reader:
@@ -132,24 +183,26 @@ def flush_pending_backlog_to_sheet(sheet_dir: str, sheet_id: str, sheet_name: Op
                     continue
 
         if batch_updates:
-            # Chunk into batches of 500
-            for i in range(0, len(batch_updates), 500):
-                sub_batch = batch_updates[i:i+500]
-                service.spreadsheets().values().batchUpdate(
-                    spreadsheetId=sheet_id,
-                    body={"valueInputOption": "RAW", "data": sub_batch}
-                ).execute()
+            with googleapiclient.discovery.build("sheets", "v4", credentials=creds, cache_discovery=False) as service:
+                # Chunk into batches of 500
+                for i in range(0, len(batch_updates), 500):
+                    sub_batch = batch_updates[i:i+500]
+                    service.spreadsheets().values().batchUpdate(
+                        spreadsheetId=sheet_id,
+                        body={"valueInputOption": "RAW", "data": sub_batch}
+                    ).execute()
 
         bak_file = f"{sync_file}.bak_{int(time.time())}"
         try:
-            os.replace(sync_file, bak_file)
+            os.replace(staging_file, bak_file)
         except OSError:
             pass
         logging.info(f"✅ Successfully flushed {len(batch_updates)} pending updates to {sheet_id} and rotated backlog to {bak_file}")
         return len(batch_updates)
     except Exception as e:
         logging.error(f"Failed to flush pending backlog to sheet {sheet_id}: {e}")
-        return 0
+        _restore_staging_to_sync_file(staging_file, sync_file, lock=lock)
+        raise
 
 class GSheetCircuitBreaker:
     """
@@ -290,7 +343,9 @@ class GSheetCircuitBreaker:
         logging.info(f"🎉 [GSheetCircuitBreaker] Sheet {self.name} is responsive again! Flushing pending backlog...")
         if flush_fn is None:
             if self.sheet_dir and self.sheet_id:
-                flush_fn = lambda: flush_pending_backlog_to_sheet(self.sheet_dir, self.sheet_id, self.sheet_name)
+                flush_fn = lambda: flush_pending_backlog_to_sheet(
+                    self.sheet_dir, self.sheet_id, self.sheet_name, lock=self._lock
+                )
             else:
                 flush_fn = lambda: 0
 
@@ -303,17 +358,11 @@ class GSheetCircuitBreaker:
             logging.warning(f"Error during backlog flush for {self.name}: {fe}")
             return False
 
-    def _recovery_worker(self) -> None:
+    def _recovery_worker(self, stop_ev: threading.Event) -> None:
         logging.info(f"🚀 [Recovery Watcher] Started for {self.name} (probe interval: {self.recovery_interval}s).")
-        while not self._stop_recovery.is_set():
-            # Wait for recovery_interval in small slices so stop_recovery is prompt
-            wait_slice = 5
-            elapsed = 0
-            while elapsed < self.recovery_interval and not self._stop_recovery.is_set():
-                time.sleep(wait_slice)
-                elapsed += wait_slice
-
-            if self._stop_recovery.is_set():
+        while not stop_ev.is_set():
+            # Per-generation Event.wait avoids 5s polling loops and stop/restart races
+            if stop_ev.wait(timeout=self.recovery_interval):
                 break
 
             try:
@@ -326,18 +375,21 @@ class GSheetCircuitBreaker:
 
     def start_recovery_watcher(self) -> None:
         with self._lock:
-            if self._recovery_thread and self._recovery_thread.is_alive():
+            if self._recovery_thread and self._recovery_thread.is_alive() and not self._stop_recovery.is_set():
                 return
-            self._stop_recovery.clear()
+            stop_ev = threading.Event()
+            self._stop_recovery = stop_ev
             self._recovery_thread = threading.Thread(
                 target=self._recovery_worker,
+                args=(stop_ev,),
                 name=f"RecoveryWatcher-{self.name}",
                 daemon=True
             )
             self._recovery_thread.start()
 
     def stop_recovery_watcher(self) -> None:
-        self._stop_recovery.set()
+        with self._lock:
+            self._stop_recovery.set()
 
     def record_pending_sync(
         self,
