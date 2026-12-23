@@ -1,6 +1,19 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-23] Wire `manual_field_stats` (`Pending` & `No Data Found`), Label-Aware `Main - MIS`, Extended Longlist `1W`/`1M`, & FWD Roster `Assigned`/`Completed` Fix
+Files changed:
+- `common/mis_snapshot_api.py` (added `COL_CURATION_SHEET`/`COL_CDP_SHEET` parsing and additive `manual_field_stats` section in `compute_fwd_mis_snapshot()` computing per-field `pending`, `no_data_found`, and `feed_validation.completed` across all curation & CDP fields)
+- `Temp_Test/mis_email_clasp/mis_template_layout.js` (aligned default label naming to `'Manual Assigned - No Data Found'`)
+- `Temp_Test/mis_email_clasp/mis_template_writers.js` (replaced hardcoded `0`s in `_buildMainValuesMap_()` with `manualFields` for §2 & §3 `Pending` / `No Data Found` / `Manual Assigned - Completed`; switched `writeMainMis_()` data-only mode (`!initFmt`) to section + parent-context + label matching so user row moves like `FWD` R42 `Irrelevant` or renamed labels never shift values; added `_aggregateExtendedWindow_()` computing `1W`/`1M` rolling averages for §5 `Stuck Domains`, §3 `Source: *`, §6 `Type A2`/`Type E`, and §2/§3 `manualFields` from Longlist `Extended JSON`)
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (added `MAIN_MIS_LONGLIST_HEADERS` with trailing `'Extended JSON'` column and safe column auto-expansion in `safeUpsertLonglistRows_()`; added per-field `fieldPending` / `fieldNoData` tracking in `readManualRosterMetrics_()`; added cols `O:P` positional + lower-bound fallback in `readSingleRosterHistory_()` fixing `0 (0.0%)` `Assigned`/`Completed` on `FWD - Manual Assignments MIS`)
+- `Temp_Test/test_mis_template_telemetry.py`, `Temp_Test/test_mis_template_redesign.cjs` (added unit tests for `manual_field_stats`, label-aware `writeMainMis_()`, and `Extended JSON` `1W`/`1M` rollups)
+Reason:
+Populate `Manual Assigned - Pending` and `Manual Assigned - No Data Found` on `Main - MIS`, prevent row-order drift on daily syncs when users reorder rows, populate `1W`/`1M` averages for extended §2–§6 metrics, and fix missing `Assigned`/`Completed` counts on `FWD - Manual Assignments MIS`.
+Related tests:
+- `pytest -v Temp_Test/test_mis_template_telemetry.py ...` (`54/54 passed`)
+- `node Temp_Test/test_mis_template_redesign.cjs && node Temp_Test/test_mis_integrity_v2.cjs` (`16/16 passed`)
+
 ## [2026-12-23] Sync Operations Dashboard KPI Merges, 24-Col Widths, and `H:I` + `P:W` Column Groups
 Files changed:
 - `status_dashboard.gs` (pushed live to Apps Script `11P99Kmn-Eg1m4dylSR924ekGcY0OMWcsVYiJrDo48ThEAZD4ynBsaqex`: updated Top 6 KPI card merges to `A:B, C:D, E:F, G:J, K:M, N:X` so all cards remain visible when column groups are collapsed; updated `colWidths` to all 24 columns `A..X` matching template `18tfg_I...`; added idempotent collapsed column grouping for `H:I` and `P:W` with stale legacy group cleanup; extended Table 1 `#,##0` formatting to `H:I` and `M:X`; deferred `sheet.clear()` until after API polling & sheet audits finish to prevent blank-tab flicker during 15-min refreshes)
