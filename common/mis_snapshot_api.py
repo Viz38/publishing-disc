@@ -73,7 +73,7 @@ _MON_MAP = {
     "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
 }
 
-# Exact 73 canonical keys matching redesigned Central MIS contract
+# Exact 75 canonical keys matching redesigned Central MIS contract (origin/Operations d486ee0)
 MIS_METRIC_KEYS: Tuple[str, ...] = (
     "fetched", "rejected", "not_working", "unable_to_scrape", "parked",
     "irrelevant", "not_publishable", "redirecting", "accepted",
@@ -98,6 +98,8 @@ MIS_METRIC_KEYS: Tuple[str, ...] = (
     "waterfall_scraped",
     "gemini_api_calls",
     "feed_yes_insufficient_cdp",
+    "low_content",
+    "cdp_sent_forward",
 )
 
 _SKIP_CDP = {"", "-", "NOT FOUND", "MISMATCH", "NO_DATA", "PARKED_LLM", "N/A", "NONE", "NULL"}
@@ -273,6 +275,8 @@ def extract_or_row_date_iso(row: Sequence[Any]) -> str:
 def _normalize_or_record(
     row: Sequence[Any],
     feed_curation_map: Optional[Dict[str, str]] = None,
+    cache_rec: Optional[Dict[str, Any]] = None,
+    ss_bm_sf_done_domains: Optional[set] = None,
 ) -> Optional[Dict[str, Any]]:
     domain = _s(row, IDX_DOMAIN).lower()
     if not domain or domain in ("domain", "url"):
@@ -313,11 +317,76 @@ def _normalize_or_record(
     manual_work = _s(row, IDX_MANUAL_WORK)
     payload = _s(row, IDX_SOURCE) or "OR Console"
 
-    is_published = pub_st in ("PUBLISHED", "ALREADY_PUBLISHED")
+    has_sd_ld = bool(sd and sd.upper() not in ("NO_DATA", "NO_CONTENT"))
+    has_if = bool(
+        (if_num or if_name)
+        and if_num not in ("22", "23")
+        and "IRRELEVANT" not in if_num
+        and "ESCALATED" not in if_num
+        and "IRRELEVANT" not in if_name.upper()
+        and "ESCALATED" not in if_name.upper()
+    )
+    has_feed = bool(feed_num or feed_name)
+
+    # Detect scraped content length (< 400 chars -> low_content) from Type, error text, or optional cache_rec
+    raw_len = 0
+    for txt in (type_col, err_reason):
+        m_chars = re.search(r"(\d[\d,]*)\s*chars?\b", txt, re.IGNORECASE)
+        if m_chars:
+            raw_len = max(raw_len, int(m_chars.group(1).replace(",", "")))
+        m_succ = re.search(r"SUCCESS:\s*(\d+)", txt, re.IGNORECASE)
+        if m_succ:
+            raw_len = max(raw_len, int(m_succ.group(1)))
+    cache_sum_st = ""
+    if isinstance(cache_rec, dict):
+        cache_sum_st = str(cache_rec.get("summary_status") or "").strip().upper()
+        c_raw = str(cache_rec.get("scrappingBeautySoup") or "").strip()
+        if c_raw and c_raw != "['Website is not working.']":
+            raw_len = max(raw_len, len(c_raw))
+
+    is_vdtrxn = domain.endswith(".vdtrxn")
+    vd_bm_sf_done = bool(is_vdtrxn and ss_bm_sf_done_domains and domain in ss_bm_sf_done_domains)
+    if is_vdtrxn:
+        # Exception: .vdtrxn domains start in PUBLISHED state on Tracxn, so treat as NOT published
+        # (and never excluded as ALREADY_PUBLISHED) until BM/SF is added on the SS Handoff sheet.
+        is_already_published = False
+        is_published = bool(pub_st == "PUBLISHED" and vd_bm_sf_done)
+    else:
+        is_already_published = pub_st == "ALREADY_PUBLISHED"
+        is_published = pub_st == "PUBLISHED"
     is_rejected_pub_st = pub_st in ("REJECTED", "ALREADY PUBLISHED (SINGLE DOT)")
     combined_err = f"{status_col} {type_col} {err_code} {err_reason}".lower()
+    is_irrelevant = bool(if_num == "22" or "IRRELEVANT" in if_num or "irrelevant" in if_name.lower())
+    is_not_publishable = bool(
+        (not is_published)
+        and (not is_already_published)
+        and (not is_irrelevant)
+        and (
+            is_rejected_pub_st
+            or feed_verif.startswith("no")
+            or if_num == "23"
+            or "ESCALATED" in if_num
+            or "ESCALATED" in feed_num.upper()
+        )
+    )
+    is_low_content = bool(
+        (not has_sd_ld)
+        and (not has_if)
+        and (not has_feed)
+        and (
+            (0 < raw_len < 400)
+            or (cache_sum_st in ("NO_CONTENT", "FAILED_NO_CONTENT") and status_col in ("DONE", "SUCCESS"))
+            or (sd.upper() == "NO_CONTENT")
+            or ("low content" in combined_err)
+            or ("< 400" in combined_err)
+        )
+    )
+
+    # Section 1 (Overall Processing) bucket: strictly Ingestion/Scraping stage
     if is_published:
         bucket = "accepted"
+    elif is_already_published:
+        bucket = "already_published"
     elif "redirect" in combined_err:
         bucket = "redirecting"
     elif "parked" in combined_err:
@@ -329,37 +398,37 @@ def _normalize_or_record(
         or status_col in ("FAILED", "FAILED_SCRAPE")
     ):
         bucket = "unable_to_scrape"
-    elif if_num == "22" or "IRRELEVANT" in if_num or "irrelevant" in if_name.lower():
-        bucket = "irrelevant"
-    elif is_rejected_pub_st or feed_verif.startswith("no") or if_num == "23" or "ESCALATED" in if_num:
-        bucket = "not_publishable"
-    elif status_col not in ("DONE", "SUCCESS") and not sd and not comp_name:
+    elif is_low_content:
+        bucket = "low_content"
+    elif status_col not in ("DONE", "SUCCESS") and not has_sd_ld and not comp_name and not is_irrelevant and not is_not_publishable:
         bucket = "pending"
     else:
         bucket = "accepted"
 
-    has_sd_ld = bool(sd and sd.upper() != "NO_DATA")
-    has_if = bool(
-        (if_num or if_name)
-        and if_num not in ("22", "23")
-        and "IRRELEVANT" not in if_num
-        and "ESCALATED" not in if_num
-        and "IRRELEVANT" not in if_name.upper()
-        and "ESCALATED" not in if_name.upper()
-    )
-    has_feed = bool(feed_num or feed_name)
     is_sent_to_manual = bool(manual_work and manual_work.lower() not in ("done", "no", "-"))
     is_manual_done = bool(manual_work and manual_work.lower() == "done")
-    is_tc_term = bucket in (
-        "not_working", "unable_to_scrape", "parked", "redirecting", "irrelevant", "not_publishable"
-    )
-    is_completed = bool(
-        is_published
-        or is_rejected_pub_st
+    is_scraping_rejected = bucket in ("not_working", "unable_to_scrape", "low_content", "parked", "redirecting")
+    is_curation_rejected = bool((not is_scraping_rejected) and (is_irrelevant or is_not_publishable))
+    has_scraped = bool(status_col in ("DONE", "SUCCESS") or raw_len >= 50)
+    has_post_scrape_attempt = bool(
+        has_sd_ld
+        or if_num
+        or if_name
+        or has_feed
+        or feed_verif
+        or (cache_sum_st and cache_sum_st not in ("", "PENDING"))
+        or comp_name
+        or is_published
         or is_sent_to_manual
         or is_manual_done
-        or is_tc_term
-        or (cf_st in _DONE_MOVES and (pf_st in _DONE_MOVES or cf_st != "DONE"))
+        or cf_st in _DONE_MOVES
+    )
+    # Option A: Total Domains Processed = Scraping Rejections + Scraped with NIM/post-scraping attempt
+    # Guarantees 0 <= Rejected <= Processed <= Picked and 0 <= Published <= Processed <= Picked
+    is_completed = bool(
+        is_scraping_rejected
+        or is_published
+        or (has_scraped and has_post_scrape_attempt)
     )
 
     from common.cdp_rules import has_min_publish_cdp
@@ -403,6 +472,10 @@ def _normalize_or_record(
         "has_min_cdp": has_min_cdp,
         "feed_name": feed_name,
         "is_published": is_published,
+        "is_already_published": is_already_published,
+        "is_irrelevant": is_irrelevant,
+        "is_not_publishable": is_not_publishable,
+        "is_curation_rejected": is_curation_rejected,
         "is_sent_to_manual": is_sent_to_manual,
         "is_manual_done": is_manual_done,
         "is_completed": is_completed,
@@ -418,6 +491,8 @@ def _progress_score(rec: Dict[str, Any]) -> int:
     sc = 0
     if rec["is_published"]:
         sc += 1000
+    if rec.get("is_already_published"):
+        sc += 950
     if rec["pf_done"]:
         sc += 200
     if rec["cf_done"]:
@@ -484,6 +559,8 @@ def compute_or_mis_snapshot(
     cdp_source_stats_override: Optional[Dict[str, Dict[str, int]]] = None,
     feed_curation_map: Optional[Dict[str, str]] = None,
     specific_prompts_set: Optional[set] = None,
+    cache_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    ss_bm_sf_done_domains: Optional[set] = None,
 ) -> Dict[str, Any]:
     """Compute canonical v1 MIS snapshot strictly filtered to `rowDate == snapshot_date`."""
     iso_date, dmy_date = normalize_snapshot_date(snapshot_date)
@@ -509,7 +586,13 @@ def compute_or_mis_snapshot(
         if row_date_iso != iso_date:
             continue
         filtered_raw_cnt += 1
-        rec = _normalize_or_record(row, feed_curation_map=feed_curation_map)
+        c_rec = cache_map.get(dom_raw) if isinstance(cache_map, dict) else None
+        rec = _normalize_or_record(
+            row,
+            feed_curation_map=feed_curation_map,
+            cache_rec=c_rec,
+            ss_bm_sf_done_domains=ss_bm_sf_done_domains,
+        )
         if not rec:
             continue
         prev = by_domain.get(rec["domain"])
@@ -524,7 +607,7 @@ def compute_or_mis_snapshot(
         if name not in payload_stats:
             payload_stats[name] = {
                 "processed": 0, "rejected": 0,
-                "not_working": 0, "unable_to_scrape": 0, "parked": 0,
+                "not_working": 0, "unable_to_scrape": 0, "low_content": 0, "parked": 0,
                 "irrelevant": 0, "not_publishable": 0, "redirecting": 0,
                 "stuck": 0, "sd_ld_not_pred": 0, "ind_not_pred": 0,
                 "feed_not_pred": 0, "feed_failed_validation": 0,
@@ -548,9 +631,9 @@ def compute_or_mis_snapshot(
         "total": 0, "type_a1": 0, "type_a2": 0, "type_b1": 0, "type_c": 0, "type_e": 0, "others": 0,
     }
     feed_stats_map: Dict[str, Dict[str, Any]] = {}
+    # Section 1 (Overall Processing) scraping-stage rejection buckets ONLY
     reject_buckets = (
-        "not_working", "unable_to_scrape", "parked",
-        "irrelevant", "not_publishable", "redirecting",
+        "not_working", "unable_to_scrape", "low_content", "parked", "redirecting",
     )
 
     _pstat("Total")
@@ -560,6 +643,11 @@ def compute_or_mis_snapshot(
     proc_tat_cnt = 0
 
     for r in by_domain.values():
+        b = r["bucket"]
+        # ALREADY_PUBLISHED domains are rejected before scraping -> excluded from Picked, Processed, Accepted & Published
+        if b == "already_published":
+            continue
+
         m["fetched"] += 1
         m["tc_pages_scraped"] += r["tc_pages_ok"]
         m["waterfall_scraped"] += r["wf_hit"]
@@ -575,13 +663,6 @@ def compute_or_mis_snapshot(
             pkeys.append(r["payload"])
         ps_list = [_pstat(k) for k in dict.fromkeys(pkeys)]
 
-        if r["feed_verif"].startswith("yes") and r["has_if"] and r["has_feed"]:
-            m["feed_accepted"] += 1
-            if (not r["is_published"]) and (not r.get("has_min_cdp", False)):
-                m["feed_yes_insufficient_cdp"] += 1
-        elif r["feed_verif"].startswith("no") and r["has_if"] and r["has_feed"]:
-            m["feed_rejected"] += 1
-
         if r["has_feed"] and r.get("feed_name"):
             fname = r["feed_name"]
             fent = feed_stats_map.get(fname)
@@ -596,18 +677,23 @@ def compute_or_mis_snapshot(
                 }
                 feed_stats_map[fname] = fent
             fent["predicted"] += 1
-            if r["feed_verif"].startswith("yes"):
+            if b == "accepted" and r["feed_verif"].startswith("yes"):
                 fent["accepted"] += 1
             elif r["feed_verif"].startswith("no"):
                 fent["rejected"] += 1
 
-        b = r["bucket"]
         is_rejected = b in reject_buckets
+        is_curation_rej = bool(r.get("is_curation_rejected"))
         for ps in ps_list:
             ps["processed"] += 1
-            if is_rejected:
+            if is_rejected or is_curation_rej:
                 ps["rejected"] += 1
-                ps[b] += 1
+                if is_rejected and b in ps:
+                    ps[b] += 1
+                elif r.get("is_irrelevant"):
+                    ps["irrelevant"] += 1
+                elif r.get("is_not_publishable"):
+                    ps["not_publishable"] += 1
                 if r["feed_verif"].startswith("no"):
                     ps["feed_failed_validation"] += 1
             elif r["is_published"]:
@@ -646,7 +732,15 @@ def compute_or_mis_snapshot(
         if b != "accepted":
             continue
 
+        # Informational curation-stage rejection counters (NOT included in Section 1 Rejected)
+        if r.get("is_irrelevant"):
+            m["irrelevant"] += 1
+        elif r.get("is_not_publishable"):
+            m["not_publishable"] += 1
+
         m["accepted"] += 1
+        if r.get("has_min_cdp"):
+            m["cdp_sent_forward"] += 1
         if r["has_sd_ld"]:
             m["sd_ld_gen"] += 1
         else:
@@ -659,6 +753,12 @@ def compute_or_mis_snapshot(
 
         if r["has_feed"]:
             m["feed_pred"] += 1
+            if r["feed_verif"].startswith("yes") and r["has_if"]:
+                m["feed_accepted"] += 1
+                if (not r["is_published"]) and (not r.get("has_min_cdp", False)):
+                    m["feed_yes_insufficient_cdp"] += 1
+            elif r["feed_verif"].startswith("no") and r["has_if"]:
+                m["feed_rejected"] += 1
             if r["curation_type"] in ("A1", "A2"):
                 m["feed_type_a"] += 1
             elif r["curation_type"] in ("B", "B1"):
@@ -780,29 +880,30 @@ def compute_or_mis_snapshot(
             if r["has_phone"]:
                 auto_dp[8] += 1
         else:
-            if r["is_sent_to_manual"]:
-                m["sent_to_manual"] += 1
-            else:
-                m["not_published"] += 1
-            # Mutually exclusive 4x3 Stuck Domains matrix
-            if not r["has_sd_ld"]:
-                st_key = "sd_ld_fail"
-            elif not r["has_if"]:
-                st_key = "industry_fail"
-            elif not r["has_feed"]:
-                st_key = "feed_fail"
-            else:
-                st_key = "cdp_fail"
-            any_dp = hn or hf or hh or hl or r["has_li"] or r["has_other_sm"] or r["has_email"] or r["has_phone"]
-            if not any_dp:
-                cdp_def = "no_data"
-            elif not hn:
-                cdp_def = "no_company_name"
-            else:
-                cdp_def = "single_or_optional"
-            stuck_stats["total"] += 1
-            stuck_stats[st_key]["total"] += 1
-            stuck_stats[st_key][cdp_def] += 1
+            if not is_curation_rej:
+                if r["is_sent_to_manual"]:
+                    m["sent_to_manual"] += 1
+                else:
+                    m["not_published"] += 1
+                # Mutually exclusive 4x3 Stuck Domains matrix (excludes curation-stage irrelevant/not_publishable)
+                if not r["has_sd_ld"]:
+                    st_key = "sd_ld_fail"
+                elif not r["has_if"]:
+                    st_key = "industry_fail"
+                elif not r["has_feed"]:
+                    st_key = "feed_fail"
+                else:
+                    st_key = "cdp_fail"
+                any_dp = hn or hf or hh or hl or r["has_li"] or r["has_other_sm"] or r["has_email"] or r["has_phone"]
+                if not any_dp:
+                    cdp_def = "no_data"
+                elif not hn:
+                    cdp_def = "no_company_name"
+                else:
+                    cdp_def = "single_or_optional"
+                stuck_stats["total"] += 1
+                stuck_stats[st_key]["total"] += 1
+                stuck_stats[st_key][cdp_def] += 1
 
     # Strict invariant enforcement from the same deduplicated snapshot
     m["processed"] = min(max(m["processed"], m["total_published"]), m["fetched"])
@@ -1064,6 +1165,33 @@ def _load_or_ie_metrics_sync(
     return ie_rows, ie_assigned, ie_completed
 
 
+def _load_ss_bm_sf_done_domains_sync(clients: Sequence[Any]) -> set:
+    """Return normalized domains whose SS Handoff row has Col S == 'Done' or 'Manual' + valid 24-hex BM ID."""
+    ss_sheet_id = os.getenv("SS_HANDOFF_SHEET_ID", "").strip()
+    if not ss_sheet_id or not clients:
+        return set()
+    try:
+        from common.ie_router import _is_ss_row_bm_sf_complete
+        from common.ss_handoff import _norm_domain
+
+        ss_gid = int(os.getenv("SS_HANDOFF_GID", "549848274") or 549848274)
+        ss_tab = os.getenv("SS_HANDOFF_TAB_NAME", "OR").strip() or "OR"
+        ss_book = _open_book_sync(clients, ss_sheet_id)
+        try:
+            ss_ws = ss_book.get_worksheet_by_id(ss_gid)
+        except Exception:
+            ss_ws = ss_book.worksheet(ss_tab)
+        ss_rows = ss_ws.get_all_values()
+        return {
+            _norm_domain(r[4])
+            for r in ss_rows[1:]
+            if len(r) > 4 and str(r[4]).strip() and _is_ss_row_bm_sf_complete(r)
+        }
+    except Exception as exc:
+        logger.warning(f"MIS Snapshot: Could not load SS BM/SF completed domains: {exc}")
+        return set()
+
+
 def build_and_save_or_mis_snapshot_live(
     base_dir: str,
     date_str: Optional[str] = None,
@@ -1098,6 +1226,7 @@ def build_and_save_or_mis_snapshot_live(
         logger.warning(f"MIS Snapshot: Could not flush CDP source tracker: {fl_err}")
 
     ie_rows, ie_assigned, ie_completed = _load_or_ie_metrics_sync(clients, iso_date, dmy_date)
+    ss_bm_sf_done_domains = _load_ss_bm_sf_done_domains_sync(clients)
     snap = compute_or_mis_snapshot(
         rows=data_rows,
         snapshot_date=iso_date,
@@ -1109,6 +1238,7 @@ def build_and_save_or_mis_snapshot_live(
         ie_assigned_override=ie_assigned,
         ie_completed_override=ie_completed,
         base_dir=base_dir,
+        ss_bm_sf_done_domains=ss_bm_sf_done_domains,
     )
     save_mis_snapshot(base_dir, snap)
     return snap

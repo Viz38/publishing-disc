@@ -1,6 +1,22 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-23] Align OR-Engine MIS Snapshot API with Operations d486ee0 (75 Metrics, Option A Funnel, ALREADY_PUBLISHED Exclusion, .vdtrxn BM/SF Exception, ESCALATED Guard)
+Files changed:
+- `common/mis_snapshot_api.py`
+- `common/pipeline_engine.py`
+- `Temp_Test/test_or_mis_snapshot_api.py` (local test; gitignored under `Temp_Test/`)
+Reason:
+1. Expanded `MIS_METRIC_KEYS` from 73 → 75 by appending `"low_content"` and `"cdp_sent_forward"` (and added `"low_content"` to `payload_stats`, matching `origin/Operations` `d486ee0`).
+2. Excluded non-`.vdtrxn` `ALREADY_PUBLISHED` rows completely (`bucket = "already_published"`, `_progress_score +950`, skipped before `fetched`, `processed`, `feed_stats`, and `payload_stats`).
+3. Added `.vdtrxn` exception in both `common/mis_snapshot_api.py` and `common/pipeline_engine.py`: `.vdtrxn` domains remain NOT published (and never excluded as `ALREADY_PUBLISHED` or auto-published via Type C) until BM/SF is added on the SS Handoff sheet (`Col S == "Done"` or `"Manual"` with valid 24-hex BM ID in `Col T`).
+4. Narrowed Section 1 `Rejected` strictly to scraping-stage buckets (`not_working`, `unable_to_scrape`, `low_content`, `parked`, `redirecting`); kept `irrelevant` and `not_publishable` in `bucket = "accepted"` with informational counters and `payload_stats` counts while excluding them from `m["rejected"]`, `stuck_stats`, and `payload_stats["stuck"]`.
+5. Aligned `is_completed` (`m["processed"]`) to `is_scraping_rejected or is_published or (has_scraped and has_post_scrape_attempt)`, moved `feed_accepted`/`feed_yes_insufficient_cdp`/`feed_rejected` inside `b == "accepted"` -> `if r["has_feed"]`, gated `feed_stats[fname]["accepted"]` on `b == "accepted"`, and incremented `m["cdp_sent_forward"]` inside `b == "accepted"` when `r["has_min_cdp"]`.
+6. Audited `ESCALATED` routing in `common/pipeline_engine.py:needs_manual_curation()`: added optional `cf_if_status` and `output_data_feed` checks so `IF 23`, `ESCALATED`, `Feed ESCALATED`, and `CF->IF ESCALATED` are always routed to manual curation (no Non-P0 drop/snooze exists in OR-Engine).
+Related tests:
+- `python3 -m py_compile common/mis_snapshot_api.py common/pipeline_engine.py Temp_Test/test_or_mis_snapshot_api.py` (PASS)
+- `python3 -m unittest Temp_Test/test_or_mis_snapshot_api.py Temp_Test/test_domain_creator.py Temp_Test/test_env_only_sheet_refs.py -v` (24/24 PASS)
+
 ## [2026-12-23] Treat SS Col S == "Manual" with Valid BM ID in Col T as Ready to Publish
 Files changed:
 - `common/ie_router.py`

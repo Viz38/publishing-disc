@@ -4601,6 +4601,8 @@ def needs_manual_curation(
     industry_funnel_id: Any = "",
     final_feed_id: Any = "",
     is_feed_rejected: bool = False,
+    output_data_feed: Any = "",
+    cf_if_status: Any = "",
     company_name: Any = "",
     fy: Any = "",
     address: Any = "",
@@ -4613,6 +4615,8 @@ def needs_manual_curation(
     if safe_str(summary_status).strip().upper() != "SUCCESS" or not safe_str(sd_text).strip() or not safe_str(ld_text).strip():
         return True
     if classify_terminal_if_action(output_data_if) or not safe_str(industry_funnel_id).strip():
+        return True
+    if "ESCALATED" in safe_str(cf_if_status).strip().upper() or "ESCALATED" in safe_str(output_data_feed).strip().upper():
         return True
     if is_feed_rejected or not safe_str(final_feed_id).strip():
         return True
@@ -5919,6 +5923,8 @@ async def Integrated_Process_domain(
                 industry_funnel_id=output_data_if_id,
                 final_feed_id=final_feed_id,
                 is_feed_rejected=is_feed_rejected,
+                output_data_feed=output_data_feed,
+                cf_if_status=cf_if_status,
             )
             hashtags_combined = _format_added_hashtags_col(
                 tag_status_if, tag_status_pf, tag_status_discovery, discovery_bq
@@ -6000,7 +6006,8 @@ async def Integrated_Process_domain(
             # Type C publishes directly; Type A/B defer 'Published' until SS Col S == 'Done'.
             from common.ss_handoff import is_feed_type_c
             is_type_c_direct = is_feed_type_c(final_feed_id, final_feed_name)
-            direct_pub_flag = bool(eligible_cpt_val == "Yes" and is_type_c_direct)
+            is_vdtrxn_row = domain.lower().endswith(".vdtrxn")
+            direct_pub_flag = bool(eligible_cpt_val == "Yes" and is_type_c_direct and not is_vdtrxn_row)
             cpt_write_ok = False
             cpt_status_note = ""
             if not cdp_manual_needed and domain_profile_id:
@@ -6066,7 +6073,7 @@ async def Integrated_Process_domain(
                     else:
                         published_status = (
                             "Published"
-                            if (existing_pub_status.lower() == "published" or is_type_c_direct)
+                            if (existing_pub_status.lower() == "published" or (is_type_c_direct and not is_vdtrxn_row))
                             else "Ready to Pub"
                         )
                 else:
