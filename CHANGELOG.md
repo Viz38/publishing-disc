@@ -1,6 +1,17 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-23] Add manual_field_stats to OR-Engine MIS Snapshot API (Parity with Operations 751360f)
+Files changed:
+- `common/mis_snapshot_api.py`
+- `Temp_Test/test_or_mis_snapshot_api.py` (local test; gitignored under `Temp_Test/`)
+Reason:
+1. Added additive top-level `manual_field_stats` (12 fields: `sd_ld`, `industry`, `feed`, `feed_validation`, `company_name`, `fy`, `logo`, `address`, `linkedin`, `social_media`, `email`, `phone`) to `compute_or_mis_snapshot()` matching `origin/Operations` `751360f`.
+2. Read `IDX_CURATION_SHEET` (Col AM) and `IDX_CDP_SHEET` (Col AN) with `cache_rec` fallback, classified `has_curation_assign`, `has_cdp_assign`, `is_manual_rejected`, `is_manual_done`, and `is_sent_to_manual` identically to FWD Engine, and attributed `pending`, `no_data_found`, and `feed_validation.completed` counts across accepted rows with zero breaking changes to existing keys.
+Related tests:
+- `python3 -m py_compile common/mis_snapshot_api.py Temp_Test/test_or_mis_snapshot_api.py` (PASS)
+- `python3 -m unittest Temp_Test/test_or_mis_snapshot_api.py -v` (PASS)
+
 ## [2026-12-23] Align OR-Engine MIS Snapshot API with Operations d486ee0 (75 Metrics, Option A Funnel, ALREADY_PUBLISHED Exclusion, .vdtrxn BM/SF Exception, ESCALATED Guard)
 Files changed:
 - `common/mis_snapshot_api.py`

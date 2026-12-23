@@ -33,9 +33,11 @@ from fastapi.responses import JSONResponse
 from common.key_manager import ensure_env_loaded
 from common.schema_constants import (
     IDX_ADDRESS,
+    IDX_CDP_SHEET,
     IDX_CF_IF_MOVEMENT,
     IDX_CLEAR_TIME,
     IDX_COMPANY_NAME,
+    IDX_CURATION_SHEET,
     IDX_CURATION_TYPE,
     IDX_DOMAIN,
     IDX_EMAIL,
@@ -315,6 +317,13 @@ def _normalize_or_record(
         if mapped_ct:
             cur_type = _parse_curation_bucket(mapped_ct)
     manual_work = _s(row, IDX_MANUAL_WORK)
+    curation_sheet = _s(row, IDX_CURATION_SHEET)
+    cdp_sheet = _s(row, IDX_CDP_SHEET)
+    if isinstance(cache_rec, dict):
+        if not curation_sheet:
+            curation_sheet = str(cache_rec.get("curation_sheet") or "").strip()
+        if not cdp_sheet:
+            cdp_sheet = str(cache_rec.get("cdp_sheet") or "").strip()
     payload = _s(row, IDX_SOURCE) or "OR Console"
 
     has_sd_ld = bool(sd and sd.upper() not in ("NO_DATA", "NO_CONTENT"))
@@ -405,8 +414,20 @@ def _normalize_or_record(
     else:
         bucket = "accepted"
 
-    is_sent_to_manual = bool(manual_work and manual_work.lower() not in ("done", "no", "-"))
-    is_manual_done = bool(manual_work and manual_work.lower() == "done")
+    mw_low = manual_work.lower()
+    has_curation_assign = bool(curation_sheet or ("discovery" in mw_low))
+    has_cdp_assign = bool(cdp_sheet or ("cpt" in mw_low) or has_curation_assign)
+    is_manual_rejected = bool(
+        mw_low in ("rejected", "reject")
+        or (pub_st == "REJECTED" and (has_curation_assign or has_cdp_assign or mw_low == "done"))
+    )
+    is_manual_done = bool(mw_low == "done" and not is_manual_rejected)
+    is_sent_to_manual = bool(
+        manual_work
+        and mw_low not in ("done", "no", "-", "rejected", "reject")
+        and not is_manual_done
+        and not is_manual_rejected
+    )
     is_scraping_rejected = bucket in ("not_working", "unable_to_scrape", "low_content", "parked", "redirecting")
     is_curation_rejected = bool((not is_scraping_rejected) and (is_irrelevant or is_not_publishable))
     has_scraped = bool(status_col in ("DONE", "SUCCESS") or raw_len >= 50)
@@ -478,6 +499,9 @@ def _normalize_or_record(
         "is_curation_rejected": is_curation_rejected,
         "is_sent_to_manual": is_sent_to_manual,
         "is_manual_done": is_manual_done,
+        "is_manual_rejected": is_manual_rejected,
+        "has_curation_assign": has_curation_assign,
+        "has_cdp_assign": has_cdp_assign,
         "is_completed": is_completed,
         "curation_type": cur_type,
         "tc_pages_ok": 1 if status_col in ("DONE", "SUCCESS") else 0,
@@ -629,6 +653,20 @@ def compute_or_mis_snapshot(
     }
     published_breakdown: Dict[str, int] = {
         "total": 0, "type_a1": 0, "type_a2": 0, "type_b1": 0, "type_c": 0, "type_e": 0, "others": 0,
+    }
+    manual_field_stats: Dict[str, Dict[str, int]] = {
+        "sd_ld": {"pending": 0, "no_data_found": 0},
+        "industry": {"pending": 0, "no_data_found": 0},
+        "feed": {"pending": 0, "no_data_found": 0},
+        "feed_validation": {"completed": 0, "pending": 0, "no_data_found": 0},
+        "company_name": {"pending": 0, "no_data_found": 0},
+        "fy": {"pending": 0, "no_data_found": 0},
+        "logo": {"pending": 0, "no_data_found": 0},
+        "address": {"pending": 0, "no_data_found": 0},
+        "linkedin": {"pending": 0, "no_data_found": 0},
+        "social_media": {"pending": 0, "no_data_found": 0},
+        "email": {"pending": 0, "no_data_found": 0},
+        "phone": {"pending": 0, "no_data_found": 0},
     }
     feed_stats_map: Dict[str, Dict[str, Any]] = {}
     # Section 1 (Overall Processing) scraping-stage rejection buckets ONLY
@@ -836,6 +874,65 @@ def compute_or_mis_snapshot(
         if r["has_email"] or r["has_phone"]:
             m["contact_found"] += 1
 
+        # Per-field Manual Assigned - Pending / No Data Found / Completed attribution (mirrors origin/Operations 751360f)
+        if r["is_sent_to_manual"]:
+            if r.get("has_curation_assign"):
+                if not r["has_sd_ld"]:
+                    manual_field_stats["sd_ld"]["pending"] += 1
+                if not r["has_if"]:
+                    manual_field_stats["industry"]["pending"] += 1
+                if not r["has_feed"]:
+                    manual_field_stats["feed"]["pending"] += 1
+                if r["has_feed"] and r["feed_verif"].startswith("no"):
+                    manual_field_stats["feed_validation"]["pending"] += 1
+            if r.get("has_cdp_assign"):
+                if not hn:
+                    manual_field_stats["company_name"]["pending"] += 1
+                if not hf:
+                    manual_field_stats["fy"]["pending"] += 1
+                if not hl:
+                    manual_field_stats["logo"]["pending"] += 1
+                if not hh:
+                    manual_field_stats["address"]["pending"] += 1
+                if not r["has_li"]:
+                    manual_field_stats["linkedin"]["pending"] += 1
+                if not r["has_other_sm"]:
+                    manual_field_stats["social_media"]["pending"] += 1
+                if not r["has_email"]:
+                    manual_field_stats["email"]["pending"] += 1
+                if not r["has_phone"]:
+                    manual_field_stats["phone"]["pending"] += 1
+        elif r["is_manual_done"] or r.get("is_manual_rejected"):
+            is_rej = bool(r.get("is_manual_rejected"))
+            if r.get("has_curation_assign"):
+                if not r["has_sd_ld"]:
+                    manual_field_stats["sd_ld"]["no_data_found"] += 1
+                if not r["has_if"]:
+                    manual_field_stats["industry"]["no_data_found"] += 1
+                if not r["has_feed"]:
+                    manual_field_stats["feed"]["no_data_found"] += 1
+                if r["is_manual_done"] and r["has_feed"] and r["feed_verif"].startswith("yes"):
+                    manual_field_stats["feed_validation"]["completed"] += 1
+                elif is_rej or (r["has_feed"] and r["feed_verif"].startswith("no")):
+                    manual_field_stats["feed_validation"]["no_data_found"] += 1
+            if r.get("has_cdp_assign") or r["is_manual_done"] or is_rej:
+                if not hn:
+                    manual_field_stats["company_name"]["no_data_found"] += 1
+                if not hf:
+                    manual_field_stats["fy"]["no_data_found"] += 1
+                if not hl:
+                    manual_field_stats["logo"]["no_data_found"] += 1
+                if not hh:
+                    manual_field_stats["address"]["no_data_found"] += 1
+                if not r["has_li"]:
+                    manual_field_stats["linkedin"]["no_data_found"] += 1
+                if not r["has_other_sm"]:
+                    manual_field_stats["social_media"]["no_data_found"] += 1
+                if not r["has_email"]:
+                    manual_field_stats["email"]["no_data_found"] += 1
+                if not r["has_phone"]:
+                    manual_field_stats["phone"]["no_data_found"] += 1
+
         if r["is_published"]:
             if r["is_manual_done"]:
                 m["pub_after_manual"] += 1
@@ -967,6 +1064,7 @@ def compute_or_mis_snapshot(
         "feed_stats": feed_stats_list,
         "stuck_stats": stuck_stats,
         "published_breakdown": published_breakdown,
+        "manual_field_stats": manual_field_stats,
         "data_points": {"auto_dp": auto_dp},
         "payload_stats": payload_stats,
     }
