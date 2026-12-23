@@ -53,6 +53,8 @@ from common import (
     bulk_sync_cache_to_sheet,
     clean_tc_markdown,
 )
+from common.local_cache import is_tc_gen_cutoff_window, is_nim_drain_cutoff_window
+from common.waterfall_scraper import batch_dns_prefilter
 from common.website_classifier import classify_website, TERMINAL_SKIP_STATUSES
 from common.cdp_integration import classify_manual_team_with_reason, is_cdp_ready_for_publish, publish_cdp_to_tracxn_async, run_cdp_for_domain_async
 from common.cpt_extractor import compute_cdp_needs_manual, execute_cpt_write_api, extract_company_data_points
@@ -781,7 +783,9 @@ NIM_FEED_KEY_MANAGER = _init_stage_nim_manager("NIM_FEED_API_KEYS", 1)
 CHECK_STRINGS = ["403 Forbidden", "Not Acceptable", "Coming Soon", "Javascript Enable", "Enable JavaScript", "Error 403", "Page Not Found"]
 CHECK_EXACT = "Website is not working."
 
-# Concurrency semaphore for local Waterfall Scraper instances (capped to max 10 to protect host CPU/RAM)
+# Decoupled concurrency semaphores:
+# Fast HTTP/DNS Waterfall concurrency (default 40); heavy browsers (Playwright/Camoufox)
+# are independently bounded inside common/waterfall_scraper.py (4 each) to protect host CPU/RAM.
 _WATERFALL_SEMAPHORE: Optional[asyncio.Semaphore] = None
 _WATERFALL_SEMAPHORE_LOCK = threading.Lock()
 
@@ -790,7 +794,7 @@ def get_waterfall_semaphore() -> asyncio.Semaphore:
     if _WATERFALL_SEMAPHORE is None:
         with _WATERFALL_SEMAPHORE_LOCK:
             if _WATERFALL_SEMAPHORE is None:
-                limit = int(os.getenv("MAX_WATERFALL_SCRAPERS", "10"))
+                limit = max(1, int(os.getenv("MAX_HTTP_SCRAPERS", os.getenv("MAX_WATERFALL_SCRAPERS", "40"))))
                 _WATERFALL_SEMAPHORE = asyncio.Semaphore(limit)
     return _WATERFALL_SEMAPHORE
 
@@ -5428,6 +5432,24 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
 
 
 #**************************************************************************************************
+def get_scraping_strategy() -> str:
+    """
+    Returns active scraping strategy:
+      - 'tc_first' (default): Tech Crawler primary with revamped Local Waterfall fallback.
+      - 'local_first': Local Waterfall primary with targeted Tech Crawler fallback on < 400 chars.
+    """
+    raw = str(os.getenv("SCRAPING_STRATEGY", "tc_first") or "tc_first").strip().lower()
+    return "local_first" if raw in ("local_first", "waterfall_first", "hybrid") else "tc_first"
+
+
+def get_waterfall_max_subpages() -> int:
+    """Maximum internal subpages scraped per domain by Local Waterfall (default 18)."""
+    try:
+        return max(0, int(os.getenv("WATERFALL_MAX_SUBPAGES", "18")))
+    except Exception:
+        return 18
+
+
 def get_tc_max_internal_pages() -> int:
     """Maximum internal pages submitted to Tech Crawler per domain (default 18: covers all required pages)."""
     try:
@@ -5861,7 +5883,83 @@ async def Integrated_Process_domain(
                             "start_col": COL_CRAWLING_STATUS + 1,
                         }
             wf_only_mode = is_waterfall_only_today(_SHEET_DIR)
+            scraping_strategy = get_scraping_strategy()
             just_generated_tc = False
+            local_first_attempted = False
+            if not home_body and engineClearedStatus.strip().upper() not in TERMINAL_SKIP_STATUSES:
+              if not wf_only_mode and scraping_strategy == "local_first" and not tc_job_id and not (tc_error_code or tc_error_reason):
+                # Local-First Hybrid Mode (opt-in via SCRAPING_STRATEGY=local_first):
+                # Scrape locally first; escalate to Tech Crawler ONLY if < 400 chars on a live non-parked/non-redirecting site.
+                local_first_attempted = True
+                wf_local = WaterfallScraper()
+                wf_sem_lf = get_waterfall_semaphore()
+                async with wf_sem_lf:
+                    lf_body, lf_method = await wf_local.scrape_domain(
+                        session, domain, max_subpages=get_waterfall_max_subpages()
+                    )
+                lf_html = getattr(wf_local, "last_html", "") or ""
+                lf_m_up = str(lf_method or "").strip().upper()
+                if lf_m_up == "REDIRECTING":
+                    dest_lf = getattr(wf_local, "last_final_url", "") or ""
+                    switched_lf = await _handle_redirection_with_create(
+                        rowData, domain, dest_lf, row, client, SHEET_ID, EXTRACTING_SHEET_NAME, write_to_sheet
+                    ) if dest_lf else None
+                    if switched_lf:
+                        domain, redirected_input_row_17 = switched_lf
+                        row_is_p0 = False
+                        local_first_attempted = False
+                    else:
+                        LOCAL_CACHE.save_record(domain, {
+                            "engineClearedStatus": "REDIRECTION",
+                            "tc_status": "REDIRECTION",
+                            "tc_final_url": dest_lf,
+                            "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
+                        })
+                        return {
+                            "tc_status": "SKIPPED",
+                            "domain": domain,
+                            "row": row,
+                            "summary_status": "",
+                            "summary": "",
+                            "rowData": rowData,
+                            "write_data": ["REDIRECTION"],
+                            "start_col": COL_CRAWLING_STATUS + 1,
+                        }
+                elif lf_m_up in ("FAILED_DNS", "PARKED_DOMAIN"):
+                    term_cls_lf = "PARKED" if lf_m_up == "PARKED_DOMAIN" else "NOT WORKING"
+                    snooze_lf = await _apply_non_p0_snooze_if_needed("90", f"Website {term_cls_lf.lower()} ({lf_m_up}) - snoozed for 90 days")
+                    man_lf = "Discovery - Manual" if row_is_p0 else ""
+                    LOCAL_CACHE.save_record(domain, {
+                        "engineClearedStatus": term_cls_lf,
+                        "tc_status": "FAILED",
+                        "tc_signals": f"WATERFALL_FAILED_{lf_m_up}",
+                        "summary_status": "NO_CONTENT",
+                        "cf_if_status": snooze_lf,
+                        "manual_team": man_lf,
+                        "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
+                    })
+                    return {
+                        "tc_status": "FAILED",
+                        "domain": domain,
+                        "row": row,
+                        "tc_job_id": tc_job_id,
+                        "summary_status": "NO_CONTENT",
+                        "summary": "",
+                        "rowData": rowData,
+                        "write_data": [term_cls_lf],
+                        "start_col": COL_CRAWLING_STATUS + 1,
+                    }
+                elif lf_body and len(lf_body.strip()) >= 400:
+                    home_body = lf_body
+                    scrappingBeautySoup = lf_body
+                    if lf_html:
+                        tc_raw_html = lf_html
+                    tc_status = f"SUCCESS: {len(scrappingBeautySoup)}"
+                    tc_signals = f"WATERFALL_{lf_method}"
+                    tc_error_code = ""
+                    tc_error_reason = ""
+                    logging.info(f"⚡ [Local-First] Scraped {domain} via {lf_method} ({len(home_body)} chars, 0 TC calls)")
+
             if not home_body and engineClearedStatus.strip().upper() not in TERMINAL_SKIP_STATUSES:
               if wf_only_mode:
                 # Today-only legacy carryover mode: reuse existing S3 scraped content if already available,
@@ -5926,16 +6024,64 @@ async def Integrated_Process_domain(
               else:
                 tc_client = TechCrawlerClient(token_rotator=TRACXN_KEY_MANAGER) if 'TRACXN_KEY_MANAGER' in globals() else TechCrawlerClient(token=Tracxn_API_Token)
 
-                # 1. Generate multi-page Job IDs if missing (homepage + up to 10 internal pages)
+                # 1. Generate multi-page Job IDs if missing (homepage + up to TC_MAX_INTERNAL_PAGES internal pages)
                 if not tc_job_id and domain:
-                    if is_pre_cutoff_window() or is_5am_ist_cutoff():
-                        logging.info(f"⏰ [Pre-Cutoff Wind-Down] Skipping new Tech Crawler job generation for {domain}")
+                    if is_tc_gen_cutoff_window() or is_pre_cutoff_window() or is_5am_ist_cutoff():
+                        logging.info(f"⏰ [TC-Gen Cutoff >=22:45 IST] Skipping new Tech Crawler job generation for {domain}; falling through to fast Waterfall.")
                     else:
                         wf_probe = WaterfallScraper()
                         max_internal = get_tc_max_internal_pages()
                         probe = await wf_probe.probe_homepage_for_tc(session, domain, max_internal_pages=max_internal)
                         probe_st = str(probe.get("status") or "").strip().upper()
                         probe_dest = str(probe.get("primary_domain") or probe.get("final_url") or "").strip()
+                        if probe_st == "NOT_WORKING" and probe.get("dns_failed"):
+                            snooze_pdns = await _apply_non_p0_snooze_if_needed("90", "Website DNS failed (pre-TC probe) - snoozed for 90 days")
+                            man_pdns = "Discovery - Manual" if row_is_p0 else ""
+                            LOCAL_CACHE.save_record(domain, {
+                                "engineClearedStatus": "NOT WORKING",
+                                "tc_status": "FAILED",
+                                "tc_error_code": "FAILED_DNS",
+                                "tc_error_reason": "DNS resolution failed (apex + www)",
+                                "tc_signals": "WATERFALL_FAILED_FAILED_DNS",
+                                "summary_status": "NO_CONTENT",
+                                "cf_if_status": snooze_pdns,
+                                "manual_team": man_pdns,
+                                "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
+                            })
+                            return {
+                                "tc_status": "FAILED",
+                                "domain": domain,
+                                "row": row,
+                                "tc_job_id": "",
+                                "summary_status": "NO_CONTENT",
+                                "summary": "",
+                                "rowData": rowData,
+                                "write_data": ["NOT WORKING"],
+                                "start_col": COL_CRAWLING_STATUS + 1,
+                            }
+                        if probe_st == "PARKED":
+                            snooze_pk = await _apply_non_p0_snooze_if_needed("90", "Parked domain (pre-TC probe) - snoozed for 90 days")
+                            man_pk = "Discovery - Manual" if row_is_p0 else ""
+                            LOCAL_CACHE.save_record(domain, {
+                                "engineClearedStatus": "PARKED",
+                                "tc_status": "FAILED",
+                                "tc_signals": "WATERFALL_FAILED_PARKED_DOMAIN",
+                                "summary_status": "NO_CONTENT",
+                                "cf_if_status": snooze_pk,
+                                "manual_team": man_pk,
+                                "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
+                            })
+                            return {
+                                "tc_status": "FAILED",
+                                "domain": domain,
+                                "row": row,
+                                "tc_job_id": "",
+                                "summary_status": "NO_CONTENT",
+                                "summary": "",
+                                "rowData": rowData,
+                                "write_data": ["PARKED"],
+                                "start_col": COL_CRAWLING_STATUS + 1,
+                            }
                         if probe_st in ("REDIRECTING", "REDIRECTION") and probe_dest:
                             switched_res2 = await _handle_redirection_with_create(
                                 rowData, domain, probe_dest, row, client, SHEET_ID, EXTRACTING_SHEET_NAME, write_to_sheet
@@ -6067,41 +6213,44 @@ async def Integrated_Process_domain(
                         "input_write_data": redirected_input_row_17,
                     }
 
-                logging.info(
-                    f"Tech Crawler yielded < 400 chars for {domain} ({len(home_body.strip()) if home_body else 0} chars, TC Status: {tc_status}). "
-                    "Executing Waterfall Scraper fallback..."
-                )
-                waterfall_scraper = WaterfallScraper()
-                wf_sem = get_waterfall_semaphore()
-                async with wf_sem:
-                    wf_body, scrape_method = await waterfall_scraper.scrape_domain(session, domain)
-                wf_raw_html = getattr(waterfall_scraper, "last_html", "") or ""
-                if wf_body and len(wf_body.strip()) >= 50 and len(wf_body.strip()) >= len((home_body or "").strip()):
-                    home_body = wf_body
-                    scrappingBeautySoup = wf_body
-                    if not tc_raw_html and wf_raw_html:
-                        tc_raw_html = wf_raw_html
-                    tc_status = f"SUCCESS: {len(scrappingBeautySoup)}"
-                    tc_signals = f"WATERFALL_{scrape_method}"
-                    tc_error_code = ""
-                    tc_error_reason = ""
-                    logging.info(f"✅ Waterfall Scraper recovered {domain} via {scrape_method} (length: {len(home_body)})")
-                else:
-                    home_body = ""
-                    wf_raw_html = ""
-                    scrappingBeautySoup = ""
-                    tc_status = "FAILED"
-                    tc_signals = f"WATERFALL_FAILED_{scrape_method}"
-                    logging.warning(f"❌ Both Tech Crawler and Waterfall Scraper failed for {domain} ({scrape_method}). Marking Phase 1 FAILED.")
-                    if scrape_method in ("FAILED_DNS", "PARKED_DOMAIN"):
-                        term_cls = "PARKED" if scrape_method == "PARKED_DOMAIN" else "NOT WORKING"
-                        LOCAL_CACHE.save_record(domain, {
-                            "engineClearedStatus": term_cls,
-                            "tc_status": "FAILED",
-                            "tc_signals": tc_signals,
-                            "summary_status": "NO_CONTENT",
-                            "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
-                        })
+                if not local_first_attempted:
+                    logging.info(
+                        f"Tech Crawler yielded < 400 chars for {domain} ({len(home_body.strip()) if home_body else 0} chars, TC Status: {tc_status}). "
+                        "Executing Waterfall Scraper fallback..."
+                    )
+                    waterfall_scraper = WaterfallScraper()
+                    wf_sem = get_waterfall_semaphore()
+                    async with wf_sem:
+                        wf_body, scrape_method = await waterfall_scraper.scrape_domain(
+                            session, domain, max_subpages=get_waterfall_max_subpages()
+                        )
+                    wf_raw_html = getattr(waterfall_scraper, "last_html", "") or ""
+                    if wf_body and len(wf_body.strip()) >= 50 and len(wf_body.strip()) >= len((home_body or "").strip()):
+                        home_body = wf_body
+                        scrappingBeautySoup = wf_body
+                        if not tc_raw_html and wf_raw_html:
+                            tc_raw_html = wf_raw_html
+                        tc_status = f"SUCCESS: {len(scrappingBeautySoup)}"
+                        tc_signals = f"WATERFALL_{scrape_method}"
+                        tc_error_code = ""
+                        tc_error_reason = ""
+                        logging.info(f"✅ Waterfall Scraper recovered {domain} via {scrape_method} (length: {len(home_body)})")
+                    else:
+                        home_body = ""
+                        wf_raw_html = ""
+                        scrappingBeautySoup = ""
+                        tc_status = "FAILED"
+                        tc_signals = f"WATERFALL_FAILED_{scrape_method}"
+                        logging.warning(f"❌ Both Tech Crawler and Waterfall Scraper failed for {domain} ({scrape_method}). Marking Phase 1 FAILED.")
+                        if scrape_method in ("FAILED_DNS", "PARKED_DOMAIN"):
+                            term_cls = "PARKED" if scrape_method == "PARKED_DOMAIN" else "NOT WORKING"
+                            LOCAL_CACHE.save_record(domain, {
+                                "engineClearedStatus": term_cls,
+                                "tc_status": "FAILED",
+                                "tc_signals": tc_signals,
+                                "summary_status": "NO_CONTENT",
+                                "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
+                            })
 
             if not scrappingBeautySoup or len(str(scrappingBeautySoup).strip()) < 400:
                 logging.info(
@@ -6864,14 +7013,34 @@ async def reconcile_existing_tech_crawler_jobs(
 
                 # If Tech Crawler job is not yet created, discover all required pages and submit multi-page TC jobs
                 if not job_id and domain:
-                    if is_pre_cutoff_window() or is_5am_ist_cutoff():
-                        logging.info(f"⏰ [Pre-Cutoff Wind-Down] Skipping new Tech Crawler job generation for {domain}")
+                    if get_scraping_strategy() == "local_first":
+                        # In local_first mode, foreground workers scrape locally first and only escalate hard WAF sites to TC
+                        return ("SKIP", r_num, None, None)
+                    if is_tc_gen_cutoff_window() or is_pre_cutoff_window() or is_5am_ist_cutoff():
+                        logging.info(f"⏰ [TC-Gen Cutoff >=22:45 IST] Skipping new Tech Crawler job generation for {domain}")
                         return ("SKIP", r_num, None, None)
                     max_internal = get_tc_max_internal_pages()
                     urls_to_crawl = [f"https://{domain}"]
                     try:
                         wf_probe = WaterfallScraper()
                         probe = await wf_probe.probe_homepage_for_tc(session, domain, max_internal_pages=max_internal)
+                        p_st_rec = str(probe.get("status") or "").strip().upper()
+                        if p_st_rec == "NOT_WORKING" and probe.get("dns_failed"):
+                            now_dns = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
+                            dns_slice = _make_tc_14col("NOT WORKING", "", now_dns, "FAILED", "", "", "", "", "WATERFALL_FAILED_FAILED_DNS", False, now_dns, "", "FAILED_DNS", "DNS resolution failed (apex + www)")
+                            row_data[COL_CRAWLING_STATUS : COL_ERROR_REASON + 1] = dns_slice
+                            LOCAL_CACHE.save_record(domain, {
+                                "engineClearedStatus": "NOT WORKING",
+                                "tc_status": "FAILED",
+                                "tc_error_code": "FAILED_DNS",
+                                "tc_error_reason": "DNS resolution failed (apex + www)",
+                                "tc_signals": "WATERFALL_FAILED_FAILED_DNS",
+                                "summary_status": "NO_CONTENT",
+                                "updated_at": now_dns,
+                            })
+                            return ("SKIP", r_num, None, None)
+                        if p_st_rec in ("PARKED", "REDIRECTING"):
+                            return ("SKIP", r_num, None, None)
                         if probe.get("urls"):
                             urls_to_crawl = [u for u in probe["urls"][: max_internal + 1] if u] or urls_to_crawl
                     except Exception as probe_err:
@@ -6887,7 +7056,7 @@ async def reconcile_existing_tech_crawler_jobs(
                             gen_jids.append(j.strip())
                             gen_urls.append(u_target)
                     if not gen_jids:
-                        logging.warning(f"Failed to generate Tech Crawler job for {domain}")
+                        logging.warning(f"Failed to generate Tech Crawler job for {domain}; letting Waterfall handle.")
                         return ("SKIP", r_num, None, None)
                     job_id = "\n".join(gen_jids)
                     raw_urls_gen = "\n".join(gen_urls)
@@ -6905,44 +7074,7 @@ async def reconcile_existing_tech_crawler_jobs(
                         "scraping_type": "Tech Crawler",
                         "updated_at": tc_job_gen_time
                     })
-                    # Track once in case it resolved instantaneously
-                    try:
-                        agg = await tc_client.track_multi_jobs_and_aggregate(
-                            session, job_id, fetch_markdown=True, fetch_html=True, raw_urls=raw_urls_gen
-                        )
-                        if agg.get("all_terminal") and agg.get("any_success") and (agg.get("failed_urls") or agg.get("has_unknown_failed_url")):
-                            agg = await recover_partial_tc_failures_with_waterfall(session, domain, agg)
-                        md = agg.get("aggregated_markdown") or ""
-                        html_raw = agg.get("aggregated_html") or ""
-                        if agg.get("any_success") and md:
-                            now_ts = agg.get("tc_done_ts") or datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
-                            sheet_slice = _make_tc_14col(
-                                "DONE", job_id, tc_job_gen_time, agg.get("tc_status") or "SUCCESS",
-                                agg.get("tc_final_url", ""), agg.get("tc_s3_html", ""), agg.get("tc_s3_markdown", ""),
-                                agg.get("tc_http_status", ""), agg.get("tc_signals", ""), True, now_ts,
-                                agg.get("tc_done_url", ""), "", ""
-                            )
-                            row_data[COL_CRAWLING_STATUS : COL_ERROR_REASON + 1] = sheet_slice
-                            LOCAL_CACHE.save_record(domain, {
-                                "engineClearedStatus": "DONE",
-                                "tc_job_id": job_id,
-                                "tc_job_gen_time": tc_job_gen_time,
-                                "tc_completed_time": now_ts,
-                                "tc_url": agg.get("tc_done_url", "") or agg.get("tc_final_url", ""),
-                                "tc_status": agg.get("tc_status") or "SUCCESS",
-                                "scraping_type": "Tech Crawler",
-                                "tc_final_url": agg.get("tc_final_url", ""),
-                                "tc_s3_html": agg.get("tc_s3_html", ""),
-                                "tc_s3_markdown": agg.get("tc_s3_markdown", ""),
-                                "tc_http_status": agg.get("tc_http_status", ""),
-                                "tc_signals": agg.get("tc_signals", ""),
-                                "scrappingBeautySoup": md,
-                                "tc_raw_html": html_raw,
-                                "updated_at": now_ts
-                            })
-                            return ("SUCCESS", r_num, sheet_slice, row_data)
-                    except Exception:
-                        pass
+                    # Skip immediate 1ms track poll (mirrors foreground worker: saves 2x Tracxn API traffic)
                     return ("NEW_JOB", r_num, initial_slice, {
                         "domain": domain,
                         "row": r_num,
@@ -7014,9 +7146,11 @@ async def reconcile_existing_tech_crawler_jobs(
                             "rowData": row_data
                         })
 
-                    # Otherwise, job is terminal FAILED or has timed out (>= 3 hours):
-                    err_code = agg.get("tc_error_code") or "FAILED"
-                    err_reason = agg.get("tc_error_reason") or ("TIMEOUT_3HR" if is_over_3hr else "NO_USABLE_CONTENT")
+                    # Otherwise, job is terminal FAILED, S3 download failed, or timed out (>= 3 hours):
+                    err_code = agg.get("tc_error_code") or ("S3_FETCH_FAILED" if agg.get("s3_fetch_failed") else "FAILED")
+                    err_reason = agg.get("tc_error_reason") or (
+                        "S3_FETCH_FAILED" if agg.get("s3_fetch_failed") else ("TIMEOUT_3HR" if is_over_3hr else "NO_USABLE_CONTENT")
+                    )
                     now_ts = agg.get("tc_done_ts") or datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
                     sheet_slice = _make_tc_14col(
                         "To be checked", job_id, tc_job_gen_time, agg.get("tc_status") or "FAILED",
@@ -7034,7 +7168,8 @@ async def reconcile_existing_tech_crawler_jobs(
                         "tc_error_reason": err_reason,
                         "updated_at": now_ts
                     })
-                    return ("FAILED", r_num, sheet_slice, None)
+                    needs_wf = not is_permanent_tc_dns_error(err_code, err_reason)
+                    return ("FAILED", r_num, sheet_slice, row_data if needs_wf else None)
 
                 except Exception as e:
                     logging.debug(f"Error checking candidate {job_id} for {domain}: {e}")
@@ -7084,6 +7219,11 @@ async def reconcile_existing_tech_crawler_jobs(
                     elif client:
                         try: await write_sheet_data(client, SHEET_ID, sheet_name, [sheet_slice], r_num, target_col_cand)
                         except Exception: pass
+                    # Re-queue non-DNS-dead TC failures / S3 fetch misses so foreground Waterfall immediately rescues them
+                    if domain_queue is not None and item:
+                        idx = r_num - start_row_num
+                        await domain_queue.put((idx, item))
+                        logging.info(f"🌊 [Auto Re-Queue Waterfall] Re-queued TC-failed live domain '{item[0]}' (row {r_num}) for Waterfall fallback")
                 elif outcome in ("RETAIN", "NEW_JOB") and item:
                     if outcome == "NEW_JOB" and sheet_slice:
                         if sheet_write_queue:
@@ -7242,12 +7382,13 @@ async def recheck_unprocessed_tc_failed_candidates(
                             logging.info(f"🎉 [30-Min TC Recheck] Recovered {domain} (row {r_num}) via TC! Enqueued directly to NIM.")
                         return
 
-                    # Case B: TC returned terminal error, HTTP error, or SUCCESS with 0 bytes
+                    # Case B: TC returned terminal error, HTTP error, S3 fetch miss, or SUCCESS with 0 bytes
                     err_c = agg.get("tc_error_code", "")
                     err_r = agg.get("tc_error_reason", "")
-                    if err_c or err_r or not agg.get("any_processing"):
-                        err_code = err_c or "FAILED"
-                        err_reason = err_r or "NO_USABLE_CONTENT"
+                    s3_failed = bool(agg.get("s3_fetch_failed"))
+                    if err_c or err_r or s3_failed or not agg.get("any_processing"):
+                        err_code = err_c or ("S3_FETCH_FAILED" if s3_failed else "FAILED")
+                        err_reason = err_r or ("S3_FETCH_FAILED" if s3_failed else "NO_USABLE_CONTENT")
                         now_ts = agg.get("tc_done_ts") or datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
                         row_data[COL_TC_DONE_TIMESTAMP] = now_ts
                         row_data[COL_TC_STATUS] = agg.get("tc_status") or "FAILED"
@@ -7270,6 +7411,10 @@ async def recheck_unprocessed_tc_failed_candidates(
                             try: await write_sheet_data(client, SHEET_ID, sheet_name, [st_slice], r_num, col_af_1idx)
                             except Exception: pass
                         tagged_terminal_failed += 1
+                        if domain_queue is not None and not is_permanent_tc_dns_error(err_code, err_reason):
+                            idx = r_num - start_row_num
+                            await domain_queue.put((idx, row_data))
+                            logging.info(f"🌊 [30-Min TC Recheck -> Waterfall] Re-queued live domain {domain} (row {r_num}, reason={err_reason[:40]}) for Waterfall fallback.")
                         logging.debug(f"Tagged row {r_num} ({domain}) with TC error code={err_code}, reason={err_reason}")
 
                 except Exception as ex:
@@ -7613,12 +7758,19 @@ async def Integrated_Extract_domains(
         regular_items = []
         completed_items = []
 
+        seen_initial_domains = set()
         for idx, r in enumerate(pf_data):
             if not r or not r[0] or is_row_fully_completed(r):
                 completed_items.append((idx, r))
                 continue
 
             dom_k = safe_str(r[0]).strip().lower()
+            # Deduplicate duplicate rows in pf_data once at startup (without dropping later legitimate re-queues!)
+            if dom_k in seen_initial_domains:
+                completed_items.append((idx, r))
+                continue
+            seen_initial_domains.add(dom_k)
+
             c_rec = LOCAL_CACHE.get_record(dom_k) if 'LOCAL_CACHE' in globals() else None
             tc_status = (safe_str(r[COL_SCRAPING_STATUS]) if len(r) > COL_SCRAPING_STATUS else str((c_rec or {}).get("tc_status") or "")).strip().upper()
             tc_s3_md = str((c_rec or {}).get("tc_s3_markdown") or "").strip()
@@ -7639,10 +7791,51 @@ async def Integrated_Extract_domains(
             else:
                 regular_items.append((idx, r))
 
+        # Tier -1: Fast Async DNS Pre-Filter over unscraped domains without an existing TC job ID
+        # Eliminates confirmed NXDOMAIN (apex + www) in <10s with 0 Tracxn API calls and 0 browser boots.
+        dns_candidates = []
+        for idx_d, r_d in regular_items:
+            dk = safe_str(r_d[0]).strip().lower()
+            cr = LOCAL_CACHE.get_record(dk) if 'LOCAL_CACHE' in globals() else None
+            has_jid = bool((safe_str(r_d[COL_TC_JOB_ID]) if len(r_d) > COL_TC_JOB_ID else "").strip() or str((cr or {}).get("tc_job_id") or "").strip())
+            cur_st = (safe_str(r_d[COL_CRAWLING_STATUS]) if len(r_d) > COL_CRAWLING_STATUS else str((cr or {}).get("engineClearedStatus") or "")).strip().upper()
+            if dk and not has_jid and cur_st not in TERMINAL_SKIP_STATUSES:
+                dns_candidates.append((idx_d, r_d, dk))
+        if dns_candidates:
+            try:
+                dns_t0 = time.time()
+                dns_map = await batch_dns_prefilter([dk for _, _, dk in dns_candidates], concurrency=200, timeout_sec=4.0)
+                dead_dns_set = {dk for dk, alive in dns_map.items() if alive is False}
+                if dead_dns_set:
+                    now_dns_ts = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
+                    kept_regular = []
+                    for idx_d, r_d in regular_items:
+                        dk = safe_str(r_d[0]).strip().lower()
+                        if dk in dead_dns_set:
+                            LOCAL_CACHE.save_record(dk, {
+                                "engineClearedStatus": "NOT WORKING",
+                                "tc_status": "FAILED",
+                                "tc_error_code": "FAILED_DNS",
+                                "tc_error_reason": "DNS resolution failed (async pre-filter apex + www)",
+                                "tc_signals": "WATERFALL_FAILED_FAILED_DNS",
+                                "summary_status": "NO_CONTENT",
+                                "updated_at": now_dns_ts,
+                            })
+                            completed_items.append((idx_d, r_d))
+                        else:
+                            kept_regular.append((idx_d, r_d))
+                    regular_items = kept_regular
+                    logging.info(
+                        f"⚡ [Tier -1 Async DNS Pre-Filter] Fast-failed {len(dead_dns_set)} confirmed NXDOMAIN domains "
+                        f"out of {len(dns_candidates)} checked in {time.time() - dns_t0:.1f}s (0 TC calls, 0 browsers)."
+                    )
+            except Exception as dns_err:
+                logging.warning(f"Tier -1 Async DNS pre-filter skipped due to error: {dns_err}")
+
         logging.info(
             f"🚀 [Queue Partitioning] {len(presummarized_items)} pre-summarized domains ready for instant Gemini/Tracxn | "
             f"{len(priority_items)} pre-scraped domains fast-tracked for NIM | "
-            f"{len(regular_items)} domains queued for Tech Crawler | {len(completed_items)} completed/empty"
+            f"{len(regular_items)} domains queued for scraping ({get_scraping_strategy()}) | {len(completed_items)} completed/dead-DNS"
         )
         for item in presummarized_items:
             await domain_queue.put(item)
@@ -7663,13 +7856,14 @@ async def Integrated_Extract_domains(
         summarized_queue = asyncio.Queue(maxsize=500)
         sweep_task = None
         pending_tc_seen = set()
-        batch_processed_domains = set()
+        # Track ONLY actively in-flight domains (released in finally) so re-queued domains from TC reconcile / 30-min recheck are NEVER silently discarded!
+        in_flight_domains = set()
 
         # Stage 1: Dedicated NIM Summarizer Producer
         async def nim_producer_worker():
             nonlocal nim_completed_count, tc_completed_count
             while True:
-                if is_5am_ist_cutoff() or os.path.exists(STOP_FILE) or is_pre_cutoff_window() or os.path.exists(FLUSH_FILE):
+                if is_5am_ist_cutoff() or os.path.exists(STOP_FILE) or is_nim_drain_cutoff_window() or os.path.exists(FLUSH_FILE):
                     break
                 try:
                     item = await asyncio.wait_for(domain_queue.get(), timeout=2.0)
@@ -7695,26 +7889,38 @@ async def Integrated_Extract_domains(
                     domain_queue.task_done()
                     continue
 
-                # Pre-TC Gate: Intra-batch deduplication guard prevents duplicate TC Job ID creation
-                if domain_str in batch_processed_domains:
-                    logging.info(f"Skipping duplicate domain '{domain_str}' at Row {row_number} (already encountered in batch)")
-                    await summarized_queue.put((idx, row, None, True))
+                # Concurrency guard: skip only if another worker is CURRENTLY executing this exact domain
+                if domain_str in in_flight_domains:
+                    logging.debug(f"Domain '{domain_str}' at Row {row_number} already in-flight; skipping concurrent duplicate")
                     domain_queue.task_done()
                     continue
-                batch_processed_domains.add(domain_str)
+                in_flight_domains.add(domain_str)
 
                 # Pre-TC Safety Gate: Guard against leaked domains (status PUBLISHED, sameAs, or feed tagged)
                 pub_status = str(row[11] if len(row) > 11 else "").strip().upper()
                 if pub_status == "PUBLISHED":
                     logging.warning(f"🚨 [Pre-TC Safety Gate] Skipping leaked PUBLISHED domain '{domain_str}' at Row {row_number}")
+                    in_flight_domains.discard(domain_str)
                     await summarized_queue.put((idx, row, None, True))
                     domain_queue.task_done()
                     continue
 
                 if is_row_fully_completed(row) and not is_row_hashtags_missing(row):
+                    in_flight_domains.discard(domain_str)
                     await summarized_queue.put((idx, row, None, True))
                     domain_queue.task_done()
                     continue
+
+                # 23:30-23:45 IST Exclusive NIM Drain Window: skip unscraped domains so already-scraped
+                # (>= 400 chars) domains finish NIM -> Gemini -> Publish cleanly before midnight flush!
+                if is_pre_cutoff_window():
+                    _cr_drain = LOCAL_CACHE.get_record(domain_str) if 'LOCAL_CACHE' in globals() else None
+                    _raw_drain = safe_str((_cr_drain or {}).get("scrappingBeautySoup")).strip()
+                    _sum_drain = safe_str((_cr_drain or {}).get("sr_ld") or (_cr_drain or {}).get("output_data_summery")).strip()
+                    if len(_raw_drain) < 400 and len(_sum_drain) <= 10:
+                        in_flight_domains.discard(domain_str)
+                        domain_queue.task_done()
+                        continue
 
 
                 # Guard RAM to prevent OOM without blocking pure outbound async network I/O on CPU spikes
@@ -7830,13 +8036,14 @@ async def Integrated_Extract_domains(
                     logging.error(f"Error in NIM producer for {domain} at row {row_number}: {ex}")
                     await summarized_queue.put((idx, row, ex, False))
                 finally:
+                    in_flight_domains.discard(domain_str)
                     domain_queue.task_done()
 
         # Stage 2: Paced Gemini Predictions & Tracxn Movements Consumer
         async def downstream_consumer_worker():
             nonlocal processed, success_count, fail_count, gemini_completed_count, tracxn_completed_count, pf_completed_count, eligible_completed_count
             while True:
-                if is_5am_ist_cutoff() or os.path.exists(STOP_FILE) or (is_pre_cutoff_window() and summarized_queue.empty()):
+                if is_5am_ist_cutoff() or os.path.exists(STOP_FILE) or (is_nim_drain_cutoff_window() and summarized_queue.empty()):
                     break
 
                 item = await summarized_queue.get()
@@ -8437,41 +8644,117 @@ async def Integrated_Extract_domains(
                 )
 
                 still_pending = []
-                for item in pending_tech_crawler_jobs:
-                    if os.path.exists(STOP_FILE):
-                        break
+                poll_sem = asyncio.Semaphore(max(12, min(32, num_nim_workers)))
+
+                async def _poll_and_process_one(item):
+                    nonlocal processed, success_count
+                    if os.path.exists(STOP_FILE) or is_5am_ist_cutoff():
+                        return item
                     if not isinstance(item, dict):
-                        continue
+                        return None
                     d = item.get("domain", "")
                     r_num = item.get("row", 0)
                     j_id = item.get("tc_job_id", "")
                     if not d or not j_id:
-                        continue
+                        return None
                     orig_row = item.get("rowData") or []
+                    async with poll_sem:
+                        try:
+                            c_ts = item.get("created_timestamp", time.time())
+                            track_res = await tc_client.check_job_status_with_cadence(session, j_id, c_ts)
+                            curr_status = track_res.get("status")
 
-                    try:
-                        c_ts = item.get("created_timestamp", time.time())
-                        track_res = await tc_client.check_job_status_with_cadence(session, j_id, c_ts)
-                        curr_status = track_res.get("status")
+                            if curr_status in ("SUCCESS", "FAILED"):
+                                logging.info(f"Tech Crawler job {j_id} for {d} resolved with status: {curr_status}")
+                                if len(orig_row) < TOTAL_SCHEMA_COLUMNS:
+                                    orig_row.extend([""] * (TOTAL_SCHEMA_COLUMNS - len(orig_row)))
+                                orig_row[COL_SCRAPING_STATUS] = curr_status
+                                orig_row[COL_SCRAPING_TYPE] = "Tech Crawler"
+                                LOCAL_CACHE.save_record(d, {
+                                    "tc_job_id": j_id,
+                                    "tc_status": curr_status,
+                                    "scraping_type": "Tech Crawler",
+                                    "tc_final_url": track_res.get("final_url", ""),
+                                    "tc_s3_html": track_res.get("s3_html", ""),
+                                    "tc_s3_markdown": track_res.get("s3_markdown", ""),
+                                    "tc_http_status": str(track_res.get("http_status", "")),
+                                    "tc_signals": str(track_res.get("signals", "")),
+                                })
+                                await Integrated_Process_domain(
+                                    session, d, r_num, client, semaphore, orig_row,
+                                    SHEET_ID, EXTRACTING_SHEET_NAME,
+                                    cache_id_IF_Prediction, token_IF_Prediction,
+                                    date_IF_Prediction, status_IF_Prediction,
+                                    exp_date_IF_Prediction, config_funnel_prompt,
+                                    config_funnel_id_prompt, config_funnel_name_prompt,
+                                    config_funnel_name_Feed_Cached_prompt,
+                                    config_funnel_name_Feed_Cached_API_Token,
+                                    config_funnel_name_Feed_Cached_Model,
+                                    config_funnel_name_Feed_Cached_Gen_Date,
+                                    config_funnel_name_Feed_Cached_Final_Status,
+                                    token_rotator,
+                                    created_timestamp=c_ts,
+                                    mode=mode
+                                )
+                                processed += 1
+                                success_count += 1
+                                return None
+                            return item
+                        except Exception as err:
+                            logging.error(f"Error polling job {j_id} for {d}: {err}")
+                            return item
 
-                        if curr_status in ("SUCCESS", "FAILED"):
-                            logging.info(f"Tech Crawler job {j_id} for {d} resolved with status: {curr_status}")
-                            if len(orig_row) < TOTAL_SCHEMA_COLUMNS:
-                                orig_row.extend([""] * (TOTAL_SCHEMA_COLUMNS - len(orig_row)))
-                            orig_row[COL_SCRAPING_STATUS] = curr_status
-                            orig_row[COL_SCRAPING_TYPE] = "Tech Crawler"
-                            LOCAL_CACHE.save_record(d, {
-                                "tc_job_id": j_id,
-                                "tc_status": curr_status,
-                                "scraping_type": "Tech Crawler",
-                                "tc_final_url": track_res.get("final_url", ""),
-                                "tc_s3_html": track_res.get("s3_html", ""),
-                                "tc_s3_markdown": track_res.get("s3_markdown", ""),
-                                "tc_http_status": str(track_res.get("http_status", "")),
-                                "tc_signals": str(track_res.get("signals", "")),
-                            })
+                poll_results = await asyncio.gather(
+                    *(_poll_and_process_one(it) for it in pending_tech_crawler_jobs),
+                    return_exceptions=True,
+                )
+                for orig_it, pr in zip(pending_tech_crawler_jobs, poll_results):
+                    if isinstance(pr, Exception):
+                        still_pending.append(orig_it)
+                    elif pr is not None:
+                        still_pending.append(pr)
+
+                pending_tech_crawler_jobs = still_pending
+                update_progress_file(
+                    processed, total_domains, success_count, fail_count,
+                    phase="Tech Crawler Polling & Processing",
+                    stage_details=f"Parallel poll round complete ({len(pending_tech_crawler_jobs)} still pending)",
+                    pending_tc=len(pending_tech_crawler_jobs),
+                    mode=mode
+                )
+                if pending_tech_crawler_jobs:
+                    retry_wait_sec = 900  # Constant 15 minutes per user directive
+
+        # Pre-exit 100% Completeness Audit Sweep: catch any domain that still lacks both a
+        # terminal scraping rejection and a NIM attempt before cutoff so Processed == 100% Picked.
+        if not is_5am_ist_cutoff() and not is_nim_drain_cutoff_window() and not os.path.exists(STOP_FILE):
+            stragglers = []
+            seen_stragglers = set()
+            for idx_s, r_s in enumerate(pf_data):
+                if not r_s or not r_s[0] or is_row_fully_completed(r_s):
+                    continue
+                ds = safe_str(r_s[0]).strip().lower()
+                if not ds or ds in seen_stragglers:
+                    continue
+                seen_stragglers.add(ds)
+                cs = LOCAL_CACHE.get_record(ds) if 'LOCAL_CACHE' in globals() else None
+                cs = cs if isinstance(cs, dict) else {}
+                st_cl = safe_str(cs.get("engineClearedStatus")).strip().upper()
+                st_nim = safe_str(cs.get("summary_status")).strip().upper()
+                if st_cl in TERMINAL_SKIP_STATUSES or st_nim in ("SUCCESS", "NO_CONTENT", "FAILED_NO_CONTENT"):
+                    continue
+                stragglers.append((start_row_num + idx_s, r_s, ds))
+            if stragglers:
+                logging.info(f"🔍 [Completeness Sweep] Catching {len(stragglers)} remaining unprocessed domains to reach 100% Processed...")
+                comp_sem = asyncio.Semaphore(max(8, min(24, num_nim_workers)))
+
+                async def _finish_straggler(r_num_s, r_data_s, d_str_s):
+                    async with comp_sem:
+                        if is_5am_ist_cutoff() or is_nim_drain_cutoff_window() or os.path.exists(STOP_FILE):
+                            return
+                        try:
                             await Integrated_Process_domain(
-                                session, d, r_num, client, semaphore, orig_row,
+                                session, d_str_s, r_num_s, client, semaphore, r_data_s,
                                 SHEET_ID, EXTRACTING_SHEET_NAME,
                                 cache_id_IF_Prediction, token_IF_Prediction,
                                 date_IF_Prediction, status_IF_Prediction,
@@ -8483,28 +8766,12 @@ async def Integrated_Extract_domains(
                                 config_funnel_name_Feed_Cached_Gen_Date,
                                 config_funnel_name_Feed_Cached_Final_Status,
                                 token_rotator,
-                                created_timestamp=c_ts,
-                                mode=mode
+                                mode=mode,
                             )
-                            processed += 1
-                            success_count += 1
-                            remaining_pending = len(still_pending) + (len(pending_tech_crawler_jobs) - 1)
-                            update_progress_file(
-                                processed, total_domains, success_count, fail_count,
-                                phase="Tech Crawler Polling & Processing",
-                                stage_details=f"Resolved job for {d} ({remaining_pending} pending)",
-                                pending_tc=remaining_pending,
-                                mode=mode
-                            )
-                        else:
-                            still_pending.append(item)
-                    except Exception as err:
-                        logging.error(f"Error polling job {j_id} for {d}: {err}")
-                        still_pending.append(item)
+                        except Exception as sc_err:
+                            logging.debug(f"Completeness sweep error for {d_str_s}: {sc_err}")
 
-                pending_tech_crawler_jobs = still_pending
-                if pending_tech_crawler_jobs:
-                    retry_wait_sec = 900  # Constant 15 minutes per user directive
+                await asyncio.gather(*(_finish_straggler(rn, rd, ds) for rn, rd, ds in stragglers), return_exceptions=True)
 
 #**************************** Domain Rejection + Tagging *********************************
 

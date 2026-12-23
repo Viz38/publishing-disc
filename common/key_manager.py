@@ -448,7 +448,7 @@ class TracxnKeyManager:
             logger.warning(f"Error reloading tokens from env: {e}")
             return len(self.tokens)
 
-    def acquire_sync(self, token: Optional[str] = None, timeout: float = 45.0) -> str:
+    def acquire_sync(self, token: Optional[str] = None, timeout: float = 90.0) -> str:
         """
         Synchronously acquires permission to make an API call using the given token (or next available).
         Blocks/sleeps if the token is currently at its rate ceiling, rotating across candidates first.
@@ -505,11 +505,11 @@ class TracxnKeyManager:
 
             time.sleep(min(wait_time, 0.5))
 
-    async def acquire(self, token: Optional[str] = None, timeout: float = 45.0) -> str:
+    async def acquire(self, token: Optional[str] = None, timeout: float = 90.0) -> str:
         """
         Asynchronously acquires permission to make an API call using the given token (or next available).
         Sleeps asynchronously if all candidate tokens are currently saturated.
-        Times out after `timeout` seconds (default 45s) and returns "" if no tokens available.
+        Times out after `timeout` seconds (default 90s, > 60s sliding window) and returns "" if no tokens available.
         """
         tok = token or self.get_next_token()
         start_time = time.time()

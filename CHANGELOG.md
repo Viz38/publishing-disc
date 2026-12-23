@@ -1,6 +1,32 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-23] 100% Processing & High-Yield Scraping Revamp (9 Root-Cause Fixes)
+Files changed:
+- `common/waterfall_scraper.py` (fixed `"Redirecting"` vs `"REDIRECTING"` Tier-0 case mismatch; added `async_dns_resolve_check` and `batch_dns_prefilter` with `www.` retry and timeout fail-open; added `curl_cffi` Chrome TLS Tier 0 with graceful `aiohttp` fallback; added `_is_bot_challenge_or_js_shell` to reject Cloudflare/SPA interstitials at Tier 0/1; offloaded `_usable_text_len` to `asyncio.to_thread`; added out-of-band `PersistentCamoufoxPool` with `block_images=False` on stealth and cancellation-safe teardown on both Playwright/Camoufox pools; hardened `_try_scrapling` with `verify=False, retries=1, timeout`; updated `probe_homepage_for_tc` to distinguish `dns_failed=True` from live-DNS `PROBE_FAILED` so live WAF/403 sites escalate to Tech Crawler)
+- `common/tech_crawler.py` (added per-loop bounded `_api_semaphore` around TC API calls; changed transient token-busy/5xx/network errors in `track_job_id` to retain `PROCESSING` instead of marking working domains permanently `FAILED` / `"No valid Tracxn token available"`; added `s3_fetch_failed` flag to `track_multi_jobs_and_aggregate`)
+- `common/key_manager.py` (bumped `TracxnKeyManager.acquire` / `acquire_sync` default timeout from `45.0s` to `90.0s` so callers cleanly outlast the 60s sliding window)
+- `common/local_cache.py` (added staged nightly wind-down helpers `is_tc_gen_cutoff_window` >= 22:45 IST and `is_nim_drain_cutoff_window` >= 23:45 IST)
+- `common/pipeline_engine.py` (replaced blunt `batch_processed_domains` silent drop with startup dedupe + `in_flight_domains` so re-queued domains from TC reconcile / 30-min recheck always flow through NIM -> Gemini -> Publish; removed wasteful 1ms post-generate immediate track poll in `reconcile_existing_tech_crawler_jobs`; re-queued non-DNS-dead TC `FAILED` & `s3_fetch_failed` rows for Waterfall fallback in both reconcile and 30-min recheck; wired Tier -1 async DNS pre-filter at startup; decoupled fast HTTP Waterfall concurrency (`MAX_HTTP_SCRAPERS=40`) from browser semaphores (`4` each); added optional `SCRAPING_STRATEGY` (`tc_first` default, `local_first` opt-in) while preserving 18 sub-page defaults; parallelized 15-min `pending_tech_crawler_jobs` polling loop via `asyncio.gather` + semaphore; added 22:45 TC-gen cutoff, 23:30-23:45 scraped-only NIM drain window, and pre-exit 100% completeness sweep)
+- `common/advance_precrawl.py` (wired Tier -1 async DNS pre-filter; fixed inverted logic so live-DNS `PROBE_FAILED` sites escalate to Tech Crawler instead of being killed as `NOT WORKING`; honored `SCRAPING_STRATEGY` and `TC_MAX_INTERNAL_PAGES` / `WATERFALL_MAX_SUBPAGES` env vars)
+- `requirements.txt` (added `curl_cffi>=0.7.0`)
+- `.env.example` (documented scraping strategy, sub-page, and concurrency env tunables)
+Reason:
+Eliminate silent re-queue drops, Tracxn token-cooldown false `FAILED` losses (`5,004` domains), sequential TC polling stalls (`4,285` Sheet 2 rows), Tier-0 redirect browser waste (`72` worker-hrs/day), and premature `23:30` NIM aborts so `Total Domains Processed` reaches `~100%` of `Total Domains Picked` and working `>= 400`-char websites flow reliably into Curation.
+Related tests:
+- `pytest -v Temp_Test/test_scraping_revamp_100pct.py Temp_Test/test_mis_snapshot_api.py Temp_Test/test_mis_template_telemetry.py Temp_Test/test_non_p0_feed_yes_cpt_routing.py Temp_Test/test_feed_check_retry_and_gemini_tracker.py Temp_Test/test_company_name_only_gate.py Temp_Test/test_mis_reporter_guard.py Temp_Test/test_required_priority_pages.py`
+- Live 20-domain benchmark (`Temp_Test/benchmark_scraping_revamp_live.py`)
+
+## [2026-12-23] Fix Central MIS CDP Source Keys, Rolling `<= 100%` Caps, and Type A1 `1W`/`1M` Fallback
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_template_layout.js` (fixed swapped `mk(src, d, key)` parameter order in `_makeCdpFieldBlock_` so §3 `Source: *` rows resolve `cdp_<field>_src_<src>` and display proper descriptions)
+- `Temp_Test/mis_email_clasp/mis_template_writers.js` (capped `s2_fv_pass <= feed_pred`, `s2_sent_forward <= acc`, `s4_dp0 <= max(0, acc - (dp4+dp3+dp2+dp1))`, and Feed Prompts `sumWin` `acc <= pred` so legacy pre-Option-A Longlist rows never exceed `100%`; added `m.pub_type_a` fallback for `s6_a1` on `1W`/`1M` rolling averages)
+- `Temp_Test/test_mis_template_redesign.cjs` (added unit assertions covering `_makeCdpFieldBlock_` keys, `cdp_source_stats` wiring, rolling `<= 100%` caps, and `Type A1` fallback)
+Reason:
+Ensure §3 CDP source rows populate from `cdp_source_stats`, eliminate historical `> 100%` rolling averages (`107.5%` on FWD `0/4 Added` `1M` and `100.7%`/`101.8%` on OR Feed Validation), and populate `1W`/`1M` for `Type A1` Published Domains without altering user formatting.
+Related tests:
+- `node Temp_Test/test_mis_template_redesign.cjs && node Temp_Test/test_mis_integrity_v2.cjs` (`12/12 passed`)
+
 ## [2026-12-23] Gate `feed_rejected` and `feed_stats` on `b == "accepted"`
 Files changed:
 - `common/mis_snapshot_api.py` (moved `m["feed_rejected"]` inside `if b == "accepted"` → `if r["has_feed"]` and gated `feed_stats` on `b == "accepted"`)

@@ -81,6 +81,26 @@ class TechCrawlerClient:
     def __init__(self, token: Optional[str] = None, token_rotator: Optional[Any] = None):
         self.static_token = token
         self.token_rotator = token_rotator
+        self._api_sems: Dict[int, asyncio.Semaphore] = {}
+
+    def _get_api_semaphore(self) -> asyncio.Semaphore:
+        """
+        Bounded per-loop concurrency guard for Tracxn Tech Crawler API calls.
+        Prevents 50+ concurrent workers from stampeding a 4-token pool and triggering
+        45-90s acquire() timeouts.
+        """
+        try:
+            loop_key = id(asyncio.get_running_loop())
+        except RuntimeError:
+            loop_key = 0
+        sem = self._api_sems.get(loop_key)
+        if sem is None:
+            tok_cnt = len(getattr(self.token_rotator, "tokens", []) or []) if self.token_rotator is not None else 2
+            default_lim = max(4, min(8, max(1, tok_cnt) * 2))
+            limit = max(1, int(os.getenv("TC_API_MAX_CONCURRENCY", str(default_lim))))
+            sem = asyncio.Semaphore(limit)
+            self._api_sems[loop_key] = sem
+        return sem
 
     def get_token(self) -> str:
         if self.token_rotator is not None:
@@ -136,37 +156,38 @@ class TechCrawlerClient:
         }
 
         max_attempts = max(3, len(getattr(self.token_rotator, "tokens", []))) if self.token_rotator else 3
-        for attempt in range(max_attempts):
-            tok = await self._acquire_token()
-            if not tok:
-                logger.error(f"No valid Tracxn token available for generate_job_id on {clean_url}")
-                return None
-            try:
-                async with session.post(
-                    self.GENERATE_URL,
-                    json=payload,
-                    headers=self._headers(tok),
-                    timeout=aiohttp.ClientTimeout(total=30),
-                ) as resp:
-                    if resp.status in (200, 201, 202):
-                        data = await resp.json()
-                        job_id = data.get("jobId")
-                        logger.info(f"Generated Tech Crawler Job ID for {clean_url}: {job_id}")
-                        return job_id
-                    elif resp.status in (401, 403, 429) and self.token_rotator is not None:
-                        self._handle_token_error(tok, resp.status)
-                        logger.warning(
-                            f"Tech Crawler generate token ...{tok[-6:]} returned status {resp.status}. "
-                            f"Retrying with next active token (attempt {attempt+1}/{max_attempts})..."
-                        )
-                        continue
-                    else:
-                        text = await resp.text()
-                        logger.warning(f"Failed to generate Tech Crawler Job ID ({resp.status}): {text}")
-                        return None
-            except Exception as e:
-                logger.error(f"Error calling Tech Crawler generate API for {clean_url}: {e}")
-                return None
+        async with self._get_api_semaphore():
+            for attempt in range(max_attempts):
+                tok = await self._acquire_token()
+                if not tok:
+                    logger.warning(f"Tracxn token pool temporarily busy for generate_job_id on {clean_url}; skipping this attempt.")
+                    return None
+                try:
+                    async with session.post(
+                        self.GENERATE_URL,
+                        json=payload,
+                        headers=self._headers(tok),
+                        timeout=aiohttp.ClientTimeout(total=30),
+                    ) as resp:
+                        if resp.status in (200, 201, 202):
+                            data = await resp.json()
+                            job_id = data.get("jobId")
+                            logger.info(f"Generated Tech Crawler Job ID for {clean_url}: {job_id}")
+                            return job_id
+                        elif resp.status in (401, 403, 429) and self.token_rotator is not None:
+                            self._handle_token_error(tok, resp.status)
+                            logger.warning(
+                                f"Tech Crawler generate token ...{tok[-6:]} returned status {resp.status}. "
+                                f"Retrying with next active token (attempt {attempt+1}/{max_attempts})..."
+                            )
+                            continue
+                        else:
+                            text = await resp.text()
+                            logger.warning(f"Failed to generate Tech Crawler Job ID ({resp.status}): {text}")
+                            return None
+                except Exception as e:
+                    logger.error(f"Error calling Tech Crawler generate API for {clean_url}: {e}")
+                    return None
         return None
 
     async def track_job_id(
@@ -195,65 +216,82 @@ class TechCrawlerClient:
         payload = {"jobId": job_id}
         max_attempts = max(3, len(getattr(self.token_rotator, "tokens", []))) if self.token_rotator else 3
 
-        for attempt in range(max_attempts):
-            tok = await self._acquire_token()
-            if not tok:
-                result["status"] = "FAILED"
-                result["error_reason"] = "No valid Tracxn token available"
-                return result
+        async with self._get_api_semaphore():
+            for attempt in range(max_attempts):
+                tok = await self._acquire_token()
+                if not tok:
+                    # Transient local rate-limit saturation: NEVER mark the website permanently FAILED.
+                    logger.warning(
+                        f"Tracxn token pool temporarily busy for track_job_id({job_id}); retaining PROCESSING."
+                    )
+                    result["status"] = "PROCESSING"
+                    result["error_reason"] = ""
+                    return result
 
-            try:
-                async with session.post(
-                    self.TRACK_URL,
-                    json=payload,
-                    headers=self._headers(tok),
-                    timeout=aiohttp.ClientTimeout(total=30),
-                ) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        result["status"] = data.get("status", "")
-                        result["last_updated_at"] = data.get("lastUpdatedAt", "")
+                try:
+                    async with session.post(
+                        self.TRACK_URL,
+                        json=payload,
+                        headers=self._headers(tok),
+                        timeout=aiohttp.ClientTimeout(total=30),
+                    ) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            result["status"] = data.get("status", "")
+                            result["last_updated_at"] = data.get("lastUpdatedAt", "")
 
-                        output = data.get("output") or {}
-                        inp = data.get("input") or {}
-                        result["final_url"] = output.get("finalUrl", "")
-                        result["url"] = str(
-                            data.get("url")
-                            or (inp.get("url") if isinstance(inp, dict) else "")
-                            or output.get("url")
-                            or result["final_url"]
-                            or ""
-                        ).strip()
-                        result["s3_html"] = output.get("html", "")
-                        result["s3_markdown"] = output.get("markdown", "")
-                        result["http_status"] = str(output.get("pageHttpStatus", "") or "")
-                        result["signals"] = str(output.get("signals", "") or "")
+                            output = data.get("output") or {}
+                            inp = data.get("input") or {}
+                            result["final_url"] = output.get("finalUrl", "")
+                            result["url"] = str(
+                                data.get("url")
+                                or (inp.get("url") if isinstance(inp, dict) else "")
+                                or output.get("url")
+                                or result["final_url"]
+                                or ""
+                            ).strip()
+                            result["s3_html"] = output.get("html", "")
+                            result["s3_markdown"] = output.get("markdown", "")
+                            result["http_status"] = str(output.get("pageHttpStatus", "") or "")
+                            result["signals"] = str(output.get("signals", "") or "")
 
-                        err_c, err_r = extract_tc_error_details(data)
-                        result["error_code"] = err_c
-                        result["error_reason"] = err_r
-                        return result
-                    elif resp.status in (401, 403, 429) and self.token_rotator is not None:
-                        self._handle_token_error(tok, resp.status)
-                        logger.warning(
-                            f"Track Job API token ...{tok[-6:]} returned status {resp.status}. "
-                            f"Retrying with next active token (attempt {attempt+1}/{max_attempts})..."
-                        )
-                        continue
-                    else:
-                        text = await resp.text()
-                        logger.warning(f"Track Job API returned status {resp.status} for {job_id}: {text}")
-                        result["status"] = "FAILED"
-                        result["error_code"] = str(resp.status)
-                        result["error_reason"] = text
-                        return result
-            except Exception as e:
-                logger.error(f"Error querying Tech Crawler track API for {job_id}: {e}")
-                result["status"] = "FAILED"
-                result["error_reason"] = str(e)
-                return result
-        result["status"] = "FAILED"
-        result["error_reason"] = "Exhausted token retries for track_job_id"
+                            err_c, err_r = extract_tc_error_details(data)
+                            result["error_code"] = err_c
+                            result["error_reason"] = err_r
+                            return result
+                        elif resp.status in (401, 403, 429) and self.token_rotator is not None:
+                            self._handle_token_error(tok, resp.status)
+                            logger.warning(
+                                f"Track Job API token ...{tok[-6:]} returned status {resp.status}. "
+                                f"Retrying with next active token (attempt {attempt+1}/{max_attempts})..."
+                            )
+                            continue
+                        elif resp.status in (500, 502, 503, 504):
+                            text = await resp.text()
+                            logger.warning(
+                                f"Transient Track Job API HTTP {resp.status} for {job_id} (attempt {attempt+1}/{max_attempts}); retaining PROCESSING."
+                            )
+                            if attempt < max_attempts - 1:
+                                await asyncio.sleep(1.0)
+                                continue
+                            result["status"] = "PROCESSING"
+                            result["error_reason"] = ""
+                            return result
+                        else:
+                            text = await resp.text()
+                            logger.warning(f"Track Job API returned status {resp.status} for {job_id}: {text}")
+                            result["status"] = "FAILED"
+                            result["error_code"] = str(resp.status)
+                            result["error_reason"] = text
+                            return result
+                except Exception as e:
+                    logger.warning(f"Transient error querying Tech Crawler track API for {job_id}: {e}")
+                    result["status"] = "PROCESSING"
+                    result["error_reason"] = ""
+                    return result
+        logger.warning(f"Exhausted transient token retries for track_job_id({job_id}); retaining PROCESSING.")
+        result["status"] = "PROCESSING"
+        result["error_reason"] = ""
         return result
 
     async def check_job_status_with_cadence(
@@ -335,38 +373,39 @@ class TechCrawlerClient:
 
         payload = {"url": s3_url}
         retries = max(max_retries, len(getattr(self.token_rotator, "tokens", []))) if self.token_rotator else max_retries
-        for attempt in range(retries):
-            tok = await self._acquire_token()
-            if not tok:
-                return None
-            try:
-                async with session.post(
-                    self.S3_SIGN_URL,
-                    json=payload,
-                    headers=self._headers(tok),
-                    timeout=aiohttp.ClientTimeout(total=30),
-                ) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        return data.get("url")
-                    elif resp.status in (401, 403, 429):
-                        self._handle_token_error(tok, resp.status)
-                        text = await resp.text()
-                        logger.warning(f"S3 signed URL generation attempt {attempt+1}/{retries} failed ({resp.status}): {text}")
-                        if attempt < retries - 1:
-                            await asyncio.sleep(0.1)
-                            continue
-                        return None
-                    else:
-                        text = await resp.text()
-                        logger.warning(f"S3 signed URL generation failed ({resp.status}): {text}")
-                        return None
-            except Exception as e:
-                logger.error(f"Error getting signed S3 URL for {s3_url} (attempt {attempt+1}): {e}")
-                if attempt < max_retries - 1:
-                    await asyncio.sleep(0.5)
-                    continue
-                return None
+        async with self._get_api_semaphore():
+            for attempt in range(retries):
+                tok = await self._acquire_token()
+                if not tok:
+                    return None
+                try:
+                    async with session.post(
+                        self.S3_SIGN_URL,
+                        json=payload,
+                        headers=self._headers(tok),
+                        timeout=aiohttp.ClientTimeout(total=30),
+                    ) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            return data.get("url")
+                        elif resp.status in (401, 403, 429):
+                            self._handle_token_error(tok, resp.status)
+                            text = await resp.text()
+                            logger.warning(f"S3 signed URL generation attempt {attempt+1}/{retries} failed ({resp.status}): {text}")
+                            if attempt < retries - 1:
+                                await asyncio.sleep(0.1)
+                                continue
+                            return None
+                        else:
+                            text = await resp.text()
+                            logger.warning(f"S3 signed URL generation failed ({resp.status}): {text}")
+                            return None
+                except Exception as e:
+                    logger.error(f"Error getting signed S3 URL for {s3_url} (attempt {attempt+1}): {e}")
+                    if attempt < max_retries - 1:
+                        await asyncio.sleep(0.5)
+                        continue
+                    return None
         return None
 
     async def fetch_raw_markdown(
@@ -554,13 +593,20 @@ class TechCrawlerClient:
                 st = str(tr.get("status") or "").strip().upper()
                 md_text = ""
                 html_text = ""
+                s3_fetch_failed = False
                 if st == "SUCCESS":
                     s3_md = tr.get("s3_markdown") or ""
                     s3_html = tr.get("s3_html") or ""
                     if fetch_markdown and s3_md and is_valid_s3_url(s3_md):
                         signed_md = await self.get_signed_s3_url(session, s3_md)
                         if signed_md:
-                            md_text = (await self.fetch_raw_markdown(session, signed_md) or "").strip()
+                            raw_md = await self.fetch_raw_markdown(session, signed_md)
+                            if raw_md is None:
+                                s3_fetch_failed = True
+                            else:
+                                md_text = raw_md.strip()
+                        else:
+                            s3_fetch_failed = True
                     if fetch_html and s3_html and is_valid_s3_url(s3_html):
                         signed_h = await self.get_signed_s3_url(session, s3_html)
                         if signed_h:
@@ -568,6 +614,7 @@ class TechCrawlerClient:
                 tr["_job_id"] = jid
                 tr["_md_text"] = md_text
                 tr["_html_text"] = html_text
+                tr["_s3_fetch_failed"] = s3_fetch_failed
                 return tr
 
         results = await asyncio.gather(*[_check_one(j) for j in job_ids], return_exceptions=True)
@@ -587,6 +634,7 @@ class TechCrawlerClient:
 
         any_processing = False
         any_success = False
+        any_s3_fetch_failed = False
         failed_urls: List[str] = []
         seen_failed_urls = set()
         failed_count = 0
@@ -623,6 +671,8 @@ class TechCrawlerClient:
             st = str(res.get("status") or "").strip().upper()
             if st == "PROCESSING":
                 any_processing = True
+            if res.get("_s3_fetch_failed"):
+                any_s3_fetch_failed = True
             f_url = str(res.get("final_url") or "").strip()
             res_url = str(res.get("url") or "").strip()
             http_val = str(res.get("http_status") or "").strip()
@@ -697,5 +747,6 @@ class TechCrawlerClient:
             "failed_urls": failed_urls,
             "failed_count": failed_count,
             "has_unknown_failed_url": has_unknown_failed_url,
+            "s3_fetch_failed": any_s3_fetch_failed,
             "total_jobs": len(job_ids),
         }

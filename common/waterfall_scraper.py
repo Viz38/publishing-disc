@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 import logging
 import os
 import re
+import socket
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urldefrag
 import aiohttp
@@ -14,6 +15,13 @@ from common.raw_data_cleaner import (
 )
 
 logger = logging.getLogger(__name__)
+
+try:
+    from curl_cffi.requests import AsyncSession as CurlCffiAsyncSession
+    CURL_CFFI_AVAILABLE = True
+except ImportError:
+    CurlCffiAsyncSession = None  # type: ignore[assignment]
+    CURL_CFFI_AVAILABLE = False
 
 # Cap HTTP response reads to 2 MB so giant pages/blobs never spike RAM or BeautifulSoup CPU
 MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
@@ -177,17 +185,32 @@ class PersistentPlaywrightPool:
                     crashed = True
             raise
         finally:
-            if page is not None:
+            async def _safe_teardown(_p=page, _c=context, _cr=crashed):
+                if _p is not None:
+                    try:
+                        await _p.close()
+                    except Exception:
+                        pass
+                if _c is not None:
+                    try:
+                        await _c.close()
+                    except Exception:
+                        pass
                 try:
-                    await page.close()
+                    await self._release_context_slot(crashed=_cr)
                 except Exception:
-                    pass
-            if context is not None:
-                try:
-                    await context.close()
-                except Exception:
-                    pass
-            await self._release_context_slot(crashed=crashed)
+                    self._active_contexts = max(0, self._active_contexts - 1)
+
+            try:
+                cur_task = asyncio.current_task()
+                if cur_task is not None and hasattr(cur_task, "cancelling") and cur_task.cancelling():
+                    # Task is being cancelled (e.g. outer wait_for timeout): fire-and-forget teardown
+                    # without swallowing CancelledError so Python 3.11+ wait_for converts it to TimeoutError cleanly.
+                    asyncio.create_task(_safe_teardown())
+                else:
+                    await _safe_teardown()
+            except Exception:
+                self._active_contexts = max(0, self._active_contexts - 1)
 
     async def close(self) -> None:
         async with self._get_lock():
@@ -213,6 +236,229 @@ def _get_playwright_pool() -> PersistentPlaywrightPool:
         pool = PersistentPlaywrightPool(max_pages_per_browser=max_pages)
         _PLAYWRIGHT_POOLS[key] = pool
     return pool
+
+
+class PersistentCamoufoxPool:
+    """
+    Out-of-band persistent Camoufox browser pool per event loop.
+    Avoids cold-booting a Firefox binary on every URL, recycles automatically after
+    `max_pages_per_browser` navigations or high system RAM (>88%), and ensures
+    strict `page.close()` cleanup in `try/finally`.
+    """
+
+    def __init__(
+        self,
+        max_pages_per_browser: int = 80,
+        stealth: bool = False,
+        block_images: Optional[bool] = None,
+        launcher_fn: Optional[Callable[[], Any]] = None,
+    ):
+        self.max_pages_per_browser = max(1, int(max_pages_per_browser))
+        self.stealth = bool(stealth)
+        # Stealth mode keeps images enabled (block_images=False) so WAFs checking asset loads are not tripped
+        self.block_images = (not self.stealth) if block_images is None else bool(block_images)
+        self._launcher_fn = launcher_fn
+        self._cm = None
+        self._browser = None
+        self._pages_served = 0
+        self._active_pages = 0
+        self._recycle_pending = False
+        self._lock: Optional[asyncio.Lock] = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    async def _close_browser_unlocked(self) -> None:
+        cm = self._cm
+        browser = self._browser
+        self._cm = None
+        self._browser = None
+        self._pages_served = 0
+        self._recycle_pending = False
+        if cm is not None:
+            try:
+                await cm.__aexit__(None, None, None)
+                return
+            except Exception:
+                pass
+        if browser is not None:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _ram_exceeded() -> bool:
+        try:
+            import psutil
+            return float(psutil.virtual_memory().percent) > 88.0
+        except Exception:
+            return False
+
+    async def _ensure_browser(self):
+        async with self._get_lock():
+            if self._browser is not None:
+                if (self._recycle_pending or self._ram_exceeded()) and self._active_pages == 0:
+                    await self._close_browser_unlocked()
+            if self._browser is None:
+                if self._launcher_fn is not None:
+                    self._browser = await self._launcher_fn()
+                else:
+                    from camoufox.async_api import AsyncCamoufox
+                    self._cm = AsyncCamoufox(
+                        headless=True,
+                        humanize=self.stealth,
+                        block_images=self.block_images,
+                        i_know_what_im_doing=True,
+                    )
+                    self._browser = await self._cm.__aenter__()
+                self._pages_served = 0
+                self._recycle_pending = False
+            self._active_pages += 1
+            self._pages_served += 1
+            if self._pages_served >= self.max_pages_per_browser:
+                self._recycle_pending = True
+            return self._browser
+
+    async def _release_page_slot(self, crashed: bool = False) -> None:
+        async with self._get_lock():
+            self._active_pages = max(0, self._active_pages - 1)
+            if (crashed or self._recycle_pending or self._ram_exceeded()) and self._active_pages == 0:
+                await self._close_browser_unlocked()
+
+    @asynccontextmanager
+    async def acquire_page(self):
+        browser = await self._ensure_browser()
+        page = None
+        crashed = False
+        try:
+            page = await browser.new_page()
+            yield page
+        except Exception:
+            crashed = True
+            raise
+        finally:
+            async def _safe_camoufox_teardown(_p=page, _cr=crashed):
+                if _p is not None:
+                    try:
+                        await _p.close()
+                    except Exception:
+                        pass
+                try:
+                    await self._release_page_slot(crashed=_cr)
+                except Exception:
+                    self._active_pages = max(0, self._active_pages - 1)
+
+            try:
+                cur_task = asyncio.current_task()
+                if cur_task is not None and hasattr(cur_task, "cancelling") and cur_task.cancelling():
+                    asyncio.create_task(_safe_camoufox_teardown())
+                else:
+                    await _safe_camoufox_teardown()
+            except Exception:
+                self._active_pages = max(0, self._active_pages - 1)
+
+    async def close(self) -> None:
+        async with self._get_lock():
+            await self._close_browser_unlocked()
+
+
+_CAMOUFOX_POOLS: Dict[Tuple[int, bool], PersistentCamoufoxPool] = {}
+
+
+def _get_camoufox_pool(stealth: bool = False) -> PersistentCamoufoxPool:
+    loop = asyncio.get_running_loop()
+    key = (id(loop), bool(stealth))
+    pool = _CAMOUFOX_POOLS.get(key)
+    if pool is None:
+        max_pages = max(10, int(os.getenv("CAMOUFOX_MAX_PAGES_PER_BROWSER", "80")))
+        pool = PersistentCamoufoxPool(
+            max_pages_per_browser=max_pages,
+            stealth=bool(stealth),
+            block_images=(not bool(stealth)),
+        )
+        _CAMOUFOX_POOLS[key] = pool
+    return pool
+
+
+_HARD_DNS_ERRNOS = frozenset(
+    e for e in (
+        getattr(socket, "EAI_NONAME", None),
+        getattr(socket, "EAI_NODATA", None),
+        getattr(socket, "EAI_FAIL", None),
+    )
+    if e is not None
+)
+
+
+async def async_dns_resolve_check(domain: str, timeout_sec: float = 4.0) -> bool:
+    """
+    Fast async DNS liveness pre-check.
+    Returns False ONLY on confirmed hard NXDOMAIN / NODATA on BOTH apex and `www.` host.
+    Returns True on success OR transient DNS timeout (fail-open so healthy slow domains
+    are never falsely rejected).
+    """
+    raw = str(domain or "").strip().lower()
+    if not raw:
+        return False
+    host = urlparse(raw if "://" in raw else f"https://{raw}").hostname or ""
+    host = host.strip().rstrip(".")
+    if not host or "." not in host:
+        return False
+
+    alt_host = host[4:] if host.startswith("www.") else f"www.{host}"
+    loop = asyncio.get_running_loop()
+
+    async def _resolve_one(h: str) -> Optional[bool]:
+        try:
+            res = await asyncio.wait_for(
+                loop.getaddrinfo(h, 80, type=socket.SOCK_STREAM),
+                timeout=timeout_sec,
+            )
+            return bool(res)
+        except socket.gaierror as ge:
+            if not _HARD_DNS_ERRNOS or ge.errno in _HARD_DNS_ERRNOS:
+                return False
+            # Transient lookup error (e.g. EAI_AGAIN) -> fail-open
+            return True
+        except asyncio.TimeoutError:
+            return None
+        except Exception:
+            return True
+
+    r1 = await _resolve_one(host)
+    if r1 is True or r1 is None:
+        return True
+    # Retry alternate host (`www.` <-> apex) before declaring confirmed dead DNS
+    r2 = await _resolve_one(alt_host)
+    if r2 is True or r2 is None:
+        return True
+    return False
+
+
+async def batch_dns_prefilter(
+    domains: List[str],
+    concurrency: int = 200,
+    timeout_sec: float = 4.0,
+) -> Dict[str, bool]:
+    """
+    Resolves a batch of domains concurrently via async DNS.
+    Returns `{domain_lower: True (alive/uncertain) | False (confirmed NXDOMAIN)}`.
+    """
+    unique = list(dict.fromkeys(str(d or "").strip().lower() for d in (domains or []) if str(d or "").strip()))
+    if not unique:
+        return {}
+    sem = asyncio.Semaphore(max(1, int(concurrency)))
+    results: Dict[str, bool] = {}
+
+    async def _check(dom: str) -> None:
+        async with sem:
+            results[dom] = await async_dns_resolve_check(dom, timeout_sec=timeout_sec)
+
+    await asyncio.gather(*(_check(d) for d in unique), return_exceptions=True)
+    return results
 
 
 # Prioritized internal page keywords matching Operations full-webpage requirements
@@ -653,16 +899,103 @@ class WaterfallScraper:
         return False
 
     @staticmethod
-    def _usable_text_len(html: Optional[str], url: str) -> int:
+    def _is_bot_challenge_or_js_shell(html: Optional[str], clean_text: str) -> bool:
+        """
+        Detects anti-bot interstitials ('One moment, please...', Cloudflare challenge)
+        and bare JS-only SPA shells (< 400 chars visible text) that return false 200 OK
+        at Tier 0/1 so fetch() escalates them to headless browser rendering.
+        """
+        txt_l = (clean_text or "").strip().lower()
+        hl = (html or "").lower()
+        if len(txt_l) < 700:
+            challenge_markers = (
+                "just a moment",
+                "one moment, please",
+                "checking your browser",
+                "attention required! | cloudflare",
+                "verify you are human",
+                "enable javascript and cookies",
+                "please enable cookies",
+                "ddos protection by",
+                "cf-browser-verification",
+                "ray id:",
+                "access denied",
+                "bot protection",
+                "sucuri website firewall",
+            )
+            if any(m in txt_l or m in hl for m in challenge_markers):
+                return True
+        if len(txt_l) < 400 and "<script" in hl:
+            spa_markers = (
+                'id="root"',
+                "id='root'",
+                'id="app"',
+                "id='app'",
+                'id="__next"',
+                'id="__nuxt"',
+                "enable javascript to run this app",
+                "you need to enable javascript",
+                "<noscript>",
+            )
+            if any(m in hl for m in spa_markers):
+                return True
+        return False
+
+    @staticmethod
+    def _usable_text_len(html: Optional[str], url: str, reject_challenges: bool = True) -> int:
         if WaterfallScraper._is_browser_or_proxy_error(html):
             return 0
         txt, _ = clean_html_to_text(html or "", url)
+        if reject_challenges and WaterfallScraper._is_bot_challenge_or_js_shell(html, txt):
+            return 0
         return len(txt.strip())
 
-    async def _try_http(
-        self, session: Optional[aiohttp.ClientSession], url: str, timeout_sec: float = 10.0
+    async def _try_curl_cffi(
+        self, url: str, timeout_sec: float = 12.0
     ) -> Tuple[Optional[str], str, Optional[Exception]]:
-        """Tier 0: Fast async HTTP GET."""
+        """Tier 0A: Chrome TLS/HTTP2 impersonation via curl_cffi (bypasses WAF TLS blocks)."""
+        if not CURL_CFFI_AVAILABLE or CurlCffiAsyncSession is None:
+            return None, "", None
+        try:
+            async with CurlCffiAsyncSession(impersonate="chrome", verify=False) as csession:
+                resp = await csession.get(
+                    url,
+                    headers=self.headers,
+                    timeout=timeout_sec,
+                    allow_redirects=True,
+                )
+                final_url = str(getattr(resp, "url", "") or url)
+                self.last_final_url = final_url
+                if self._is_external_redirect(url, final_url):
+                    return None, "REDIRECTING", None
+                if getattr(resp, "status_code", 0) == 200:
+                    ctype = str((getattr(resp, "headers", None) or {}).get("content-type", "") or "").lower()
+                    if any(ctype.startswith(p) for p in _BINARY_CONTENT_PREFIXES):
+                        return None, "", None
+                    raw_bytes = (getattr(resp, "content", b"") or b"")[:MAX_HTTP_BODY_BYTES]
+                    text = decode_html_bytes(raw_bytes, ctype) if raw_bytes else ""
+                    if text and text.strip():
+                        return text, "HTTP_TLS", None
+        except Exception as e:
+            return None, "", e
+        return None, "", None
+
+    async def _try_http(
+        self, session: Optional[aiohttp.ClientSession], url: str, timeout_sec: float = 12.0
+    ) -> Tuple[Optional[str], str, Optional[Exception]]:
+        """Tier 0: Fast async HTTP GET (curl_cffi Chrome TLS first, graceful aiohttp fallback)."""
+        if CURL_CFFI_AVAILABLE:
+            c_html, c_method, c_err = await self._try_curl_cffi(url, timeout_sec=timeout_sec)
+            if c_method == "REDIRECTING":
+                return None, "REDIRECTING", None
+            if c_html and c_html.strip():
+                return c_html, c_method, None
+            if is_permanent_network_error(c_err):
+                return None, "", c_err
+            # If curl_cffi already timed out on a dead/blackholed host, don't burn another 12s in aiohttp
+            if c_err is not None and ("timed out" in str(c_err).lower() or "timeout" in str(c_err).lower()):
+                return None, "", c_err
+
         if not session:
             return None, "", None
         try:
@@ -673,7 +1006,7 @@ class WaterfallScraper:
                 final_url = str(resp.url)
                 self.last_final_url = final_url
                 if self._is_external_redirect(url, final_url):
-                    return None, "Redirecting", None
+                    return None, "REDIRECTING", None
                 if resp.status == 200:
                     ctype = str(resp.headers.get("Content-Type", "") or "").lower()
                     if any(ctype.startswith(p) for p in _BINARY_CONTENT_PREFIXES):
@@ -687,19 +1020,30 @@ class WaterfallScraper:
         return None, "", None
 
     async def _try_scrapling(self, url: str, timeout_sec: float = 12.0) -> Tuple[Optional[str], str]:
-        """Tier 1: Scrapling fetcher fallback."""
+        """Tier 1: Scrapling fetcher fallback (verify=False, bounded timeout & retries=1)."""
         if not SCRAPLING_AVAILABLE:
             return None, ""
         loop = asyncio.get_running_loop()
         try:
             def _sync_fetch():
-                fetcher = Fetcher()
-                resp = fetcher.get(url)
-                return resp.text
+                try:
+                    resp = Fetcher.get(url, verify=False, timeout=timeout_sec, retries=1)
+                except TypeError:
+                    resp = Fetcher().get(url)
+                final_u = str(getattr(resp, "url", "") or "")
+                if final_u and self._is_external_redirect(url, final_u):
+                    self.last_final_url = final_u
+                    return None, "REDIRECTING"
+                status_c = getattr(resp, "status", 200)
+                if status_c and int(status_c) >= 400:
+                    return None, ""
+                return getattr(resp, "text", None), "Scrapling"
 
-            html = await asyncio.wait_for(
-                loop.run_in_executor(None, _sync_fetch), timeout=timeout_sec
+            html, meth = await asyncio.wait_for(
+                loop.run_in_executor(None, _sync_fetch), timeout=timeout_sec + 2.0
             )
+            if meth == "REDIRECTING":
+                return None, "REDIRECTING"
             if html and html.strip():
                 return html, "Scrapling"
         except Exception:
@@ -707,7 +1051,7 @@ class WaterfallScraper:
         return None, ""
 
     async def _try_camoufox(self, url: str, timeout_sec: float = 18.0) -> Tuple[Optional[str], str]:
-        """Tier 2: Camoufox basic headless browser (never downloads binary at runtime; strict page cleanup)."""
+        """Tier 3: Camoufox basic headless browser via out-of-band persistent pool."""
         if not CAMOUFOX_AVAILABLE or _CAMOUFOX_DISABLED_RUNTIME:
             return None, ""
         if not _is_camoufox_binary_installed():
@@ -715,28 +1059,22 @@ class WaterfallScraper:
             return None, ""
         try:
             async with _camoufox_semaphore:
-                from camoufox.async_api import AsyncCamoufox
-                async with AsyncCamoufox(
-                    headless=True, block_images=True, i_know_what_im_doing=True
-                ) as browser:
-                    page = await browser.new_page()
-                    try:
-                        await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
-                        content = await page.content()
-                        if content and content.strip():
-                            return content, "Camoufox Basic"
-                    finally:
-                        try:
-                            await page.close()
-                        except Exception:
-                            pass
+                pool = _get_camoufox_pool(stealth=False)
+                async with pool.acquire_page() as page:
+                    await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                    if self._is_external_redirect(url, page.url):
+                        self.last_final_url = page.url
+                        return None, "REDIRECTING"
+                    content = await page.content()
+                    if content and content.strip():
+                        return content, "Camoufox Basic"
         except Exception as exc:
             if _should_trip_camoufox_circuit(exc):
                 _disable_camoufox_for_runtime(str(exc)[:120])
         return None, ""
 
-    async def _try_camoufox_stealth(self, url: str, timeout_sec: float = 25.0) -> Tuple[Optional[str], str]:
-        """Tier 3: Camoufox stealth browser with humanize=True (never downloads binary at runtime; strict page cleanup)."""
+    async def _try_camoufox_stealth(self, url: str, timeout_sec: float = 22.0) -> Tuple[Optional[str], str]:
+        """Tier 4: Camoufox full stealth browser via persistent pool (block_images=False for WAF evasion)."""
         if not CAMOUFOX_AVAILABLE or _CAMOUFOX_DISABLED_RUNTIME:
             return None, ""
         if not _is_camoufox_binary_installed():
@@ -744,21 +1082,17 @@ class WaterfallScraper:
             return None, ""
         try:
             async with _camoufox_semaphore:
-                from camoufox.async_api import AsyncCamoufox
-                async with AsyncCamoufox(
-                    headless=True, humanize=True, block_images=True, i_know_what_im_doing=True
-                ) as browser:
-                    page = await browser.new_page()
-                    try:
-                        await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
-                        content = await page.content()
-                        if content and len(content.strip()) > 50:
-                            return content, "Camoufox Full Stealth"
-                    finally:
-                        try:
-                            await page.close()
-                        except Exception:
-                            pass
+                # Stealth pool uses humanize=True and block_images=False so WAF image-load checks pass
+                pool = _get_camoufox_pool(stealth=True)
+                async with pool.acquire_page() as page:
+                    await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                    await page.wait_for_timeout(1200)
+                    if self._is_external_redirect(url, page.url):
+                        self.last_final_url = page.url
+                        return None, "REDIRECTING"
+                    content = await page.content()
+                    if content and len(content.strip()) > 50:
+                        return content, "Camoufox Full Stealth"
         except Exception as exc:
             if _should_trip_camoufox_circuit(exc):
                 _disable_camoufox_for_runtime(str(exc)[:120])
@@ -807,58 +1141,71 @@ class WaterfallScraper:
         return None, ""
 
     async def fetch(
-        self, session: Optional[aiohttp.ClientSession], url: str, min_clean_chars: int = 100
+        self,
+        session: Optional[aiohttp.ClientSession],
+        url: str,
+        min_clean_chars: int = 100,
+        http_only: bool = False,
     ) -> Tuple[Optional[str], str]:
-        """Progressively try all tiers (HTTP -> Scrapling -> Camoufox -> Playwright) until valid HTML."""
+        """Progressively try all tiers (HTTP/curl_cffi -> Scrapling -> Playwright Pool -> Camoufox Pool) until valid HTML."""
         best_html: Optional[str] = None
         best_method: str = ""
         best_len: int = 0
 
-        def _consider(candidate_html: Optional[str], candidate_method: str) -> bool:
+        async def _consider(candidate_html: Optional[str], candidate_method: str, reject_challenges: bool = True) -> bool:
             nonlocal best_html, best_method, best_len
-            if self._is_browser_or_proxy_error(candidate_html):
+            if not candidate_html or self._is_browser_or_proxy_error(candidate_html):
                 return False
-            c_len = self._usable_text_len(candidate_html, url)
+            c_len = await asyncio.to_thread(self._usable_text_len, candidate_html, url, reject_challenges)
+            if c_len <= 0:
+                return False
             if best_html is None or c_len > best_len:
                 best_html = candidate_html
                 best_method = candidate_method
                 best_len = c_len
             return c_len >= min_clean_chars
 
-        # Tier 0: HTTP Requests
+        # Tier 0: Fast Async HTTP (curl_cffi Chrome TLS -> aiohttp)
         html, method, err = await self._try_http(session, url)
-        if method == "REDIRECTING":
-            return None, "Redirecting"
-        if _consider(html, method):
+        if str(method or "").upper() == "REDIRECTING":
+            return None, "REDIRECTING"
+        if await _consider(html, method, reject_challenges=True):
             return best_html, best_method
 
         if is_permanent_network_error(err) and best_html is None:
             return None, "FAILED_DNS"
 
-        # Tier 1: Scrapling
-        html, method = await self._try_scrapling(url)
-        if _consider(html, method):
-            return best_html, best_method
+        # Tier 1: Scrapling HTTP impersonation (skip duplicate curl_cffi timeout when curl_cffi already timed out at Tier 0)
+        tier0_timed_out = bool(CURL_CFFI_AVAILABLE and err is not None and ("timed out" in str(err).lower() or "timeout" in str(err).lower()))
+        if not tier0_timed_out:
+            html, method = await self._try_scrapling(url)
+            if str(method or "").upper() == "REDIRECTING":
+                return None, "REDIRECTING"
+            if await _consider(html, method, reject_challenges=True):
+                return best_html, best_method
 
-        # Tier 2: Camoufox Basic
-        html, method = await self._try_camoufox(url)
-        if method == "REDIRECTING":
-            return None, "Redirecting"
-        if _consider(html, method):
-            return best_html, best_method
+        if http_only:
+            return (best_html, best_method) if best_html else (None, "FAILED")
 
-        # Tier 3: Camoufox Full Stealth
-        html, method = await self._try_camoufox_stealth(url)
-        if method == "REDIRECTING":
-            return None, "Redirecting"
-        if _consider(html, method):
-            return best_html, best_method
-
-        # Tier 4: Headless Playwright Chromium
+        # Tier 2: Persistent Playwright Chromium Pool (fast JS/SPA render)
         html, method = await self._try_playwright(url)
-        if method == "REDIRECTING":
-            return None, "Redirecting"
-        if _consider(html, method):
+        if str(method or "").upper() == "REDIRECTING":
+            return None, "REDIRECTING"
+        if await _consider(html, method, reject_challenges=True):
+            return best_html, best_method
+
+        # Tier 3: Persistent Camoufox Basic Pool
+        html, method = await self._try_camoufox(url)
+        if str(method or "").upper() == "REDIRECTING":
+            return None, "REDIRECTING"
+        if await _consider(html, method, reject_challenges=True):
+            return best_html, best_method
+
+        # Tier 4: Persistent Camoufox Full Stealth Pool (images enabled for WAF bypass)
+        html, method = await self._try_camoufox_stealth(url)
+        if str(method or "").upper() == "REDIRECTING":
+            return None, "REDIRECTING"
+        if await _consider(html, method, reject_challenges=False):
             return best_html, best_method
 
         if best_html:
@@ -897,19 +1244,19 @@ class WaterfallScraper:
         else:
             start_url = domain_clean
 
-        # Attempt primary HTTPS URL
-        html, method = await self.fetch(session, start_url)
+        # Attempt primary HTTPS URL (escalate past <400-char JS shells on homepage)
+        html, method = await self.fetch(session, start_url, min_clean_chars=400)
 
-        if method in ("FAILED_DNS", "Redirecting"):
+        if str(method or "").upper() in ("FAILED_DNS", "REDIRECTING"):
             logger.info(f"Fast-failing domain {domain_clean} ({method}).")
-            return "", method
+            return "", str(method).upper()
 
         # Fallback to HTTP if HTTPS failed completely (and not a permanent DNS error)
         if not html and start_url.startswith("https://"):
             http_fallback = "http://" + start_url[8:]
-            html, method = await self.fetch(session, http_fallback)
-            if method in ("FAILED_DNS", "Redirecting"):
-                return "", method
+            html, method = await self.fetch(session, http_fallback, min_clean_chars=400)
+            if str(method or "").upper() in ("FAILED_DNS", "REDIRECTING"):
+                return "", str(method).upper()
             if html:
                 start_url = http_fallback
 
@@ -928,14 +1275,22 @@ class WaterfallScraper:
         if main_text:
             sections.append(f"--- PAGE: {start_url} ---\n{main_text}")
 
-        if scrape_subpages and inner_links and max_subpages > 0:
+        if scrape_subpages and inner_links and max_subpages > 0 and len(main_text) < self.max_chars:
             sub_urls = select_priority_internal_urls(inner_links, start_url, max_pages=max_subpages)
             if sub_urls:
-                sem = asyncio.Semaphore(4)
+                sem = asyncio.Semaphore(3)
+                # Fast HTTP/Scrapling-only subpage mode when homepage succeeded via HTTP (avoids 18x browser boots)
+                sub_http_only = str(method or "").upper() in ("HTTP", "HTTP_TLS", "SCRAPLING")
 
                 async def _fetch_sub(u: str) -> Tuple[str, str, str]:
                     async with sem:
-                        sub_html, _ = await self.fetch(session, u)
+                        try:
+                            sub_html, _ = await asyncio.wait_for(
+                                self.fetch(session, u, min_clean_chars=100, http_only=sub_http_only),
+                                timeout=15.0,
+                            )
+                        except asyncio.TimeoutError:
+                            return u, "", ""
                         if not sub_html:
                             return u, "", ""
                         sub_text, _ = await asyncio.to_thread(clean_html_to_text, sub_html, u)
@@ -943,12 +1298,16 @@ class WaterfallScraper:
 
                 sub_results = await asyncio.gather(*[_fetch_sub(u) for u in sub_urls], return_exceptions=True)
                 seen_texts = {main_text[:200]} if main_text else set()
+                cur_len = len(main_text)
                 for res in sub_results:
+                    if cur_len >= self.max_chars:
+                        break
                     if isinstance(res, tuple):
                         sub_u, sub_t, sub_h = res
                         if sub_t and len(sub_t) >= 40 and sub_t[:200] not in seen_texts:
                             seen_texts.add(sub_t[:200])
                             sections.append(f"--- PAGE: {sub_u} ---\n{sub_t}")
+                            cur_len += len(sub_t)
                             if sub_h:
                                 html_sections.append(sub_h)
 
@@ -964,23 +1323,26 @@ class WaterfallScraper:
     ) -> Dict[str, Any]:
         """
         Pre-TC homepage probe:
-          - Classifies REDIRECTING, PARKED, or NOT_WORKING before submitting to Tech Crawler.
-          - For WORKING domains, discovers up to `max_internal_pages` (default 10) prioritized
+          - Classifies REDIRECTING, PARKED, FAILED_DNS (`status="NOT_WORKING", dns_failed=True`),
+            or live-DNS probe miss (`status="PROBE_FAILED", dns_failed=False`) before TC submission.
+          - For WORKING domains, discovers up to `max_internal_pages` (default 18) prioritized
             internal URLs alongside the homepage so each page is submitted individually to TC.
         """
         domain_clean = str(domain or "").strip().lower()
         if not domain_clean:
-            return {"status": "NOT_WORKING", "final_url": "", "primary_domain": "", "urls": [], "error_reason": "Empty domain"}
+            return {"status": "NOT_WORKING", "dns_failed": True, "final_url": "", "primary_domain": "", "urls": [], "error_reason": "Empty domain"}
 
         start_url = domain_clean if domain_clean.startswith(("http://", "https://")) else f"https://{domain_clean}"
         self.last_final_url = ""
-        html, method = await self.fetch(session, start_url)
+        # Keep pre-TC probe fast (HTTP/Scrapling only) so TC submission doesn't waste 4 browser tiers before TC runs
+        html, method = await self.fetch(session, start_url, min_clean_chars=100, http_only=True)
 
-        if method == "Redirecting":
+        if str(method or "").upper() == "REDIRECTING":
             final_url = getattr(self, "last_final_url", "") or ""
             dest_host = self._root_host(final_url)
             return {
                 "status": "REDIRECTING",
+                "dns_failed": False,
                 "final_url": final_url or dest_host,
                 "primary_domain": dest_host,
                 "urls": [],
@@ -990,6 +1352,7 @@ class WaterfallScraper:
         if method == "FAILED_DNS":
             return {
                 "status": "NOT_WORKING",
+                "dns_failed": True,
                 "final_url": "",
                 "primary_domain": "",
                 "urls": [],
@@ -999,12 +1362,13 @@ class WaterfallScraper:
         if not html and start_url.startswith("https://"):
             http_fallback = "http://" + start_url[8:]
             self.last_final_url = ""
-            html, method = await self.fetch(session, http_fallback)
-            if method == "Redirecting":
+            html, method = await self.fetch(session, http_fallback, min_clean_chars=100, http_only=True)
+            if str(method or "").upper() == "REDIRECTING":
                 final_url = getattr(self, "last_final_url", "") or ""
                 dest_host = self._root_host(final_url)
                 return {
                     "status": "REDIRECTING",
+                    "dns_failed": False,
                     "final_url": final_url or dest_host,
                     "primary_domain": dest_host,
                     "urls": [],
@@ -1013,6 +1377,7 @@ class WaterfallScraper:
             if method == "FAILED_DNS":
                 return {
                     "status": "NOT_WORKING",
+                    "dns_failed": True,
                     "final_url": "",
                     "primary_domain": "",
                     "urls": [],
@@ -1022,18 +1387,21 @@ class WaterfallScraper:
                 start_url = http_fallback
 
         if not html:
+            # DNS is alive, local HTTP probe was blocked/timed-out (e.g. WAF/403) -> escalate to Tech Crawler!
             return {
-                "status": "NOT_WORKING",
+                "status": "PROBE_FAILED",
+                "dns_failed": False,
                 "final_url": getattr(self, "last_final_url", "") or start_url,
-                "primary_domain": "",
-                "urls": [],
-                "error_reason": "Website not working (unreachable/empty response)",
+                "primary_domain": self._root_host(start_url),
+                "urls": [start_url],
+                "error_reason": "Local HTTP probe blocked/empty; escalating to Tech Crawler",
             }
 
         main_text, inner_links = await asyncio.to_thread(clean_html_to_text, html, start_url)
         if is_parked_domain(html, main_text):
             return {
                 "status": "PARKED",
+                "dns_failed": False,
                 "final_url": getattr(self, "last_final_url", "") or start_url,
                 "primary_domain": "",
                 "urls": [],
@@ -1053,10 +1421,12 @@ class WaterfallScraper:
 
         return {
             "status": "WORKING",
+            "dns_failed": False,
             "final_url": getattr(self, "last_final_url", "") or start_url,
             "primary_domain": self._root_host(start_url),
             "urls": urls,
             "home_html": html,
+            "home_text": main_text,
             "error_reason": "",
         }
 
@@ -1095,7 +1465,7 @@ class WaterfallScraper:
                 except Exception as exc:
                     logger.debug(f"Waterfall scrape_urls error for {target_url}: {exc}")
                     return target_url, "", "", "FAILED"
-                if not html or method in ("FAILED_DNS", "Redirecting", "FAILED"):
+                if not html or str(method or "").upper() in ("FAILED_DNS", "REDIRECTING", "FAILED"):
                     return target_url, "", "", method or "FAILED"
                 text, _ = await asyncio.to_thread(clean_html_to_text, html, target_url)
                 if not text or len(text.strip()) < 40 or is_parked_domain(html, text):

@@ -32,14 +32,38 @@ def is_5am_ist_cutoff(current_dt: Optional[datetime.datetime] = None, now_dt: Op
 
 is_cutoff_window = is_5am_ist_cutoff
 
+def is_tc_gen_cutoff_window(current_dt: Optional[datetime.datetime] = None, now_dt: Optional[datetime.datetime] = None) -> bool:
+    """
+    Returns True if current time in IST is >= 22:45:00 (or inside 00:00-00:04:59 cutoff).
+    After 22:45 IST, no NEW Tech Crawler jobs are submitted so late jobs are not orphaned in
+    PROCESSING at midnight; existing TC polling, Waterfall fallback, NIM, and Gemini continue.
+    """
+    dt = _to_ist(current_dt, now_dt)
+    if dt.hour == 0 and dt.minute < 5:
+        return True
+    return (dt.hour == 22 and dt.minute >= 45) or dt.hour == 23
+
+
 def is_pre_cutoff_window(current_dt: Optional[datetime.datetime] = None, now_dt: Optional[datetime.datetime] = None) -> bool:
     """
     Returns True if current time in IST (UTC+5:30) is within the Pre-Cutoff Flush window (23:30:00 - 23:59:59 IST).
-    During this 11:30 PM - 12:00 AM window, no new URLs are accepted for scraping; all NIM-summarized domains are flushed
-    through Gemini predictions and Review & Write APIs so they are marked DONE before 12:00 AM.
+    During this 11:30 PM - 12:00 AM window, no new URLs are accepted for scraping; already-scraped domains
+    drain through NIM until 23:45 IST and all summarized domains flush through Gemini & Write APIs before 12:00 AM.
     """
     dt = _to_ist(current_dt, now_dt)
     return dt.hour == 23 and dt.minute >= 30
+
+
+def is_nim_drain_cutoff_window(current_dt: Optional[datetime.datetime] = None, now_dt: Optional[datetime.datetime] = None) -> bool:
+    """
+    Returns True if current time in IST is >= 23:45:00 (or inside 00:00-00:04:59 cutoff).
+    Gives already-scraped (>= 400 chars) domains an exclusive 15-minute NIM drain window
+    (23:30-23:45 IST) after scraping stops before final Gemini/Write/Sheet buffer flush.
+    """
+    dt = _to_ist(current_dt, now_dt)
+    if dt.hour == 0 and dt.minute < 5:
+        return True
+    return dt.hour == 23 and dt.minute >= 45
 
 def is_before_4am_ist(current_dt: Optional[datetime.datetime] = None, now_dt: Optional[datetime.datetime] = None) -> bool:
     """

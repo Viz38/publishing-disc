@@ -461,21 +461,30 @@ async def generate_job_ids_for_rows(
     rows: List[List[str]],
     concurrency: int = 25,
     save_folder: Optional[str] = None,
-    max_internal_pages: int = 18,
+    max_internal_pages: Optional[int] = None,
 ) -> List[List[str]]:
     """
-    Pre-TC homepage classification + multi-page Tech Crawler job generation:
-      1. Runs WaterfallScraper.probe_homepage_for_tc() on each homepage first to classify
-         REDIRECTING, PARKED, or NOT_WORKING before TC submission.
-      2. External REDIRECTING domains are skipped from TC and exported in batches of 10
-         to REDIRECTING_SHEET_ID (`1oEkrld...`).
-      3. PARKED / NOT_WORKING domains are skipped from TC with error reason recorded.
-      4. WORKING domains submit homepage + up to `max_internal_pages` (10) internal pages
-         individually to TC, recording all Job IDs newline-joined in Col U (`COL_TC_JOB_ID`)
-         with aligned TimeStamp (`Col V`), Status (`Col W`), and URL (`Col AE`).
+    Pre-TC async DNS fast-fail + homepage classification + multi-page Tech Crawler job generation:
+      1. Runs Tier -1 async DNS pre-filter (`batch_dns_prefilter`, with `www.` retry) to fast-fail
+         confirmed NXDOMAIN domains as `NOT WORKING` with 0 HTTP / TC calls.
+      2. Runs `WaterfallScraper.probe_homepage_for_tc()` on DNS-alive homepages:
+         - `REDIRECTING` -> skipped from TC and exported to REDIRECTING_SHEET_ID.
+         - `PARKED` or confirmed `FAILED_DNS` -> skipped from TC cleanly.
+         - `PROBE_FAILED` (DNS alive, local HTTP probe blocked/403) -> STILL submitted to TC
+           (`[f"https://{domain}"]`) instead of being falsely killed as `NOT WORKING`!
+         - `WORKING` -> in `local_first` mode saves scraped text directly; in `tc_first` mode
+           (default) submits homepage + up to `TC_MAX_INTERNAL_PAGES` (default 18) internal pages to TC.
     """
-    from common.waterfall_scraper import WaterfallScraper
+    from common.waterfall_scraper import WaterfallScraper, batch_dns_prefilter
     from common.redirecting_exporter import push_redirecting_domains_to_sheet
+
+    if max_internal_pages is None:
+        try:
+            max_internal_pages = max(0, int(os.getenv("TC_MAX_INTERNAL_PAGES", "18")))
+        except Exception:
+            max_internal_pages = 18
+    scraping_strategy = str(os.getenv("SCRAPING_STRATEGY", "tc_first") or "tc_first").strip().lower()
+    wf_max_sub = max(0, int(os.getenv("WATERFALL_MAX_SUBPAGES", "18")))
 
     token_manager = TracxnKeyManager()
     tc_client = TechCrawlerClient(token_rotator=token_manager)
@@ -485,6 +494,22 @@ async def generate_job_ids_for_rows(
         else None
     )
     redirecting_records: List[Dict[str, str]] = []
+
+    # Tier -1: Async DNS batch pre-filter across all pending domains before HTTP/TC
+    pending_doms = []
+    for raw_r in rows:
+        rr = convert_legacy_row_to_62col(raw_r)
+        dom_c = rr[0].strip().lower() if rr and rr[0] else ""
+        if dom_c and not str(rr[COL_TC_JOB_ID] or "").strip():
+            pending_doms.append(dom_c)
+    dns_alive_map: Dict[str, bool] = {}
+    if pending_doms:
+        try:
+            dns_alive_map = await batch_dns_prefilter(pending_doms, concurrency=200, timeout_sec=4.0)
+            dead_n = sum(1 for v in dns_alive_map.values() if v is False)
+            logger.info(f"⚡ [Advance Pre-Crawl DNS] Fast-failed {dead_n}/{len(dns_alive_map)} confirmed NXDOMAIN domains.")
+        except Exception as dns_e:
+            logger.warning(f"Advance Pre-Crawl DNS pre-filter skipped: {dns_e}")
 
     connector = aiohttp.TCPConnector(limit=concurrency + 10, ttl_dns_cache=300)
     timeout = aiohttp.ClientTimeout(total=35)
@@ -525,57 +550,125 @@ async def generate_job_ids_for_rows(
                             skipped_count += 1
                             continue
 
+                        gen_time = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
+                        # Fast-fail confirmed NXDOMAIN (apex + www)
+                        if dns_alive_map.get(domain.lower()) is False:
+                            r[COL_CRAWLING_STATUS] = "DONE"
+                            r[COL_TC_JOB_GEN_TIME] = gen_time
+                            r[COL_TC_STATUS] = "NOT WORKING"
+                            r[COL_ERROR_REASON] = "DNS resolution failed (FAILED_DNS apex + www)"
+                            if precrawl_cache:
+                                precrawl_cache.save_record(domain, {
+                                    "engineClearedStatus": "NOT WORKING",
+                                    "tc_status": "FAILED",
+                                    "tc_error_code": "FAILED_DNS",
+                                    "tc_error_reason": r[COL_ERROR_REASON],
+                                    "tc_signals": "WATERFALL_FAILED_FAILED_DNS",
+                                    "summary_status": "NO_CONTENT",
+                                })
+                            failed_count += 1
+                            continue
+
                         await asyncio.sleep(0.04)
                         try:
-                            probe = await wf_scraper.probe_homepage_for_tc(
-                                session, domain, max_internal_pages=max_internal_pages
-                            )
-                            p_status = probe.get("status", "NOT_WORKING")
-                            gen_time = datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
-
-                            if p_status == "REDIRECTING":
-                                dest_dom = str(probe.get("primary_domain") or "").strip()
-                                r[COL_CRAWLING_STATUS] = "DONE"
-                                r[COL_TC_JOB_GEN_TIME] = gen_time
-                                r[COL_TC_STATUS] = "REDIRECTION"
-                                r[COL_TC_FINAL_URL] = dest_dom or str(probe.get("final_url") or "")
-                                r[COL_ERROR_REASON] = str(probe.get("error_reason") or f"External redirect to {dest_dom}")
-                                redirecting_records.append({
-                                    "filter_group_name": str(r[COL_FILTER_GROUP_NAME] or "").strip(),
-                                    "sub_filter_name": str(r[COL_FILTER_NAME] or "").strip(),
-                                    "primary_domain": dest_dom,
-                                    "redirecting_domain": domain,
-                                    "redirecting_profile_id": str(r[COL_DOMAIN_PROFILE_ID] or "").strip(),
-                                })
-                                if precrawl_cache:
-                                    precrawl_cache.save_record(domain, {
-                                        "engineClearedStatus": "DONE",
-                                        "tc_status": "REDIRECTION",
-                                        "tc_final_url": r[COL_TC_FINAL_URL],
-                                        "tc_error_reason": r[COL_ERROR_REASON],
+                            if scraping_strategy in ("local_first", "waterfall_first", "hybrid"):
+                                lf_text, lf_meth = await wf_scraper.scrape_domain(session, domain, max_subpages=wf_max_sub)
+                                lf_up = str(lf_meth or "").upper()
+                                if lf_up == "REDIRECTING":
+                                    dest_dom = str(getattr(wf_scraper, "last_final_url", "") or "").strip()
+                                    r[COL_CRAWLING_STATUS] = "DONE"
+                                    r[COL_TC_JOB_GEN_TIME] = gen_time
+                                    r[COL_TC_STATUS] = "REDIRECTION"
+                                    r[COL_TC_FINAL_URL] = dest_dom
+                                    r[COL_ERROR_REASON] = f"External redirect to {dest_dom}"
+                                    redirecting_records.append({
+                                        "filter_group_name": str(r[COL_FILTER_GROUP_NAME] or "").strip(),
+                                        "sub_filter_name": str(r[COL_FILTER_NAME] or "").strip(),
+                                        "primary_domain": dest_dom,
+                                        "redirecting_domain": domain,
+                                        "redirecting_profile_id": str(r[COL_DOMAIN_PROFILE_ID] or "").strip(),
                                     })
-                                skipped_count += 1
-                                continue
+                                    skipped_count += 1
+                                    continue
+                                if lf_up in ("FAILED_DNS", "PARKED_DOMAIN"):
+                                    lbl = "PARKED" if lf_up == "PARKED_DOMAIN" else "NOT WORKING"
+                                    r[COL_CRAWLING_STATUS] = "DONE"
+                                    r[COL_TC_JOB_GEN_TIME] = gen_time
+                                    r[COL_TC_STATUS] = lbl
+                                    r[COL_ERROR_REASON] = f"Waterfall {lf_up}"
+                                    failed_count += 1
+                                    continue
+                                if lf_text and len(lf_text.strip()) >= 400:
+                                    r[COL_CRAWLING_STATUS] = "DONE"
+                                    r[COL_TC_JOB_GEN_TIME] = gen_time
+                                    r[COL_TC_STATUS] = f"SUCCESS: {len(lf_text)}"
+                                    if precrawl_cache:
+                                        precrawl_cache.save_record(domain, {
+                                            "engineClearedStatus": "DONE",
+                                            "tc_status": r[COL_TC_STATUS],
+                                            "tc_signals": f"WATERFALL_{lf_meth}",
+                                            "scraping_type": "Waterfall",
+                                            "scrappingBeautySoup": lf_text,
+                                            "tc_raw_html": getattr(wf_scraper, "last_html", "") or "",
+                                            "updated_at": gen_time,
+                                        })
+                                    created_count += 1
+                                    continue
+                                # Local Waterfall got <400 chars on DNS-alive site -> escalate to targeted TC fallback
+                                urls_to_crawl = [f"https://{domain}"]
+                            else:
+                                probe = await wf_scraper.probe_homepage_for_tc(
+                                    session, domain, max_internal_pages=max_internal_pages
+                                )
+                                p_status = probe.get("status", "PROBE_FAILED")
 
-                            if p_status in ("PARKED", "NOT_WORKING"):
-                                label = "PARKED" if p_status == "PARKED" else "NOT WORKING"
-                                r[COL_CRAWLING_STATUS] = "DONE"
-                                r[COL_TC_JOB_GEN_TIME] = gen_time
-                                r[COL_TC_STATUS] = label
-                                r[COL_TC_FINAL_URL] = str(probe.get("final_url") or "")
-                                r[COL_ERROR_REASON] = str(probe.get("error_reason") or label)
-                                if precrawl_cache:
-                                    precrawl_cache.save_record(domain, {
-                                        "engineClearedStatus": "DONE",
-                                        "tc_status": label,
-                                        "tc_final_url": r[COL_TC_FINAL_URL],
-                                        "tc_error_reason": r[COL_ERROR_REASON],
+                                if p_status == "REDIRECTING":
+                                    dest_dom = str(probe.get("primary_domain") or "").strip()
+                                    r[COL_CRAWLING_STATUS] = "DONE"
+                                    r[COL_TC_JOB_GEN_TIME] = gen_time
+                                    r[COL_TC_STATUS] = "REDIRECTION"
+                                    r[COL_TC_FINAL_URL] = dest_dom or str(probe.get("final_url") or "")
+                                    r[COL_ERROR_REASON] = str(probe.get("error_reason") or f"External redirect to {dest_dom}")
+                                    redirecting_records.append({
+                                        "filter_group_name": str(r[COL_FILTER_GROUP_NAME] or "").strip(),
+                                        "sub_filter_name": str(r[COL_FILTER_NAME] or "").strip(),
+                                        "primary_domain": dest_dom,
+                                        "redirecting_domain": domain,
+                                        "redirecting_profile_id": str(r[COL_DOMAIN_PROFILE_ID] or "").strip(),
                                     })
-                                failed_count += 1
-                                continue
+                                    if precrawl_cache:
+                                        precrawl_cache.save_record(domain, {
+                                            "engineClearedStatus": "DONE",
+                                            "tc_status": "REDIRECTION",
+                                            "tc_final_url": r[COL_TC_FINAL_URL],
+                                            "tc_error_reason": r[COL_ERROR_REASON],
+                                        })
+                                    skipped_count += 1
+                                    continue
 
-                            # WORKING: submit homepage + up to 10 discovered internal pages concurrently to TC
-                            urls_to_crawl = (probe.get("urls") or [f"https://{domain}"])[: max_internal_pages + 1]
+                                # Only skip TC on confirmed PARKED or confirmed FAILED_DNS — NEVER kill live-DNS PROBE_FAILED sites!
+                                if p_status == "PARKED" or (p_status == "NOT_WORKING" and probe.get("dns_failed")):
+                                    label = "PARKED" if p_status == "PARKED" else "NOT WORKING"
+                                    r[COL_CRAWLING_STATUS] = "DONE"
+                                    r[COL_TC_JOB_GEN_TIME] = gen_time
+                                    r[COL_TC_STATUS] = label
+                                    r[COL_TC_FINAL_URL] = str(probe.get("final_url") or "")
+                                    r[COL_ERROR_REASON] = str(probe.get("error_reason") or label)
+                                    if precrawl_cache:
+                                        precrawl_cache.save_record(domain, {
+                                            "engineClearedStatus": label,
+                                            "tc_status": "FAILED",
+                                            "tc_final_url": r[COL_TC_FINAL_URL],
+                                            "tc_error_code": "FAILED_DNS" if probe.get("dns_failed") else "PARKED",
+                                            "tc_error_reason": r[COL_ERROR_REASON],
+                                            "summary_status": "NO_CONTENT",
+                                        })
+                                    failed_count += 1
+                                    continue
+
+                                # WORKING or live-DNS PROBE_FAILED -> submit to Tech Crawler
+                                urls_to_crawl = (probe.get("urls") or [f"https://{domain}"])[: max_internal_pages + 1]
+
                             raw_jids = await asyncio.gather(
                                 *(tc_client.generate_job_id(session, pu) for pu in urls_to_crawl),
                                 return_exceptions=True,
