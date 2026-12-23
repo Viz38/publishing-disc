@@ -2178,16 +2178,33 @@ async def sync_cdp_ie_rows_after_curation(
     return total_updated
 
 
+_SS_BM_ID_RE = re.compile(r"^[0-9a-fA-F]{24}$")
+
+
+def _is_ss_row_bm_sf_complete(row: List[Any]) -> bool:
+    """Return True if SS Col S is 'Done' OR ('Manual' with a valid 24-hex BM ID in Col T)."""
+    if len(row) <= 18:
+        return False
+    ss_status = _clean(row[18]).lower()
+    if ss_status == "done":
+        return True
+    if ss_status == "manual":
+        bm_id = _clean(row[19] if len(row) > 19 else "")
+        return bool(_SS_BM_ID_RE.fullmatch(bm_id))
+    return False
+
+
 async def sync_ss_completed_and_publish(
     agc: Any,
     main_sheet_id: str = "",
     start_row: int = 3,
 ) -> int:
     """
-    Poll the SS Handoff sheet (OR, gid=1080813081) every 5 minutes.
+    Poll the SS Handoff sheet (OR, gid=549848274) every 5 minutes.
     For Main Console rows marked Col AJ == 'Ready to Pub' whose domain has
-    Col S ('SS Status') == 'Done' on the SS sheet, execute Tracxn Publish API
-    (publish_eligible=True), update Col AJ -> 'Published', and stamp Main Col F.
+    Col S ('SS Status') == 'Done' OR ('Manual' with a valid 24-hex BM ID in Col T)
+    on the SS sheet, execute Tracxn Publish API (publish_eligible=True),
+    update Col AJ -> 'Published', and stamp Main Col F.
     """
     target_main = (
         main_sheet_id
@@ -2217,7 +2234,7 @@ async def sync_ss_completed_and_publish(
     ss_done_domains = {
         _norm_domain(r[4])
         for r in ss_rows[1:]
-        if len(r) > 18 and _clean(r[18]).lower() == "done" and _clean(r[4])
+        if len(r) > 4 and _clean(r[4]) and _is_ss_row_bm_sf_complete(r)
     }
     if not ss_done_domains:
         return 0
@@ -2311,7 +2328,7 @@ async def run_ie_clear_time_monitor(agc: Any, interval_seconds: int = 300) -> No
         try:
             ss_pub = await sync_ss_completed_and_publish(agc)
             if ss_pub:
-                logging.info(f"SS Publish Gate Monitor: Published {ss_pub} domain(s) after SS Col S == 'Done'.")
+                logging.info(f"SS Publish Gate Monitor: Published {ss_pub} domain(s) after SS Col S == 'Done' or 'Manual' with BM ID.")
         except Exception as serr:
             logging.error(f"SS Publish Gate Monitor error: {serr}")
         if not paused:

@@ -1,6 +1,17 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-23] Treat SS Col S == "Manual" with Valid BM ID in Col T as Ready to Publish
+Files changed:
+- `common/ie_router.py`
+- `Temp_Test/test_escalated_reject_seq_and_ss_gate.py` (local test; gitignored under `Temp_Test/`)
+Reason:
+1. Added `_is_ss_row_bm_sf_complete()` in `common/ie_router.py` so `sync_ss_completed_and_publish()` treats SS Handoff (`gid=549848274`, tab `OR`) rows as BM/SF added when `Col S == "Done"` OR (`Col S == "Manual"` AND `Col T` is a valid 24-hex BM ID).
+2. Excludes blank and placeholder `'No ID'` values in `Col T` (live sheet audit found 249 valid 24-hex BM IDs, 24 `'No ID'`, and 9 blank rows under `Col S == "Manual"`, unlocking **195** currently waiting `Ready to Pub` rows on OR `Console`).
+Related tests:
+- `python3 -m py_compile common/ie_router.py Temp_Test/test_escalated_reject_seq_and_ss_gate.py` (PASS)
+- `python3 -m unittest Temp_Test/test_escalated_reject_seq_and_ss_gate.py Temp_Test/test_ie_router_escalations.py Temp_Test/test_env_only_sheet_refs.py -v` (PASS)
+
 ## [2026-12-22] Align OR-Engine MIS Snapshot API with Redesigned Central MIS Contract (73 Metrics, CDP Sources, Feed/Stuck/Published Breakdowns, 22-Col Payload Stats)
 Files changed:
 - `common/cdp_rules.py` (new, ported from `origin/Operations`)
