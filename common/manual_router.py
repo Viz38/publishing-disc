@@ -250,16 +250,23 @@ def route_manual_failures_to_ies(
         team = _col(padded, COL_MANUAL_WORK)
         _fv_yes = _col(padded, COL_FEED_VERIFICATION).lower().startswith("yes")
         _non_p0_cpt = (not _row_is_p0) and _fv_yes and team == "CPT - Manual" and (not _is_cdp_rule7_complete(padded))
-        if not _row_is_p0 and not _non_p0_cpt:
+        from common.cdp_integration import is_escalated_case
+        _non_p0_esc = (
+            (not _row_is_p0)
+            and team == "Discovery - Manual"
+            and is_escalated_case(_col(padded, COL_IF_NUM), _col(padded, COL_FEED_NUM), _col(padded, COL_WRITE_API_STATUS))
+        )
+        if not _row_is_p0 and not _non_p0_cpt and not _non_p0_esc:
             continue
-        if _row_is_p0 and team in ("Discovery - Manual", "SR - Manual") and d_low not in seen_disc_cand:
+        if ((_row_is_p0 and team in ("Discovery - Manual", "SR - Manual")) or _non_p0_esc) and d_low not in seen_disc_cand:
             seen_disc_cand.add(d_low)
             disc_candidates.append(padded)
         if (team == "CPT - Manual" or (_row_is_p0 and team in ("Discovery - Manual", "SR - Manual") and not _is_cdp_rule7_complete(padded))) and d_low not in seen_cpt_cand:
             seen_cpt_cand.add(d_low)
             cpt_candidates.append(padded)
 
-    # Prioritize P0 rows ahead of Non-P0 Feed Check == "Yes" + Insufficient CDP rows
+    # Prioritize P0 rows ahead of Non-P0 rows in both Discovery and CPT manual queues
+    disc_candidates.sort(key=lambda r: (0 if is_p0_payload(r) else 1))
     cpt_candidates.sort(key=lambda r: (0 if is_p0_payload(r) else 1))
 
     # 2. Source: Bulk Manual Cases - AutoAsign

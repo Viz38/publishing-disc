@@ -1471,6 +1471,19 @@ def _is_non_p0_feed_yes_cpt_eligible(row: List[str]) -> bool:
     })
 
 
+def _is_non_p0_escalated_eligible(row: List[str]) -> bool:
+    """Allows ALL ESCALATED rows (IF 23 / ESCALATED / Feed ESCALATED / CF->IF ESCALATED) into Discovery - Manual."""
+    from common.cdp_integration import is_escalated_case
+    from common.schema_constants import OP_IDX_FEED_NUM, OP_IDX_IF_NUM
+    mw = _clean(row[OP_IDX_MANUAL_WORK] if len(row) > OP_IDX_MANUAL_WORK else "").upper()
+    if mw != "DISCOVERY - MANUAL":
+        return False
+    if_num = _clean(row[OP_IDX_IF_NUM] if len(row) > OP_IDX_IF_NUM else "")
+    feed_num = _clean(row[OP_IDX_FEED_NUM] if len(row) > OP_IDX_FEED_NUM else "")
+    cf_st = _clean(row[OP_IDX_CF_IF_STATUS] if len(row) > OP_IDX_CF_IF_STATUS else "")
+    return is_escalated_case(if_num, feed_num, cf_st)
+
+
 async def dispatch_pending_ie_from_main_sheet(
     agc: Any,
     main_sheet_id: str = "",
@@ -1515,9 +1528,9 @@ async def dispatch_pending_ie_from_main_sheet(
             if not needs_dispatch or pub_st in ("published", "already_published", "rejected", "snoozed"):
                 continue
 
-            # Allow P0 payloads OR Non-P0 Feed Check == "Yes" rows routed to CPT - Manual for missing CDP
+            # Allow P0 payloads, Non-P0 Feed Check == "Yes" (CPT - Manual), OR any ESCALATED case (Discovery - Manual)
             _row_is_p0 = is_p0_payload(row)
-            if not _row_is_p0 and not _is_non_p0_feed_yes_cpt_eligible(row):
+            if not _row_is_p0 and not _is_non_p0_feed_yes_cpt_eligible(row) and not _is_non_p0_escalated_eligible(row):
                 skip_updates.append({"range": f"{mw_col}{idx}", "values": [["Skipped (Non-P0)"]]})
                 continue
 

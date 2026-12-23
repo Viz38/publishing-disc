@@ -40,9 +40,7 @@ def get_main_fleet_sheet_map() -> Dict[str, int]:
 
 
 MAIN_FLEET_SHEET_MAP: Dict[str, int] = get_main_fleet_sheet_map()
-TEST_FLEET_SHEET_MAP: Dict[str, int] = (
-    {get_sheet_id("TEST_SHEET1_ID"): 1} if get_sheet_id("TEST_SHEET1_ID") else {}
-)
+TEST_FLEET_SHEET_MAP: Dict[str, int] = {}
 
 
 def calculate_4way_budget(overall_budget: int) -> Tuple[int, int, int, int]:
@@ -82,8 +80,7 @@ def resolve_fleet_and_sheet(
 ) -> Tuple[str, str, int]:
     s_name_lower = (sheet_name or "").lower()
     if (
-        (get_sheet_id("TEST_SHEET1_ID") and sheet_id == get_sheet_id("TEST_SHEET1_ID"))
-        or sheet_id in TEST_FLEET_SHEET_MAP
+        sheet_id in TEST_FLEET_SHEET_MAP
         or sheet_num == 5
         or "nim" in s_name_lower
         or "test" in s_name_lower

@@ -719,7 +719,6 @@ if "--sheet_id" in sys.argv:
     except Exception:
         pass
 CF_EXTRACTING_SHEET_NAME = get_sheet_str("CF_EXTRACTING_SHEET_NAME")
-IF_SHEET_ID = settings.IF_SHEET_ID
 IF_EXTRACTING_SHEET_NAME = get_sheet_str("IF_EXTRACTING_SHEET_NAME")
 
 CREDENTIALS_FILE = settings.CREDENTIALS_FILE
@@ -919,9 +918,7 @@ def is_pipeline_sheet(sheet_id: str) -> bool:
         return False
     pipeline_ids = {
         getattr(settings, "CF_SHEET_ID", ""),
-        getattr(settings, "IF_SHEET_ID", ""),
         *get_main_sheet_ids().values(),
-        get_sheet_id("TEST_SHEET1_ID"),
     }
     return sheet_id.strip() in {s.strip() for s in pipeline_ids if s}
 
@@ -6544,19 +6541,26 @@ async def Integrated_Process_domain(
             else:
                 cdp_pub_status = ""
 
-            # Any domain with Feed Check == "Yes" that lacks min publish CDP goes to CPT - Manual
-            # irrespective of P0 vs Non-P0 (and skips the 30-day Non-P0 snooze).
+            # Any domain with Feed Check == "Yes" that lacks min publish CDP goes to CPT - Manual,
+            # and ALL ESCALATED cases (IF 23 / ESCALATED / Feed ESCALATED / CF->IF ESCALATED) go to Discovery - Manual,
+            # irrespective of P0 vs Non-P0 (and skip the 30-day Non-P0 snooze).
+            from common.cdp_integration import is_escalated_case as _is_escalated_case
             from common.cdp_rules import missing_publish_cdp as _missing_pub_cdp
             _feed_yes_flag = str(feed_check_result or "").strip().lower().startswith("yes")
             _missing_cdp_list = _missing_pub_cdp(cdp_res)
             is_feed_yes_insufficient_cdp = bool(
                 _feed_yes_flag and _missing_cdp_list and cdp_pub_status != "Published"
             )
+            is_escalated_manual = bool(
+                _is_escalated_case(output_data_if, output_data_feed, cf_if_status)
+                and cdp_pub_status != "Published"
+            )
 
             # Automation attempted (Non-P0) - unable to publish (missing data points / Feed Check No) -> snooze 30 days
             if (
                 not row_is_p0
                 and not is_feed_yes_insufficient_cdp
+                and not is_escalated_manual
                 and mode == "full"
                 and cdp_pub_status != "Published"
                 and str(cf_if_status).strip().upper() not in ("SNOOZED", "MARKED_IRRELEVANT", "ESCALATED", "SKIPPED_UNASSIGNABLE", "SKIPPED (NO COMPANY NAME)", "SKIPPED (INSUFFICIENT CDP)")
@@ -6599,9 +6603,13 @@ async def Integrated_Process_domain(
                     logging.warning(f"Non-P0 30d unable-to-publish snooze warning for {domain}: {sn30_err}")
 
             # Manual Curation routing:
-            #   - P0 failures route via classify_manual_team_with_reason()
+            #   - All ESCALATED cases route to Discovery - Manual irrespective of P0/Non-P0
             #   - Feed Check == "Yes" + insufficient CDP routes to CPT - Manual irrespective of P0/Non-P0
-            if is_feed_yes_insufficient_cdp:
+            #   - P0 failures route via classify_manual_team_with_reason()
+            if is_escalated_manual:
+                manual_team_str = "Discovery - Manual"
+                manual_reason_str = f"Escalated ({output_data_if or output_data_feed or cf_if_status})"
+            elif is_feed_yes_insufficient_cdp:
                 manual_team_str = "CPT - Manual"
                 manual_reason_str = "Missing: " + ", ".join(_missing_cdp_list)
             elif row_is_p0 and cdp_pub_status != "Published":

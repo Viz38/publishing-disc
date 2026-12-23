@@ -24,7 +24,6 @@ class Settings:
     # Google Sheets Configuration
     CF_SHEET_ID: str = get_main_sheet_id(3)
     CF_EXTRACTING_SHEET_NAME: str = get_sheet_str("CF_EXTRACTING_SHEET_NAME")
-    IF_SHEET_ID: str = get_sheet_id("IF_SHEET_ID")
     IF_EXTRACTING_SHEET_NAME: str = get_sheet_str("IF_EXTRACTING_SHEET_NAME")
     Config_Sheet_ID: str = get_sheet_id("CONFIG_SHEET_ID")
 

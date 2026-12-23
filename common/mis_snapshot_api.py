@@ -47,6 +47,7 @@ from common.schema_constants import (
     COL_MANUAL_WORK,
     COL_PHONE,
     COL_PUBLISHED_STATUS,
+    COL_RAW_DATA,
     COL_SD,
     COL_SOCIAL_MEDIA,
     COL_TC_SIGNALS,
@@ -61,7 +62,7 @@ logger = logging.getLogger("MisSnapshotAPI")
 MIS_SCHEMA_VERSION = "v1"
 _IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
-# Exact 71 canonical keys matching PROCESSING_V3_KEYS in Central MIS mis_data_sync.js
+# Exact 75 canonical keys matching PROCESSING_V3_KEYS in Central MIS mis_data_sync.js
 MIS_METRIC_KEYS: Tuple[str, ...] = (
     "fetched", "rejected", "not_working", "unable_to_scrape", "parked",
     "irrelevant", "not_publishable", "redirecting", "accepted",
@@ -86,6 +87,8 @@ MIS_METRIC_KEYS: Tuple[str, ...] = (
     "waterfall_scraped",
     "gemini_api_calls",
     "feed_yes_insufficient_cdp",
+    "low_content",
+    "cdp_sent_forward",
 )
 
 _SKIP_CDP = {"", "-", "NOT FOUND", "MISMATCH", "NO_DATA", "PARKED_LLM", "N/A", "NONE", "NULL"}
@@ -155,7 +158,10 @@ def normalize_snapshot_date(date_str: Optional[str]) -> Tuple[str, str]:
     raise ValueError(f"Unsupported date format: {date_str!r} (use YYYY-MM-DD or DD-MM-YYYY)")
 
 
-def _normalize_record(row: Sequence[Any]) -> Optional[Dict[str, Any]]:
+def _normalize_record(
+    row: Sequence[Any],
+    cache_rec: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
     domain = _s(row, COL_DOMAIN).lower()
     if not domain or domain in ("domain", "url"):
         return None
@@ -192,28 +198,7 @@ def _normalize_record(row: Sequence[Any]) -> Optional[Dict[str, Any]]:
     filter_group = _s(row, COL_FILTER_GROUP_NAME) or _s(row, COL_FUNNEL_NAME) or "Other"
     sub_filter = _s(row, COL_FILTER_NAME)
 
-    is_published = pub_st in ("PUBLISHED", "ALREADY_PUBLISHED")
-    combined_err = f"{crawl_st} {scrap_st} {err_code} {err_reason}".lower()
-    if is_published:
-        bucket = "accepted"
-    elif crawl_st == "REDIRECTION" or "redirect" in combined_err:
-        bucket = "redirecting"
-    elif crawl_st == "PARKED" or "parked" in combined_err:
-        bucket = "parked"
-    elif crawl_st == "NOT WORKING" or any(k in combined_err for k in ("not working", "nxdomain", "dns")):
-        bucket = "not_working"
-    elif scrap_st in ("FAILED", "FAILED_SCRAPE"):
-        bucket = "unable_to_scrape"
-    elif if_num == "22" or "IRRELEVANT" in if_num or "irrelevant" in if_name.lower():
-        bucket = "irrelevant"
-    elif pub_st == "REJECTED" or feed_verif.startswith("no") or if_num == "23" or "ESCALATED" in if_num:
-        bucket = "not_publishable"
-    elif "SUCCESS" not in scrap_st and not sd and not comp_name:
-        bucket = "pending"
-    else:
-        bucket = "accepted"
-
-    has_sd_ld = bool(sd and sd.upper() != "NO_DATA")
+    has_sd_ld = bool(sd and sd.upper() != "NO_DATA" and sd.upper() != "NO_CONTENT")
     has_if = bool(
         (if_num or if_name)
         and if_num not in ("22", "23")
@@ -223,16 +208,89 @@ def _normalize_record(row: Sequence[Any]) -> Optional[Dict[str, Any]]:
         and "ESCALATED" not in if_name.upper()
     )
     has_feed = bool(feed_num or feed_name)
+
+    # Detect scraped content length (< 400 chars -> low_content) from tc_status / cache_rec / COL_RAW_DATA
+    raw_len = 0
+    m_len = re.search(r"SUCCESS:\s*(\d+)", tc_raw, re.IGNORECASE)
+    if m_len:
+        raw_len = int(m_len.group(1))
+    cache_sum_st = ""
+    if isinstance(cache_rec, dict):
+        cache_sum_st = str(cache_rec.get("summary_status") or "").strip().upper()
+        c_raw = str(cache_rec.get("scrappingBeautySoup") or "").strip()
+        if c_raw and c_raw != "['Website is not working.']":
+            raw_len = max(raw_len, len(c_raw))
+    row_raw = _s(row, COL_RAW_DATA)
+    if row_raw and row_raw.lower() != "raw data appended - csv only" and row_raw != "['Website is not working.']":
+        raw_len = max(raw_len, len(row_raw))
+
+    is_already_published = pub_st == "ALREADY_PUBLISHED"
+    is_published = pub_st == "PUBLISHED"
+    combined_err = f"{crawl_st} {scrap_st} {err_code} {err_reason}".lower()
+    is_irrelevant = bool(if_num == "22" or "IRRELEVANT" in if_num or "irrelevant" in if_name.lower())
+    is_not_publishable = bool(
+        (not is_published)
+        and (not is_already_published)
+        and (not is_irrelevant)
+        and (pub_st == "REJECTED" or feed_verif.startswith("no") or if_num == "23" or "ESCALATED" in if_num)
+    )
+    is_low_content = bool(
+        (not has_sd_ld)
+        and (not has_if)
+        and (not has_feed)
+        and (
+            (0 < raw_len < 400)
+            or (cache_sum_st in ("NO_CONTENT", "FAILED_NO_CONTENT") and "SUCCESS" in tc_raw.upper())
+            or (sd.upper() == "NO_CONTENT")
+            or ("low content" in combined_err)
+            or ("< 400" in combined_err)
+        )
+    )
+
+    # Section 1 (Overall Processing) bucket: strictly Ingestion/Scraping stage
+    if is_published:
+        bucket = "accepted"
+    elif is_already_published:
+        bucket = "already_published"
+    elif crawl_st == "REDIRECTION" or "redirect" in combined_err:
+        bucket = "redirecting"
+    elif crawl_st == "PARKED" or "parked" in combined_err:
+        bucket = "parked"
+    elif crawl_st == "NOT WORKING" or any(k in combined_err for k in ("not working", "nxdomain", "dns")):
+        bucket = "not_working"
+    elif scrap_st in ("FAILED", "FAILED_SCRAPE"):
+        bucket = "unable_to_scrape"
+    elif is_low_content:
+        bucket = "low_content"
+    elif "SUCCESS" not in scrap_st and not has_sd_ld and not comp_name and not is_irrelevant and not is_not_publishable:
+        bucket = "pending"
+    else:
+        bucket = "accepted"
+
     is_sent_to_manual = bool(manual_work and manual_work.lower() not in ("done", "no", "-"))
     is_manual_done = bool(manual_work and manual_work.lower() == "done")
-    is_tc_term = bucket in ("not_working", "unable_to_scrape", "parked", "redirecting", "irrelevant", "not_publishable")
-    is_completed = bool(
-        is_published
-        or pub_st == "REJECTED"
+    is_scraping_rejected = bucket in ("not_working", "unable_to_scrape", "low_content", "parked", "redirecting")
+    is_curation_rejected = bool((not is_scraping_rejected) and (is_irrelevant or is_not_publishable))
+    has_scraped = bool("SUCCESS" in tc_raw.upper() or tc_pages_ok > 0 or raw_len >= 50)
+    has_post_scrape_attempt = bool(
+        has_sd_ld
+        or if_num
+        or if_name
+        or has_feed
+        or feed_verif
+        or (cache_sum_st and cache_sum_st not in ("", "PENDING"))
+        or comp_name
+        or is_published
         or is_sent_to_manual
         or is_manual_done
-        or is_tc_term
-        or (cf_st in _DONE_MOVES and (pf_st in _DONE_MOVES or cf_st != "DONE"))
+        or cf_st in _DONE_MOVES
+    )
+    # Option A: Total Domains Processed = Scraping Rejections + Scraped with NIM/post-scraping attempt
+    # Guarantees 0 <= Rejected <= Processed <= Picked and 0 <= Published <= Processed <= Picked
+    is_completed = bool(
+        is_scraping_rejected
+        or is_published
+        or (has_scraped and has_post_scrape_attempt)
     )
 
     sm_low = f"{li_raw} {sm_raw}".lower()
@@ -279,6 +337,10 @@ def _normalize_record(row: Sequence[Any]) -> Optional[Dict[str, Any]]:
         "has_min_cdp": has_min_cdp,
         "feed_name": feed_name,
         "is_published": is_published,
+        "is_already_published": is_already_published,
+        "is_irrelevant": is_irrelevant,
+        "is_not_publishable": is_not_publishable,
+        "is_curation_rejected": is_curation_rejected,
         "is_sent_to_manual": is_sent_to_manual,
         "is_manual_done": is_manual_done,
         "is_completed": is_completed,
@@ -292,6 +354,8 @@ def _progress_score(rec: Dict[str, Any]) -> int:
     sc = 0
     if rec["is_published"]:
         sc += 1000
+    if rec.get("is_already_published"):
+        sc += 950
     if rec["pf_done"]:
         sc += 200
     if rec["cf_done"]:
@@ -332,7 +396,9 @@ def compute_fwd_mis_snapshot(
         if not row:
             continue
         raw_cnt += 1
-        rec = _normalize_record(row)
+        dom_k = _s(row, COL_DOMAIN).lower()
+        c_rec = cache_map.get(dom_k) if isinstance(cache_map, dict) else None
+        rec = _normalize_record(row, cache_rec=c_rec)
         if not rec:
             continue
         prev = by_domain.get(rec["domain"])
@@ -386,12 +452,17 @@ def compute_fwd_mis_snapshot(
         specific_prompts_set = set()
 
     is_or_stream = engine_name.upper() == "OR"
+    # Section 1 (Overall Processing) scraping-stage rejection buckets ONLY
     reject_buckets = (
-        "not_working", "unable_to_scrape", "parked",
-        "irrelevant", "not_publishable", "redirecting",
+        "not_working", "unable_to_scrape", "low_content", "parked", "redirecting",
     )
 
     for r in by_domain.values():
+        b = r["bucket"]
+        # ALREADY_PUBLISHED domains are rejected before scraping -> excluded from Picked & Processed
+        if b == "already_published":
+            continue
+
         m["fetched"] += 1
         m["tc_pages_scraped"] += r["tc_pages_ok"]
         m["waterfall_scraped"] += r["wf_hit"]
@@ -406,7 +477,6 @@ def compute_fwd_mis_snapshot(
             pkeys.append(f"{fg}||{sf}")
         ps_list = [_pstat(k) for k in dict.fromkeys(pkeys)]
 
-        b = r["bucket"]
         if r["feed_verif"].startswith("no") and r["has_if"] and r["has_feed"]:
             m["feed_rejected"] += 1
 
@@ -430,11 +500,17 @@ def compute_fwd_mis_snapshot(
                 fent["rejected"] += 1
 
         is_rejected = b in reject_buckets
+        is_curation_rej = bool(r.get("is_curation_rejected"))
         for ps in ps_list:
             ps["processed"] += 1
-            if is_rejected:
+            if is_rejected or is_curation_rej:
                 ps["rejected"] += 1
-                ps[b] += 1
+                if is_rejected and b in ps:
+                    ps[b] += 1
+                elif r.get("is_irrelevant"):
+                    ps["irrelevant"] += 1
+                elif r.get("is_not_publishable"):
+                    ps["not_publishable"] += 1
                 if r["feed_verif"].startswith("no"):
                     ps["feed_failed_validation"] += 1
             elif r["is_published"]:
@@ -482,7 +558,15 @@ def compute_fwd_mis_snapshot(
         if b != "accepted":
             continue
 
+        # Informational curation-stage rejection counters (not in Sec 1 Rejected)
+        if r.get("is_irrelevant"):
+            m["irrelevant"] += 1
+        elif r.get("is_not_publishable"):
+            m["not_publishable"] += 1
+
         m["accepted"] += 1
+        if r.get("has_min_cdp"):
+            m["cdp_sent_forward"] += 1
         if r["has_sd_ld"]:
             m["sd_ld_gen"] += 1
         else:
@@ -584,7 +668,7 @@ def compute_fwd_mis_snapshot(
             if r["has_other_sm"]: auto_dp[6] += 1
             if r["has_email"]: auto_dp[7] += 1
             if r["has_phone"]: auto_dp[8] += 1
-        else:
+        elif not is_curation_rej:
             if r["is_sent_to_manual"]:
                 m["sent_to_manual"] += 1
             else:

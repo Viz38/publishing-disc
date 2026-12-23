@@ -1,6 +1,55 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-23] Route All `ESCALATED` Cases to Manual Curation (`Discovery - Manual`)
+Files changed:
+- `common/cdp_integration.py` (added `is_escalated_case()` detecting IF `23` / `ESCALATED`, Feed `ESCALATED`, or CF->IF `ESCALATED`; updated `classify_manual_team_with_reason()` to handle IF `23` and substring `ESCALATED`)
+- `common/pipeline_engine.py` (routed all `ESCALATED` cases to `Discovery - Manual` irrespective of P0/Non-P0 while skipping 30-day Non-P0 snooze)
+- `common/ie_router.py`, `common/manual_router.py` (added `_is_non_p0_escalated_eligible()` / `_non_p0_esc` bypass through the P0 gate for `Discovery - Manual`, strictly sorted P0-first)
+Reason:
+Ensure every `ESCALATED` domain is sent to manual curation (`Discovery - Manual`) rather than being dropped or snoozed on Non-P0 payloads.
+Related tests:
+- `pytest -v Temp_Test/test_non_p0_feed_yes_cpt_routing.py Temp_Test/test_mis_template_telemetry.py Temp_Test/test_mis_snapshot_api.py Temp_Test/test_feed_check_retry_and_gemini_tracker.py Temp_Test/test_company_name_only_gate.py Temp_Test/test_mis_reporter_guard.py`
+
+## [2026-12-23] Option A Funnel Alignment: Scraping-Only Rejections, `Low Content`, `Processed`, `CDP Sent Forward`, & `ALREADY_PUBLISHED` Exclusion
+Files changed:
+- `common/mis_snapshot_api.py` (expanded `MIS_METRIC_KEYS` 73→75 with `low_content` and `cdp_sent_forward`; excluded `ALREADY_PUBLISHED` before `fetched`/`processed`; narrowed Section 1 `Rejected` to scraping-stage buckets `not_working`, `unable_to_scrape`, `low_content`, `parked`, `redirecting` while keeping `irrelevant`/`not_publishable` as curation-stage informational counters excluded from `stuck_stats`; defined `processed` = scraping rejections + scraped with NIM/post-scraping attempt so `0 <= Rejected <= Processed <= Picked` and `0 <= Published <= Processed <= Picked` always hold; detected `< 400` char `low_content` via `tc_status`, `cache_map`, and `NO_CONTENT`; computed `cdp_sent_forward` via `has_min_publish_cdp`)
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (added `low_content` and `cdp_sent_forward` to `PROCESSING_V3_KEYS`, `PROCESSING_LONGLIST_HEADERS`, and `OPTIONAL_NEW_SNAPSHOT_KEYS`; mirrored Option A `normalizeDomainRow_` and `aggregateMetricsForStream_`; updated `redirectingCount` override to bump `processed` by the same `diff` capped at `fetched`)
+- `Temp_Test/mis_email_clasp/mis_template_layout.js` (removed `Irrelevant` and `Not Publishable` from Section 1 `Overall Processing` so the 5 scraping rejection sub-rows sum 100% to `Rejected`)
+- `Temp_Test/mis_email_clasp/mis_template_writers.js` (wired Section 3 `Company Profiling` `Sent forward` to `s3_sent_forward` = `cdp_sent_forward` instead of `s2_sent_forward`)
+Reason:
+Ensure exact stage-by-stage funnel accounting across Sections 1–3 (`Overall Processing`, `Company Curation`, `Company Profiling`), guarantee `Processed >= Rejected` and `Processed >= Published`, and keep `ALREADY_PUBLISHED` domains out of Picked/Processed/Published totals.
+Related tests:
+- `pytest -v Temp_Test/test_mis_template_telemetry.py Temp_Test/test_mis_snapshot_api.py Temp_Test/test_feed_check_retry_and_gemini_tracker.py Temp_Test/test_non_p0_feed_yes_cpt_routing.py Temp_Test/test_company_name_only_gate.py Temp_Test/test_mis_reporter_guard.py`
+- `node Temp_Test/test_mis_integrity_v2.cjs`
+- `node Temp_Test/test_mis_template_redesign.cjs`
+
+## [2026-12-23] Exclude `ALREADY_PUBLISHED` from `Published` and `Sent forward` MIS Counts
+Files changed:
+- `common/mis_snapshot_api.py` (set `is_published = (pub_st == "PUBLISHED")` only; mapped `ALREADY_PUBLISHED` to dedicated `already_published` bucket so it is marked completed without inflating `accepted`/`Sent forward`, `total_published`, `published_breakdown`, `feed_stats`, or `stuck`)
+- `common/mis_reporter.py` (excluded `ALREADY_PUBLISHED` from published totals across all 3 report paths)
+- `Temp_Test/mis_email_clasp/mis_data_sync.js` (mirrored `already_published` bucket exclusion in `normalizeDomainRow_` and `aggregateMetricsForStream_`)
+Reason:
+`ALREADY_PUBLISHED` domains were already live on Tracxn and skipped by the engine, so they must not inflate newly published counts or `Sent forward` metrics.
+Related tests:
+- `pytest -v Temp_Test/test_mis_template_telemetry.py Temp_Test/test_mis_snapshot_api.py Temp_Test/test_feed_check_retry_and_gemini_tracker.py Temp_Test/test_non_p0_feed_yes_cpt_routing.py Temp_Test/test_company_name_only_gate.py Temp_Test/test_mis_reporter_guard.py`
+- `node Temp_Test/test_mis_integrity_v2.cjs`
+- `node Temp_Test/test_mis_template_redesign.cjs`
+
+## [2026-12-23] Remove Unused `IF_SHEET_ID` and `TEST_SHEET1_ID` Config References
+Files changed:
+- `.env` (removed `IF_SHEET_ID` and `TEST_SHEET1_ID`)
+- `.env.example` (removed `IF_SHEET_ID` and `TEST_SHEET1_ID`)
+- `Sheet1/config.py`, `Sheet2/config.py`, `Sheet3/config.py`, `Sheet4/config.py` (removed `IF_SHEET_ID`)
+- `common/pipeline_engine.py` (removed `IF_SHEET_ID` and `TEST_SHEET1_ID` from module globals and `is_pipeline_sheet()`)
+- `common/budget_allocator.py` (removed `TEST_SHEET1_ID` lookup; defaulted `TEST_FLEET_SHEET_MAP` to `{}`)
+- `common/fleet_orchestrator.py` (removed `TEST_SHEET1_ID` / `9048-sheet1` reference on Node 5)
+- `common/daily_eligible_exporter.py` (made Sheet 4 the terminal node instead of relaying to retired `9048-sheet1`)
+Reason:
+Prompts and mappings are sourced from `CONFIG_SHEET_ID`; `IF_SHEET_ID` and `TEST_SHEET1_ID` were unused legacy references. Kept `CF_EXTRACTING_SHEET_NAME` and `IF_EXTRACTING_SHEET_NAME` since both are actively used.
+Related tests:
+- `pytest -v Temp_Test/test_mis_template_telemetry.py Temp_Test/test_mis_snapshot_api.py Temp_Test/test_feed_check_retry_and_gemini_tracker.py Temp_Test/test_non_p0_feed_yes_cpt_routing.py Temp_Test/test_company_name_only_gate.py`
+
 ## [2026-12-22] Fix `feed_accepted` / `feed_yes_insufficient_cdp` / `feed_stats.accepted` Filter Alignment
 Files changed:
 - `common/mis_snapshot_api.py` (moved `feed_accepted` and `feed_yes_insufficient_cdp` increments inside `b == "accepted"` and `has_feed`; gated `feed_stats.accepted` on `b == "accepted"`; kept `feed_rejected` and `feed_stats.rejected` for `feed_verif="no"` rows to match `mis_data_sync.js`)

@@ -51,13 +51,6 @@ RELAY_EXPORT_NODES: Dict[int, Dict[str, Any]] = {
         "sheet_num": 4,
         "name": "Sheet 4 (Filter-V2)",
         "folder": "Sheet4",
-        "next_sheet_num": 5,
-        "next_url": f"https://9048-sheet1.{FLEET_DOMAIN}/fleet/export-eligible",
-    },
-    5: {
-        "sheet_num": 5,
-        "name": "Testing Fleet Sheet 1",
-        "folder": "Sheet1",
         "next_sheet_num": None,
         "next_url": None,
     },

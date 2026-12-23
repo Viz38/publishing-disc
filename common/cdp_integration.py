@@ -207,6 +207,19 @@ def is_cdp_ready_for_publish(
     return has_min_publish_cdp(cdp_res)
 
 
+def is_escalated_case(if_num: str, feed_num: str = "", cf_if_status: str = "") -> bool:
+    """Returns True if Industry/Feed prediction or CF->IF movement is marked ESCALATED (incl. IF 23)."""
+    if_up = str(if_num or "").strip().upper()
+    fd_up = str(feed_num or "").strip().upper()
+    cf_up = str(cf_if_status or "").strip().upper()
+    return bool(
+        if_up == "23"
+        or "ESCALATED" in if_up
+        or "ESCALATED" in fd_up
+        or cf_up == "ESCALATED"
+    )
+
+
 def classify_manual_team_with_reason(
     col_u: str,
     col_x: str,
@@ -239,9 +252,9 @@ def classify_manual_team_with_reason(
         return "Discovery - Manual", "Website parked"
     if not x_up.startswith("SUCCESS"):
         return "Discovery - Manual", f"Unable to scrape website (Status: {col_x or 'empty'})"
-    if not if_up or if_up in ("ESCALATED", "MARKED_IRRELEVANT", "SNOOZED", "FAILED"):
+    if not if_up or if_up in ("23", "ESCALATED", "MARKED_IRRELEVANT", "SNOOZED", "FAILED") or "ESCALATED" in if_up:
         return "Discovery - Manual", f"Industry Prediction failure/escalated ({if_num or 'empty'})"
-    if not feed_up or feed_up in ("ESCALATED", "FAILED"):
+    if not feed_up or feed_up in ("ESCALATED", "FAILED") or "ESCALATED" in feed_up:
         return "Discovery - Manual", f"Feed Prediction failure/escalated ({feed_num or 'empty'})"
     if str(feed_verification or "").strip().lower().startswith("no"):
         return "Discovery - Manual", "Feed verification failed (Feed Check: No)"
