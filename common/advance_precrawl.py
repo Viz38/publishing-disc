@@ -478,13 +478,23 @@ async def generate_job_ids_for_rows(
     from common.waterfall_scraper import WaterfallScraper, batch_dns_prefilter
     from common.redirecting_exporter import push_redirecting_domains_to_sheet
 
+    tc_homepage_only = str(os.getenv("TC_HOMEPAGE_ONLY", "true") or "true").strip().lower() in ("true", "1", "yes")
     if max_internal_pages is None:
-        try:
-            max_internal_pages = max(0, int(os.getenv("TC_MAX_INTERNAL_PAGES", "18")))
-        except Exception:
-            max_internal_pages = 18
+        if tc_homepage_only:
+            max_internal_pages = 0
+        else:
+            try:
+                max_internal_pages = max(0, int(os.getenv("TC_MAX_INTERNAL_PAGES", "18")))
+            except Exception:
+                max_internal_pages = 18
+    elif tc_homepage_only:
+        max_internal_pages = 0
     scraping_strategy = str(os.getenv("SCRAPING_STRATEGY", "tc_first") or "tc_first").strip().lower()
     wf_max_sub = max(0, int(os.getenv("WATERFALL_MAX_SUBPAGES", "18")))
+    logger.info(
+        f"⚙️ [Advance Pre-Crawl Config] strategy={scraping_strategy} | tc_homepage_only={tc_homepage_only} | "
+        f"tc_max_internal_pages={max_internal_pages} | waterfall_max_subpages={wf_max_sub}"
+    )
 
     token_manager = TracxnKeyManager()
     tc_client = TechCrawlerClient(token_rotator=token_manager)
@@ -617,8 +627,9 @@ async def generate_job_ids_for_rows(
                                 # Local Waterfall got <400 chars on DNS-alive site -> escalate to targeted TC fallback
                                 urls_to_crawl = [f"https://{domain}"]
                             else:
+                                probe_max_internal = 0 if tc_homepage_only else max_internal_pages
                                 probe = await wf_scraper.probe_homepage_for_tc(
-                                    session, domain, max_internal_pages=max_internal_pages
+                                    session, domain, max_internal_pages=probe_max_internal
                                 )
                                 p_status = probe.get("status", "PROBE_FAILED")
 
@@ -666,8 +677,14 @@ async def generate_job_ids_for_rows(
                                     failed_count += 1
                                     continue
 
-                                # WORKING or live-DNS PROBE_FAILED -> submit to Tech Crawler
-                                urls_to_crawl = (probe.get("urls") or [f"https://{domain}"])[: max_internal_pages + 1]
+                                # WORKING or live-DNS PROBE_FAILED -> submit to Tech Crawler.
+                                # In TC_HOMEPAGE_ONLY mode (default), submit STRICTLY 1 homepage URL to TC;
+                                # Day-T Waterfall enriches up to 18 internal sub-pages locally after TC succeeds.
+                                if tc_homepage_only:
+                                    raw_probe_urls = [u for u in (probe.get("urls") or []) if str(u or "").strip()]
+                                    urls_to_crawl = [raw_probe_urls[0]] if raw_probe_urls else [f"https://{domain}"]
+                                else:
+                                    urls_to_crawl = (probe.get("urls") or [f"https://{domain}"])[: max_internal_pages + 1]
 
                             raw_jids = await asyncio.gather(
                                 *(tc_client.generate_job_id(session, pu) for pu in urls_to_crawl),

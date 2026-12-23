@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-23] Homepage-Only Pre-Crawl TC, One-Shot Startup Check, & Fast Waterfall Sub-Pages
+Files changed:
+- `common/waterfall_scraper.py` (added `http_only: bool = True`, `per_url_timeout: float = 15.0`, `max_concurrency: int = 3`, and early `max_chars` break to `WaterfallScraper.scrape_urls()` so up to 18 internal sub-pages are fetched via fast HTTP/TLS/Scrapling without spawning browsers per sub-page)
+- `common/advance_precrawl.py` (added `TC_HOMEPAGE_ONLY` default `"true"` enforcement in `generate_job_ids_for_rows()`: probes with `max_internal_pages=0` and submits strictly 1 homepage URL per live domain to Tech Crawler while keeping Tier -1 DNS/redirect/parked fast-fails intact)
+- `common/pipeline_engine.py` (added `is_tc_single_check_mode()` default `True` and `is_tc_homepage_only()` default `True`; updated `should_fallback_to_waterfall_after_tc()` to immediately fall back to Waterfall when TC is still `PROCESSING` under single-check mode; updated `enrich_single_tc_job_with_subpages()` to use `get_waterfall_max_subpages()` (18) with `http_only=True, max_concurrency=3, per_url_timeout=15.0`; updated `Integrated_Process_domain()` and `reconcile_existing_tech_crawler_jobs()` so Day-T un-precrawled rows skip TC generation and go directly to Waterfall, pre-crawled jobs are checked strictly once with both S3 Markdown & S3 HTML fetched on `SUCCESS`, and any still-`PROCESSING` job is marked `TC_STILL_PROCESSING_SINGLE_CHECK` and immediately rescued by Waterfall with 0 retained jobs; disabled 30-min periodic TC recheck loop when single-check mode is active)
+- `.env.example` (documented `TC_HOMEPAGE_ONLY="true"` and `TC_SINGLE_CHECK_MODE="true"` rollback toggles)
+Reason:
+Cut Day-T Tracxn Tech Crawler API load by ~85–92% (reserving ~91% of the 4 Tracxn API tokens for Write APIs and CDP), eliminate stuck `PROCESSING` rows and 15-min/3-hr polling loops, and scrape all up to 18 internal sub-pages locally via fast `WaterfallScraper`.
+Related tests:
+- `pytest -v Temp_Test/test_homepage_tc_single_check.py Temp_Test/test_scraping_revamp_100pct.py Temp_Test/test_required_priority_pages.py Temp_Test/test_mis_snapshot_api.py Temp_Test/test_mis_template_telemetry.py Temp_Test/test_non_p0_feed_yes_cpt_routing.py Temp_Test/test_feed_check_retry_and_gemini_tracker.py Temp_Test/test_company_name_only_gate.py Temp_Test/test_mis_reporter_guard.py`
+- Live post-TC Waterfall sub-page enrichment smoke test (`Temp_Test/smoke_tc_subpage_enrichment.py`)
+
 ## [2026-12-23] 100% Processing & High-Yield Scraping Revamp (9 Root-Cause Fixes)
 Files changed:
 - `common/waterfall_scraper.py` (fixed `"Redirecting"` vs `"REDIRECTING"` Tier-0 case mismatch; added `async_dns_resolve_check` and `batch_dns_prefilter` with `www.` retry and timeout fail-open; added `curl_cffi` Chrome TLS Tier 0 with graceful `aiohttp` fallback; added `_is_bot_challenge_or_js_shell` to reject Cloudflare/SPA interstitials at Tier 0/1; offloaded `_usable_text_len` to `asyncio.to_thread`; added out-of-band `PersistentCamoufoxPool` with `block_images=False` on stealth and cancellation-safe teardown on both Playwright/Camoufox pools; hardened `_try_scrapling` with `verify=False, retries=1, timeout`; updated `probe_homepage_for_tc` to distinguish `dns_failed=True` from live-DNS `PROBE_FAILED` so live WAF/403 sites escalate to Tech Crawler)

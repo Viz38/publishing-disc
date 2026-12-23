@@ -1434,11 +1434,17 @@ class WaterfallScraper:
         self,
         session: Optional[aiohttp.ClientSession],
         urls: List[str],
-        max_concurrency: int = 4,
+        max_concurrency: int = 3,
+        http_only: bool = True,
+        per_url_timeout: float = 15.0,
     ) -> Tuple[str, str, str]:
         """
-        Scrapes a specific list of URLs (e.g. Tech Crawler failed subpages) using the
-        progressive waterfall model. Returns (merged_sections_text, merged_html, method_summary).
+        Scrapes a specific list of URLs (e.g. internal sub-pages after a homepage-only TC job
+        or Tech Crawler failed subpages) using the progressive waterfall model.
+        Defaults to fast `http_only=True` (`curl_cffi` -> `aiohttp` -> `Scrapling`) with a
+        per-URL timeout and early `max_chars` break so up to 18 sub-pages complete in ~2-4s
+        without spawning browsers per sub-page.
+        Returns (merged_sections_text, merged_html, method_summary).
         """
         clean_urls: List[str] = []
         seen_urls = set()
@@ -1457,11 +1463,18 @@ class WaterfallScraper:
             return "", "", "FAILED (0/0)"
 
         sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+        timeout_val = max(1.0, float(per_url_timeout or 15.0))
 
         async def _fetch_one(target_url: str) -> Tuple[str, str, str, str]:
             async with sem:
                 try:
-                    html, method = await self.fetch(session, target_url)
+                    html, method = await asyncio.wait_for(
+                        self.fetch(session, target_url, http_only=http_only),
+                        timeout=timeout_val,
+                    )
+                except asyncio.TimeoutError:
+                    logger.debug(f"Waterfall scrape_urls timeout ({timeout_val:.1f}s) for {target_url}")
+                    return target_url, "", "", "TIMEOUT"
                 except Exception as exc:
                     logger.debug(f"Waterfall scrape_urls error for {target_url}: {exc}")
                     return target_url, "", "", "FAILED"
@@ -1479,14 +1492,19 @@ class WaterfallScraper:
         seen_prefixes = set()
         methods: List[str] = []
         recovered = 0
+        cur_len = 0
 
         for res in results:
             if not isinstance(res, tuple):
                 continue
+            if cur_len >= self.max_chars:
+                break
             u, txt, raw_h, meth = res
             if txt and len(txt) >= 40 and txt[:200] not in seen_prefixes:
                 seen_prefixes.add(txt[:200])
-                sections.append(f"--- PAGE: {u} ---\n{txt}")
+                sec = f"--- PAGE: {u} ---\n{txt}"
+                sections.append(sec)
+                cur_len += len(sec) + 2
                 if raw_h:
                     html_sections.append(raw_h)
                 if meth:

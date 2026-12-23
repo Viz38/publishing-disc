@@ -5458,6 +5458,25 @@ def get_tc_max_internal_pages() -> int:
         return 18
 
 
+def is_tc_single_check_mode() -> bool:
+    """
+    When True (default): Day-T checks pre-crawled TC jobs strictly ONCE at startup.
+    Any job still PROCESSING or FAILED (and any Day-T domain without a pre-crawled Job ID)
+    immediately falls back to revamped WaterfallScraper — zero 15-min/3-hr polling loops
+    and zero 30-min TC recheck loops. Set TC_SINGLE_CHECK_MODE=false to restore legacy polling.
+    """
+    return str(os.getenv("TC_SINGLE_CHECK_MODE", "true") or "true").strip().lower() in ("true", "1", "yes")
+
+
+def is_tc_homepage_only() -> bool:
+    """
+    When True (default): Tech Crawler receives strictly 1 homepage job per live domain
+    during Day T-1 Advance Pre-Crawl; all internal sub-pages (up to WATERFALL_MAX_SUBPAGES=18)
+    are scraped locally by WaterfallScraper. Set TC_HOMEPAGE_ONLY=false to restore multi-page TC.
+    """
+    return str(os.getenv("TC_HOMEPAGE_ONLY", "true") or "true").strip().lower() in ("true", "1", "yes")
+
+
 _PERMANENT_TC_DNS_MARKERS = (
     "INITIAL_TCP_PRECHECK_DNS_FAILED",
     "ERR_NAME_NOT_RESOLVED",
@@ -5550,14 +5569,20 @@ def should_fallback_to_waterfall_after_tc(
     tc_job_id: str,
     waterfall_only_today: bool,
     tc_timed_out: bool = False,
+    single_check_mode: Optional[bool] = None,
 ) -> bool:
     """
     Decide whether Phase 1 should fall back to WaterfallScraper after Tech Crawler.
-    When Tech Crawler jobs are actively PROCESSING (and < 3 hours old), do NOT
-    double-scrape with WaterfallScraper — let TC finish and collect via polling.
+    - In TC_SINGLE_CHECK_MODE (default True): if TC did not already deliver >= 400 chars
+      on the single check (even if still PROCESSING), immediately fall back to WaterfallScraper.
+    - In legacy rollback mode (TC_SINGLE_CHECK_MODE=false): when Tech Crawler jobs are actively
+      PROCESSING (< 3 hours old), defer to TC polling instead of double-scraping.
     """
     if home_body and len(str(home_body).strip()) >= 400:
         return False
+    scm = is_tc_single_check_mode() if single_check_mode is None else bool(single_check_mode)
+    if scm:
+        return True
     if waterfall_only_today:
         return True
     if tc_timed_out:
@@ -5661,7 +5686,7 @@ async def enrich_single_tc_job_with_subpages(
     if not base_url.startswith(("http://", "https://")):
         base_url = f"https://{base_url}"
 
-    limit = max_subpages if max_subpages is not None else get_tc_max_internal_pages()
+    limit = max_subpages if max_subpages is not None else get_waterfall_max_subpages()
     if limit <= 0:
         return agg
 
@@ -5692,7 +5717,13 @@ async def enrich_single_tc_job_with_subpages(
     wf = waterfall_scraper or WaterfallScraper()
     sem = wf_semaphore or get_waterfall_semaphore()
     async with sem:
-        wf_text, wf_html, wf_method = await wf.scrape_urls(session, sub_urls)
+        wf_text, wf_html, wf_method = await wf.scrape_urls(
+            session,
+            sub_urls,
+            max_concurrency=3,
+            http_only=True,
+            per_url_timeout=15.0,
+        )
 
     m_cnt = wf_method.split("(")[-1].rstrip(")") if "(" in wf_method else f"0/{len(sub_urls)}"
     note = f"SUBPAGES_MERGED_{m_cnt}"
@@ -5768,8 +5799,8 @@ async def Integrated_Process_domain(
             tc_done_url_val = safe_str(rowData[COL_TC_DONE_URL] or c_rec_ip.get("tc_url") or tc_final_url)
             scrappingBeautySoup = safe_str(c_rec_ip.get("scrappingBeautySoup"))
             tc_raw_html = safe_str(c_rec_ip.get("tc_raw_html"))
-            tc_error_code = safe_str(rowData[COL_ERROR_CODE]) if len(rowData) > COL_ERROR_CODE else ""
-            tc_error_reason = safe_str(rowData[COL_ERROR_REASON]) if len(rowData) > COL_ERROR_REASON else ""
+            tc_error_code = safe_str((rowData[COL_ERROR_CODE] if len(rowData) > COL_ERROR_CODE else "") or c_rec_ip.get("tc_error_code"))
+            tc_error_reason = safe_str((rowData[COL_ERROR_REASON] if len(rowData) > COL_ERROR_REASON else "") or c_rec_ip.get("tc_error_reason"))
 
             if created_timestamp is None and tc_job_gen_time:
                 try:
@@ -5833,7 +5864,7 @@ async def Integrated_Process_domain(
                     "write_data": [cls_up],
                     "start_col": COL_CRAWLING_STATUS + 1,
                 }
-            elif not tc_job_id and tc_status.strip().upper() not in ("SUCCESS", "FAILED") and domain:
+            elif not is_tc_single_check_mode() and not tc_job_id and tc_status.strip().upper() not in ("SUCCESS", "FAILED") and domain:
                 cls_status, cls_reason, cls_final_url = await classify_website(domain, session=session)
                 engineClearedStatus = cls_status
                 if cls_status in TERMINAL_SKIP_STATUSES:
@@ -6024,13 +6055,19 @@ async def Integrated_Process_domain(
               else:
                 tc_client = TechCrawlerClient(token_rotator=TRACXN_KEY_MANAGER) if 'TRACXN_KEY_MANAGER' in globals() else TechCrawlerClient(token=Tracxn_API_Token)
 
-                # 1. Generate multi-page Job IDs if missing (homepage + up to TC_MAX_INTERNAL_PAGES internal pages)
+                # 1. Generate Job IDs if missing (ONLY in legacy polling mode; in TC_SINGLE_CHECK_MODE
+                # un-precrawled Day-T domains go straight to revamped WaterfallScraper with 0 TC calls).
                 if not tc_job_id and domain:
-                    if is_tc_gen_cutoff_window() or is_pre_cutoff_window() or is_5am_ist_cutoff():
+                    if is_tc_single_check_mode():
+                        logging.info(
+                            f"⚡ [Single-Check Mode] No pre-crawled TC Job ID for {domain}; "
+                            "routing directly to WaterfallScraper (0 TC calls, 0 waiting)."
+                        )
+                    elif is_tc_gen_cutoff_window() or is_pre_cutoff_window() or is_5am_ist_cutoff():
                         logging.info(f"⏰ [TC-Gen Cutoff >=22:45 IST] Skipping new Tech Crawler job generation for {domain}; falling through to fast Waterfall.")
                     else:
                         wf_probe = WaterfallScraper()
-                        max_internal = get_tc_max_internal_pages()
+                        max_internal = 0 if is_tc_homepage_only() else get_tc_max_internal_pages()
                         probe = await wf_probe.probe_homepage_for_tc(session, domain, max_internal_pages=max_internal)
                         probe_st = str(probe.get("status") or "").strip().upper()
                         probe_dest = str(probe.get("primary_domain") or probe.get("final_url") or "").strip()
@@ -6175,9 +6212,20 @@ async def Integrated_Process_domain(
                         scrappingBeautySoup = home_body
                     if agg.get("aggregated_html"):
                         tc_raw_html = agg["aggregated_html"]
+                    if is_tc_single_check_mode() and agg.get("any_processing") and (not home_body or len(home_body.strip()) < 400):
+                        tc_status = "FAILED"
+                        tc_error_code = "TC_STILL_PROCESSING_SINGLE_CHECK"
+                        tc_error_reason = "TC_STILL_PROCESSING_SINGLE_CHECK"
+                        LOCAL_CACHE.save_record(domain, {
+                            "tc_job_id": tc_job_id,
+                            "tc_status": "FAILED",
+                            "tc_error_code": tc_error_code,
+                            "tc_error_reason": tc_error_reason,
+                            "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
+                        })
 
-            # 4. Mandatory Waterfall Scraper Fallback (only when NOT actively PROCESSING in Tech Crawler):
-            # If home_body is empty or < 400 chars (sparse/JS shell), check if TC is still PROCESSING (< 3h).
+            # 4. Mandatory Waterfall Scraper Fallback (in TC_SINGLE_CHECK_MODE, runs immediately even if TC was PROCESSING):
+            # If home_body is empty or < 400 chars (sparse/JS shell), check if we should fall back to Waterfall.
             if not home_body or len(home_body.strip()) < 400:
                 tc_elapsed_sec = (time.time() - created_timestamp) if created_timestamp else 0.0
                 tc_timed_out = bool(tc_job_id and tc_elapsed_sec >= getattr(TechCrawlerClient, "MAX_POLL_DURATION_SEC", 10800))
@@ -6187,6 +6235,7 @@ async def Integrated_Process_domain(
                     tc_job_id=tc_job_id,
                     waterfall_only_today=wf_only_mode,
                     tc_timed_out=tc_timed_out,
+                    single_check_mode=is_tc_single_check_mode(),
                 ):
                     logging.info(
                         f"⏳ Tech Crawler job(s) still PROCESSING for {domain} "
@@ -6242,6 +6291,27 @@ async def Integrated_Process_domain(
                         tc_status = "FAILED"
                         tc_signals = f"WATERFALL_FAILED_{scrape_method}"
                         logging.warning(f"❌ Both Tech Crawler and Waterfall Scraper failed for {domain} ({scrape_method}). Marking Phase 1 FAILED.")
+                        if str(scrape_method or "").upper() == "REDIRECTING":
+                            dest_wf = str(getattr(waterfall_scraper, "last_final_url", "") or "").strip()
+                            LOCAL_CACHE.save_record(domain, {
+                                "engineClearedStatus": "REDIRECTION",
+                                "tc_status": "REDIRECTION",
+                                "tc_final_url": dest_wf,
+                                "tc_signals": tc_signals,
+                                "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
+                            })
+                            if write_to_sheet:
+                                await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [["REDIRECTION"]], row, COL_CRAWLING_STATUS + 1)
+                            return {
+                                "tc_status": "SKIPPED",
+                                "domain": domain,
+                                "row": row,
+                                "summary_status": "",
+                                "summary": "",
+                                "rowData": rowData,
+                                "write_data": ["REDIRECTION"],
+                                "start_col": COL_CRAWLING_STATUS + 1,
+                            }
                         if scrape_method in ("FAILED_DNS", "PARKED_DOMAIN"):
                             term_cls = "PARKED" if scrape_method == "PARKED_DOMAIN" else "NOT WORKING"
                             LOCAL_CACHE.save_record(domain, {
@@ -6995,9 +7065,11 @@ async def reconcile_existing_tech_crawler_jobs(
                 await asyncio.sleep(0.05)
                 domain = row_data[0]
                 rec = LOCAL_CACHE.get_record(domain)
-                # If already scraped or completed by a concurrent foreground worker, skip
+                # If already scraped or resolved by a concurrent foreground worker, skip
                 already_raw = str((rec or {}).get("scrappingBeautySoup") or "").strip()
-                if already_raw or (isinstance(rec, dict) and rec.get("tc_status") in ("SUCCESS", "FAILED")):
+                rec_tc_st = str((rec or {}).get("tc_status") or "").strip().upper()
+                rec_tc_ec = str((rec or {}).get("tc_error_code") or "").strip()
+                if already_raw or rec_tc_ec or rec_tc_st.startswith("SUCCESS") or rec_tc_st in ("FAILED", "NOT WORKING", "PARKED", "REDIRECTION"):
                     return ("SKIP", r_num, None, None)
 
                 job_id = (safe_str(row_data[COL_TC_JOB_ID]) if len(row_data) > COL_TC_JOB_ID else "").strip() or str((rec or {}).get("tc_job_id") or "").strip()
@@ -7011,15 +7083,18 @@ async def reconcile_existing_tech_crawler_jobs(
                         done_t, done_u or furl, ec, er,
                     ]
 
-                # If Tech Crawler job is not yet created, discover all required pages and submit multi-page TC jobs
+                # If Tech Crawler job is not yet created, skip in TC_SINGLE_CHECK_MODE / local_first
+                # (foreground Waterfall handles un-precrawled Day-T rows directly with 0 TC calls).
                 if not job_id and domain:
+                    if is_tc_single_check_mode():
+                        return ("SKIP", r_num, None, None)
                     if get_scraping_strategy() == "local_first":
                         # In local_first mode, foreground workers scrape locally first and only escalate hard WAF sites to TC
                         return ("SKIP", r_num, None, None)
                     if is_tc_gen_cutoff_window() or is_pre_cutoff_window() or is_5am_ist_cutoff():
                         logging.info(f"⏰ [TC-Gen Cutoff >=22:45 IST] Skipping new Tech Crawler job generation for {domain}")
                         return ("SKIP", r_num, None, None)
-                    max_internal = get_tc_max_internal_pages()
+                    max_internal = 0 if is_tc_homepage_only() else get_tc_max_internal_pages()
                     urls_to_crawl = [f"https://{domain}"]
                     try:
                         wf_probe = WaterfallScraper()
@@ -7136,7 +7211,9 @@ async def reconcile_existing_tech_crawler_jobs(
                         return ("SUCCESS", r_num, sheet_slice, row_data)
 
                     # If still in PROCESSING and not yet timed out (< 3 hours old):
-                    if agg.get("any_processing") and not is_over_3hr:
+                    # In TC_SINGLE_CHECK_MODE (default), NEVER retain for 15-min/3-hr polling — treat as FAILED
+                    # immediately and re-queue for revamped WaterfallScraper rescue.
+                    if agg.get("any_processing") and not is_over_3hr and not is_tc_single_check_mode():
                         return ("RETAIN", r_num, None, {
                             "domain": domain,
                             "row": r_num,
@@ -7146,14 +7223,21 @@ async def reconcile_existing_tech_crawler_jobs(
                             "rowData": row_data
                         })
 
-                    # Otherwise, job is terminal FAILED, S3 download failed, or timed out (>= 3 hours):
-                    err_code = agg.get("tc_error_code") or ("S3_FETCH_FAILED" if agg.get("s3_fetch_failed") else "FAILED")
-                    err_reason = agg.get("tc_error_reason") or (
-                        "S3_FETCH_FAILED" if agg.get("s3_fetch_failed") else ("TIMEOUT_3HR" if is_over_3hr else "NO_USABLE_CONTENT")
+                    # Otherwise, job is terminal FAILED, S3 download failed, timed out (>= 3h),
+                    # or still PROCESSING under TC_SINGLE_CHECK_MODE:
+                    single_check_proc = bool(agg.get("any_processing") and is_tc_single_check_mode())
+                    err_code = agg.get("tc_error_code") or (
+                        "TC_STILL_PROCESSING_SINGLE_CHECK" if single_check_proc
+                        else ("S3_FETCH_FAILED" if agg.get("s3_fetch_failed") else "FAILED")
                     )
+                    err_reason = agg.get("tc_error_reason") or (
+                        "TC_STILL_PROCESSING_SINGLE_CHECK" if single_check_proc
+                        else ("S3_FETCH_FAILED" if agg.get("s3_fetch_failed") else ("TIMEOUT_3HR" if is_over_3hr else "NO_USABLE_CONTENT"))
+                    )
+                    final_tc_st = "FAILED" if single_check_proc else (agg.get("tc_status") or "FAILED")
                     now_ts = agg.get("tc_done_ts") or datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")
                     sheet_slice = _make_tc_14col(
-                        "To be checked", job_id, tc_job_gen_time, agg.get("tc_status") or "FAILED",
+                        "To be checked", job_id, tc_job_gen_time, final_tc_st,
                         agg.get("tc_final_url", ""), agg.get("tc_s3_html", ""), agg.get("tc_s3_markdown", ""),
                         agg.get("tc_http_status", ""), agg.get("tc_signals", ""), False, now_ts,
                         agg.get("tc_done_url", ""), err_code, err_reason
@@ -7162,7 +7246,7 @@ async def reconcile_existing_tech_crawler_jobs(
                     LOCAL_CACHE.save_record(domain, {
                         "tc_job_id": job_id,
                         "tc_completed_time": now_ts,
-                        "tc_status": agg.get("tc_status") or "FAILED",
+                        "tc_status": final_tc_st,
                         "scraping_type": "Tech Crawler",
                         "tc_error_code": err_code,
                         "tc_error_reason": err_reason,
@@ -8320,7 +8404,11 @@ async def Integrated_Extract_domains(
             except asyncio.CancelledError:
                 logging.debug("30-min periodic TC recheck task cancelled.")
 
-        tc_30min_recheck_task = asyncio.create_task(_run_periodic_tc_30min_recheck())
+        if is_tc_single_check_mode():
+            tc_30min_recheck_task = None
+            logging.info("⚡ [Single-Check Mode] Skipping 30-min periodic TC recheck loop (one-shot startup TC check + immediate Waterfall fallback active).")
+        else:
+            tc_30min_recheck_task = asyncio.create_task(_run_periodic_tc_30min_recheck())
 
         # Concurrent Background 30-Minute OR Sheet Overlap Recheck & Drop
         async def _run_periodic_or_30min_recheck():
@@ -8559,7 +8647,7 @@ async def Integrated_Extract_domains(
         if not fleet_rebalancer_task.done():
             fleet_rebalancer_task.cancel()
 
-        if not tc_30min_recheck_task.done():
+        if tc_30min_recheck_task and not tc_30min_recheck_task.done():
             tc_30min_recheck_task.cancel()
         if not or_30min_recheck_task.done():
             or_30min_recheck_task.cancel()
