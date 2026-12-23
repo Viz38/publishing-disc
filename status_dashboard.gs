@@ -688,7 +688,7 @@ function updateStatusSheet() {
 
 /**
  * ============================================================================
- * UNIFIED 20-COLUMN (A..T) DASHBOARD RENDERER FOR FWD ENGINE & OR ENGINE
+ * UNIFIED 24-COLUMN (A..X) DASHBOARD RENDERER FOR FWD ENGINE & OR ENGINE
  * ============================================================================
  */
 function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
@@ -698,17 +698,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
   }
 
   var TOTAL_COLS = 24;
-  // Ensure grid has at least 22 columns and enough rows before clearing/writing
-  if (sheet.getMaxColumns() < TOTAL_COLS) {
-    sheet.insertColumnsAfter(sheet.getMaxColumns(), TOTAL_COLS - sheet.getMaxColumns());
-  }
   var expectedRows = 14 + cfg.targets.length + cfg.devices.length;
-  if (sheet.getMaxRows() < expectedRows + 2) {
-    sheet.insertRowsAfter(sheet.getMaxRows(), (expectedRows + 2) - sheet.getMaxRows());
-  }
-
-  sheet.clear();
-  sheet.setHiddenGridlines(true);
 
   // Initialize device telemetry map
   var deviceMetrics = {};
@@ -907,8 +897,18 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
 
   var overallPct = totals.total > 0 ? Math.min(1.0, totals.completed / totals.total) : 0;
 
+  // Defer clear/resize until after remote status polling & sheet audits finish (prevents blank-tab flicker)
+  if (sheet.getMaxColumns() < TOTAL_COLS) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), TOTAL_COLS - sheet.getMaxColumns());
+  }
+  if (sheet.getMaxRows() < expectedRows + 2) {
+    sheet.insertRowsAfter(sheet.getMaxRows(), (expectedRows + 2) - sheet.getMaxRows());
+  }
+  sheet.clear();
+  sheet.setHiddenGridlines(true);
+
   // --------------------------------------------------------------------------
-  // HEADER BANNER (Rows 1–2, Columns A..T)
+  // HEADER BANNER (Rows 1–2, Columns A..X)
   // --------------------------------------------------------------------------
   sheet.getRange(1, 1, 1, TOTAL_COLS).merge().setValue(cfg.fleetTitle)
     .setBackground('#0F172A')
@@ -934,7 +934,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
   sheet.setRowHeight(3, 10);
 
   // --------------------------------------------------------------------------
-  // TOP 6 KPI CARDS (Rows 4–5: A:B, C:D, E:F, G:H, I:J, K:T)
+  // TOP 6 KPI CARDS (Rows 4–5: A:B, C:D, E:F, G:J, K:M, N:X)
   // --------------------------------------------------------------------------
   var kpiCards = [
     {
@@ -956,19 +956,19 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       bg: '#F8FAFC'
     },
     {
-      rangeTitle: 'G4:H4', rangeVal: 'G5:H5',
+      rangeTitle: 'G4:J4', rangeVal: 'G5:J5',
       title: 'ACTIVE TRACXN KEYS',
       val: maxActiveTcKeys + ' / ' + cfg.keys.totalTracxnTokens + ' Active',
       bg: '#EFF6FF'
     },
     {
-      rangeTitle: 'I4:J4', rangeVal: 'I5:J5',
+      rangeTitle: 'K4:M4', rangeVal: 'K5:M5',
       title: 'ACTIVE NIM KEYS',
       val: maxActiveNimKeys + ' / ' + cfg.keys.totalNimKeys + ' Active',
       bg: '#EFF6FF'
     },
     {
-      rangeTitle: 'K4:X4', rangeVal: 'K5:X5',
+      rangeTitle: 'N4:X4', rangeVal: 'N5:X5',
       title: 'ACTIVE GEMINI KEYS',
       val: maxActiveGeminiKeys + ' / ' + cfg.keys.totalGeminiKeys + ' Active',
       bg: '#EFF6FF'
@@ -1089,8 +1089,8 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
 
   sheet.getRange(dataStartRow, 4, engineRowValues.length, 2).setNumberFormat('#,##0');
   sheet.getRange(dataStartRow, 6, engineRowValues.length, 1).setNumberFormat('0.0%');
-  sheet.getRange(dataStartRow, 11, engineRowValues.length, 2).setNumberFormat('#,##0');
-  sheet.getRange(dataStartRow, 14, engineRowValues.length, 9).setNumberFormat('#,##0');
+  sheet.getRange(dataStartRow, 8, engineRowValues.length, 2).setNumberFormat('#,##0');
+  sheet.getRange(dataStartRow, 13, engineRowValues.length, 12).setNumberFormat('#,##0');
 
   for (var r = 0; r < engineRowValues.length; r++) {
     var rIdx = dataStartRow + r;
@@ -1153,8 +1153,8 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
 
   sheet.getRange(engineTotalIdx, 4, 1, 2).setNumberFormat('#,##0');
   sheet.getRange(engineTotalIdx, 6).setNumberFormat('0.0%');
-  sheet.getRange(engineTotalIdx, 11, 1, 2).setNumberFormat('#,##0');
-  sheet.getRange(engineTotalIdx, 14, 1, 9).setNumberFormat('#,##0');
+  sheet.getRange(engineTotalIdx, 8, 1, 2).setNumberFormat('#,##0');
+  sheet.getRange(engineTotalIdx, 13, 1, 12).setNumberFormat('#,##0');
   sheet.setRowHeight(engineTotalIdx, 30);
 
   sheet.getRange(8, 1, engineRowValues.length + 2, TOTAL_COLS)
@@ -1358,10 +1358,10 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
   sheet.getRange(t2HeaderRow, 1, cfg.devices.length + 2, TOTAL_COLS)
     .setBorder(true, true, true, true, true, true, '#CBD5E1', SpreadsheetApp.BorderStyle.SOLID);
 
-  // Clean 22 Column Widths
+  // Full 24 Column Widths (Cols A..X matching template 18tfg_I...)
   var colWidths = [
-    220, 145, 130, 105, 105, 95, 125, 120, 135, 125,
-    125, 115, 125, 120, 85, 85, 95, 95, 105, 85, 85, 125
+    220, 145, 130, 140, 197, 95, 125, 120, 135, 137, 125, 115,
+    125, 120, 127, 85, 95, 95, 105, 85, 85, 125, 125, 125
   ];
   for (var c = 0; c < colWidths.length; c++) {
     sheet.setColumnWidth(c + 1, colWidths[c]);
@@ -1375,18 +1375,36 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
     sheet.deleteColumns(TOTAL_COLS + 1, sheet.getMaxColumns() - TOTAL_COLS);
   }
 
-  // Group and collapse Cols H:I ('TC Pages Scraped', 'Waterfall Scraper') idempotently
+  // Group and collapse Cols H:I ('TC Pages Scraped', 'Waterfall Scraper') and
+  // Cols P:W (8 CDP detail columns: 'Company Name'..'Phone') idempotently,
+  // clearing any stale legacy column groups (e.g. old N:U) if present.
   try {
-    var existingGrp = sheet.getColumnGroup(8, 1);
-    if (!existingGrp) {
+    var groupsMatch = true;
+    for (var gc = 1; gc <= TOTAL_COLS; gc++) {
+      var expectedDepth = ((gc >= 8 && gc <= 9) || (gc >= 16 && gc <= 23)) ? 1 : 0;
+      var curDepth = sheet.getColumnGroupDepth(gc);
+      if (curDepth !== expectedDepth) {
+        groupsMatch = false;
+        break;
+      }
+    }
+    if (!groupsMatch) {
+      for (var rc = 1; rc <= TOTAL_COLS; rc++) {
+        var d = sheet.getColumnGroupDepth(rc);
+        while (d > 0) {
+          sheet.getRange(1, rc, 1, 1).shiftColumnGroupDepth(-1);
+          d = sheet.getColumnGroupDepth(rc);
+        }
+      }
       sheet.getRange(1, 8, 1, 2).shiftColumnGroupDepth(1);
-      existingGrp = sheet.getColumnGroup(8, 1);
+      sheet.getRange(1, 16, 1, 8).shiftColumnGroupDepth(1);
     }
-    if (existingGrp) {
-      existingGrp.collapse();
-    }
+    var grpHI = sheet.getColumnGroup(8, 1);
+    if (grpHI) grpHI.collapse();
+    var grpPW = sheet.getColumnGroup(16, 1);
+    if (grpPW) grpPW.collapse();
   } catch (grpErr) {
-    Logger.log('Column group warning (H:I): ' + grpErr);
+    Logger.log('Column group warning (H:I, P:W): ' + grpErr);
   }
 }
 

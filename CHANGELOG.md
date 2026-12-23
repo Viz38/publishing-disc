@@ -1,6 +1,26 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-23] Sync Operations Dashboard KPI Merges, 24-Col Widths, and `H:I` + `P:W` Column Groups
+Files changed:
+- `status_dashboard.gs` (pushed live to Apps Script `11P99Kmn-Eg1m4dylSR924ekGcY0OMWcsVYiJrDo48ThEAZD4ynBsaqex`: updated Top 6 KPI card merges to `A:B, C:D, E:F, G:J, K:M, N:X` so all cards remain visible when column groups are collapsed; updated `colWidths` to all 24 columns `A..X` matching template `18tfg_I...`; added idempotent collapsed column grouping for `H:I` and `P:W` with stale legacy group cleanup; extended Table 1 `#,##0` formatting to `H:I` and `M:X`; deferred `sheet.clear()` until after API polling & sheet audits finish to prevent blank-tab flicker during 15-min refreshes)
+- `Temp_Test/test_status_dashboard_layout.cjs` (added unit test covering KPI merges, 24 column widths, `H:I` + `P:W` collapsed groups + stale group cleanup, number formatting, and deferred `sheet.clear()`)
+Reason:
+Match the updated Operations Dashboard UI/formatting template (`18tfg_I-ddRuNt87_aZ6bZZ599_-mlldHD5Vmog9pwNc`) persistently across every 15-minute `updateFleetDashboards()` refresh for both `FWD Engine` and `OR Engine`.
+Related tests:
+- `node --check <(cat status_dashboard.gs) && node Temp_Test/test_status_dashboard_layout.cjs` (`5/5 passed`)
+
+## [2026-12-23] Remove `Not Publishable` Column from `Payload Performance - MIS`
+Files changed:
+- `Temp_Test/mis_email_clasp/mis_template_layout.js` (removed `'Not Publishable'` from `PAYLOAD_PERF_HEADERS` (`22 → 21` cols, `C:W`) and dropped its `127`px entry from `PAYLOAD_PERF_WIDTHS`)
+- `Temp_Test/mis_email_clasp/mis_template_writers.js` (removed `s.not_publishable` cell from `writePayloadPerfMis_()` output rows so daily syncs align to `C:W` while keeping `Longlist (Payload Performance - MIS)` backward-compatible)
+- `Temp_Test/mis_email_clasp/dashboard_api.js` (updated `Payload Performance - MIS` read range from `A1:X` to `A1:W`)
+- `Temp_Test/test_mis_template_redesign.cjs` (added unit assertion verifying `'Not Publishable'` is excluded and `PAYLOAD_PERF_HEADERS` / `PAYLOAD_PERF_WIDTHS` lengths match)
+Reason:
+Align `Payload Performance - MIS` (`gid=1801274732`) with `Main - MIS` where `Not Publishable` is no longer displayed, while preserving all existing user formatting and column/row groups on the live sheet via in-place `deleteDimension`.
+Related tests:
+- `node Temp_Test/test_mis_template_redesign.cjs && node Temp_Test/test_mis_integrity_v2.cjs` (`13/13 passed`)
+
 ## [2026-12-23] Homepage-Only Pre-Crawl TC, One-Shot Startup Check, & Fast Waterfall Sub-Pages
 Files changed:
 - `common/waterfall_scraper.py` (added `http_only: bool = True`, `per_url_timeout: float = 15.0`, `max_concurrency: int = 3`, and early `max_chars` break to `WaterfallScraper.scrape_urls()` so up to 18 internal sub-pages are fetched via fast HTTP/TLS/Scrapling without spawning browsers per sub-page)
