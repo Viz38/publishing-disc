@@ -952,7 +952,7 @@ def _extract_social_from_text(blob: str) -> Tuple[str, str]:
     ):
         for handle in rx.findall(blob):
             hl = handle.strip().lower().rstrip("/")
-            if not hl or hl in _IGNORED_SOCIAL_HANDLES or "." in hl:
+            if not hl or hl in _IGNORED_SOCIAL_HANDLES:
                 continue
             cand = f"{base}{handle.strip()}"
             if cand.lower() not in seen_socials:
@@ -1447,6 +1447,9 @@ async def _call_dedicated_nvidia_nim(
     max_tokens: int = 512,
 ) -> str:
     """Call NVIDIA NIM using dedicated sheet CDP keys (+ sheet SD_LD overflow on 429) with cooldowns."""
+    from common.local_cache import is_nim_drain_cutoff_window, is_5am_ist_cutoff
+    if is_nim_drain_cutoff_window() or is_5am_ist_cutoff():
+        return ""
     primary_keys = _get_dedicated_nvidia_keys()
     overflow_keys = _get_overflow_nvidia_keys()
     keys = list(dict.fromkeys(list(primary_keys) + list(overflow_keys)))
@@ -1557,6 +1560,9 @@ async def _fetch_about_contact_subpages(
     home_html: str,
 ) -> Tuple[List[Dict[str, str]], str]:
     """Fetch up to 2 internal About/Contact subpages concurrently for missing CDP fields (capped at 512KB)."""
+    from common.local_cache import is_pre_cutoff_window, is_5am_ist_cutoff
+    if is_pre_cutoff_window() or is_5am_ist_cutoff():
+        return [], ""
     urls = await asyncio.to_thread(_extract_about_contact_urls, home_html, domain, 2)
     if not urls:
         return [], ""
@@ -2989,17 +2995,62 @@ async def _write_curation_date(
                 return
 
 
+def split_social_media_links(social_media: str) -> Dict[str, str]:
+    """
+    Classify comma/pipe-separated social URLs into:
+      - facebook: facebook.com / fb.com
+      - twitter:  twitter.com / x.com
+      - instagram: instagram.com (kept in sheet; not sent to Tracxn)
+      - blog:     any other valid non-LinkedIn URL (sent as Tracxn blogUrl)
+    """
+    out = {"facebook": "", "twitter": "", "instagram": "", "blog": ""}
+    raw = str(social_media or "").strip()
+    if not raw or raw.upper() in ("-", "NOT FOUND", "MISMATCH", "N/A"):
+        return out
+    tokens: List[str] = []
+    for part in re.split(r"[\n,|]+", raw):
+        s = part.strip()
+        if not s:
+            continue
+        # Strip optional prefix labels like "Twitter: https://..." or "Blog: https://..."
+        m_pref = re.match(r"^(?:facebook|fb|twitter|x|instagram|insta|blog|linkedin)\s*:\s*(.+)$", s, re.IGNORECASE)
+        if m_pref:
+            s = m_pref.group(1).strip()
+        if s and s.upper() not in ("-", "NOT FOUND", "MISMATCH", "N/A"):
+            tokens.append(s)
+
+    for u in tokens:
+        low = u.lower()
+        if not low.startswith(("http://", "https://")):
+            if "." in low and " " not in low:
+                u = f"https://{u}"
+                low = u.lower()
+            else:
+                continue
+        host = (urlparse(low).netloc or "").lstrip("www.")
+        if not host or "." not in host:
+            continue
+        if host == "linkedin.com" or host.endswith(".linkedin.com"):
+            continue
+        if host in ("facebook.com", "m.facebook.com", "fb.com") or host.endswith(".facebook.com"):
+            if not out["facebook"]:
+                out["facebook"] = u
+        elif host in ("twitter.com", "mobile.twitter.com", "x.com") or host.endswith(".twitter.com"):
+            if not out["twitter"]:
+                out["twitter"] = u
+        elif host in ("instagram.com", "instagr.am") or host.endswith(".instagram.com"):
+            if not out["instagram"]:
+                out["instagram"] = u
+        else:
+            if not out["blog"]:
+                out["blog"] = u
+    return out
+
+
 def _split_social_handles(social_media: str) -> Tuple[str, str]:
     """Split comma-separated social URLs into (twitterHandle, facebookHandle)."""
-    tw, fb = "", ""
-    for item in str(social_media or "").split(","):
-        u = item.strip()
-        low = u.lower()
-        if not tw and ("twitter.com/" in low or "x.com/" in low):
-            tw = u
-        elif not fb and "facebook.com/" in low:
-            fb = u
-    return tw, fb
+    parsed = split_social_media_links(social_media)
+    return parsed["twitter"], parsed["facebook"]
 
 
 _S3_UPLOAD_URL = "https://platform.tracxn.com/fm/upload/multi-part"
@@ -3265,7 +3316,10 @@ async def execute_cpt_write_api(
     """
     if not domain or not domain_profile_id:
         return {"ok": False, "status": "MISSING_ID"}
-    if not dry_run and not tracxn_token and os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() != "true":
+    from common.local_cache import is_tracxn_write_cutoff_window, is_5am_ist_cutoff
+    if not dry_run and (is_tracxn_write_cutoff_window() or is_5am_ist_cutoff()):
+        return {"ok": False, "status": "CUTOFF"}
+    if not dry_run and os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").strip().lower() in ("false", "0", "no"):
         return {"ok": False, "status": "DISABLED"}
 
     tokens = _get_tracxn_write_tokens(tracxn_token)
@@ -3302,7 +3356,10 @@ async def execute_cpt_write_api(
     if raw_phone:
         raw_phone = normalize_phone_e164(raw_phone, domain=dom_norm, address=addr_val) or raw_phone
 
-    tw, fb = _split_social_handles(str(cdp_data.get("social_media") or ""))
+    social_parts = split_social_media_links(str(cdp_data.get("social_media") or ""))
+    tw = social_parts["twitter"]
+    fb = social_parts["facebook"]
+    blog_url = social_parts["blog"] or str(cdp_data.get("blog_url") or cdp_data.get("blog") or "").strip()
     emails = [e.strip() for e in str(cdp_data.get("email") or "").split(",") if e.strip() and e.strip() != "-"]
     phone_objs = _format_tracxn_phone_list(raw_phone)
     fy_val = _clean_fy(cdp_data.get("fy") or "")
@@ -3337,19 +3394,30 @@ async def execute_cpt_write_api(
         if working_tok:
             token = working_tok
             tokens = [working_tok] + [t for t in tokens if t != working_tok]
-        if existing_tags is not None and "notpublishable" in existing_tags:
+        if existing_tags is not None and any(str(t).strip().lower() == "notpublishable" for t in existing_tags):
             return {"ok": False, "status": "NOT_PUBLISHABLE"}
 
+    # Safe partial PUT: ONLY include populated fields so empty fields NEVER overwrite existing Tracxn values with None!
     hm: Dict[str, Any] = {
         "id": str(domain_profile_id).strip(),
-        "companyName": {"value": cname_val or None},
-        "foundedYear": {"value": fy_val or None},
-        "twitterHandle": {"value": tw or None},
-        "linkedInHandle": {"value": _clean_social_url(str(cdp_data.get("linkedin") or "")) or None},
-        "facebookHandle": {"value": fb or None},
-        "domainEmailList": {"value": {"others": emails or None}},
-        "domainPhoneList": {"value": phone_objs or None},
     }
+    if cname_val:
+        hm["companyName"] = {"value": cname_val}
+    if fy_val:
+        hm["foundedYear"] = {"value": fy_val}
+    if tw:
+        hm["twitterHandle"] = {"value": tw}
+    li_clean = _clean_social_url(str(cdp_data.get("linkedin") or ""))
+    if li_clean:
+        hm["linkedInHandle"] = {"value": li_clean}
+    if fb:
+        hm["facebookHandle"] = {"value": fb}
+    if blog_url:
+        hm["blogUrl"] = {"value": blog_url}
+    if emails:
+        hm["domainEmailList"] = {"value": {"others": emails}}
+    if phone_objs:
+        hm["domainPhoneList"] = {"value": phone_objs}
     if not is_virtual_domain:
         hm["domain"] = {"value": dom_norm}
     sd_val = str(cdp_data.get("sd") or "").strip()

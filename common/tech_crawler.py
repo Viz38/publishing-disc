@@ -313,7 +313,10 @@ class TechCrawlerClient:
                     await asyncio.sleep(1.0)
                     continue
             except Exception as e:
-                logger.warning(f"Transient error querying Tech Crawler track API for {job_id}: {e}")
+                logger.warning(f"Transient error querying Tech Crawler track API for {job_id} (attempt {attempt+1}/{max_attempts}): {e}")
+                if attempt < max_attempts - 1:
+                    await asyncio.sleep(1.0)
+                    continue
                 result["status"] = "PROCESSING"
                 result["error_reason"] = ""
                 return result

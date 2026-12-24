@@ -373,6 +373,15 @@ check_status() {
     else
         echo -e "   ▶ Cloudflare Tunnel: ${RED}DISCONNECTED${NC}"
     fi
+
+    local browser_cnt=$(pgrep -fc 'camoucat-bin|chrome-headless|chromium' 2>/dev/null || echo "0")
+    local tmp_use=$(df -h /tmp 2>/dev/null | awk 'NR==2 {print $5 " (" $3 "/" $2 ")"}')
+    if [[ "$OS" == "Linux" ]] && command -v free &>/dev/null; then
+        local mem_info=$(free -h 2>/dev/null | awk '/^Mem:/ {print $3 "/" $2 " (avail " $7 ")"}')
+        echo -e "   ▶ Host Resources: RAM ${mem_info:-N/A} | /tmp ${tmp_use:-N/A} | Browsers: ${browser_cnt}"
+    else
+        echo -e "   ▶ Host Resources: /tmp ${tmp_use:-N/A} | Browsers: ${browser_cnt}"
+    fi
 }
 
 check_for_updates() {
@@ -520,13 +529,32 @@ stop_all() {
 
     # Keep cloudflared running so remote SSH/tunnel sessions are not dropped during updates or restarts
 
-    # Nuclear Cleanup for orphaned engine processes
-    pkill -f "uvicorn.*8769" 2>/dev/null
-    pkill -f "uvicorn.*8770" 2>/dev/null
-    pkill -f "uvicorn.*8771" 2>/dev/null
-    pkill -f "uvicorn.*8772" 2>/dev/null
+    # Nuclear Cleanup for orphaned engine processes, detached main.py/advance_precrawl workers, and orphan browsers
+    pkill -TERM -f "uvicorn.*8769" 2>/dev/null
+    pkill -TERM -f "uvicorn.*8770" 2>/dev/null
+    pkill -TERM -f "uvicorn.*8771" 2>/dev/null
+    pkill -TERM -f "uvicorn.*8772" 2>/dev/null
+    pkill -TERM -f "$BASE_DIR/Sheet[1-4].*main\.py" 2>/dev/null
+    pkill -TERM -f "python.*main\.py.*--sheet_id" 2>/dev/null
+    pkill -TERM -f "advance_precrawl\.py" 2>/dev/null
+    sleep 2
+    pkill -KILL -f "uvicorn.*8769" 2>/dev/null
+    pkill -KILL -f "uvicorn.*8770" 2>/dev/null
+    pkill -KILL -f "uvicorn.*8771" 2>/dev/null
+    pkill -KILL -f "uvicorn.*8772" 2>/dev/null
+    pkill -KILL -f "$BASE_DIR/Sheet[1-4].*main\.py" 2>/dev/null
+    pkill -KILL -f "python.*main\.py.*--sheet_id" 2>/dev/null
+    pkill -KILL -f "advance_precrawl\.py" 2>/dev/null
+    pkill -KILL -f "camoucat-bin" 2>/dev/null
+    pkill -KILL -f "chrome-headless-shell" 2>/dev/null
 
     for p in "${PORTS[@]}"; do lsof -ti :$p 2>/dev/null | xargs kill -9 2>/dev/null; done
+
+    # Reap stale /tmp and workspace .tmp browser profiles so tmpfs never fills up
+    find /tmp -maxdepth 1 \( -name 'playwright_chromiumdev_profile-*' -o -name 'playwright-artifacts-*' -o -name 'tmpaddon-*' -o -name 'rust_mozprofile*' \) -mmin +10 -exec rm -rf {} + 2>/dev/null || true
+    if [ -d "$BASE_DIR/.tmp" ]; then
+        find "$BASE_DIR/.tmp" -maxdepth 1 -mindepth 1 -mmin +10 -exec rm -rf {} + 2>/dev/null || true
+    fi
     echo -e "${GREEN}Cleanup complete.${NC}"
 }
 
@@ -721,7 +749,7 @@ export PYTHONUNBUFFERED=1
 export WORKER_IDENTITY="$IDENTITY"
 export FLEET_HOST_ID="$HOST_SHORT_ID"
 export ACTIVE_SHEET_NUM="$f_sheet_num"
-$uvicorn_cmd api:app --host 0.0.0.0 --port $f_port --workers 1 --log-level info >> "$f_path/Logs/api.logs" 2>&1
+exec $uvicorn_cmd api:app --host 0.0.0.0 --port $f_port --workers 1 --log-level info
 EOF
     chmod +x "$runner"
     xattr -d com.apple.quarantine "$runner" 2>/dev/null
@@ -816,8 +844,8 @@ start_service_mode() {
     <key>ProgramArguments</key><array><string>$f_runner</string></array>
     <key>WorkingDirectory</key><string>$f_path</string>
     <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
-    <key>StandardOutPath</key><string>$f_path/Logs/api.logs</string>
-    <key>StandardErrorPath</key><string>$f_path/Logs/api.logs</string>
+    <key>StandardOutPath</key><string>$f_path/Logs/supervisor.out</string>
+    <key>StandardErrorPath</key><string>$f_path/Logs/supervisor.out</string>
 </dict></plist>
 EOF
             chmod 644 "$plist"
@@ -834,8 +862,8 @@ WorkingDirectory=$f_path
 ExecStart=$f_runner
 Restart=always
 RestartSec=5
-StandardOutput=append:$f_path/Logs/api.logs
-StandardError=append:$f_path/Logs/api.logs
+StandardOutput=journal
+StandardError=journal
 [Install]
 WantedBy=multi-user.target
 EOF"
@@ -870,6 +898,35 @@ if [ -n "$1" ]; then
         start)
             start_standard
             exit 0
+            ;;
+        service)
+            start_service_mode
+            exit 0
+            ;;
+        restart)
+            if [[ "$OS" == "Linux" ]] && systemctl list-units --type=service 2>/dev/null | grep -qE "discovery-cf|discovery-sheet"; then
+                start_service_mode
+            elif [[ "$OS" == "Darwin" ]] && launchctl list 2>/dev/null | grep -qE "discovery-cf|discovery-sheet"; then
+                start_service_mode
+            else
+                start_standard
+            fi
+            exit 0
+            ;;
+        health)
+            for i in "${!FOLDERS[@]}"; do
+                local f_name="${FOLDERS[$i]}"
+                local f_port="${PORTS[$i]}"
+                local f_snum="${f_name##*Sheet}"
+                echo -ne "   ▶ ${f_name} (:${f_port}/sheet${f_snum}/health): "
+                curl -sS -m 5 -H "Authorization: Bearer ${SERVICE_AUTH_TOKEN}" "http://127.0.0.1:${f_port}/sheet${f_snum}/health" || echo "UNREACHABLE"
+                echo ""
+            done
+            exit 0
+            ;;
+        update)
+            cd "$BASE_DIR" && git fetch --all --prune && git pull --ff-only
+            exit $?
             ;;
         clear-logs)
             clear_logs
@@ -942,6 +999,11 @@ while true; do
             if [ -f "$BASE_DIR/.venv/bin/playwright" ]; then
                 echo -e "   ▶ Installing Playwright Chromium browser binary..."
                 "$BASE_DIR/.venv/bin/playwright" install chromium >> "$SETUP_LOG" 2>&1 || true
+            fi
+
+            if [ -f "$BASE_DIR/scripts/index_smcp_sqlite.py" ]; then
+                echo -e "   ▶ Verifying SQLite SMCP lookup indexes..."
+                "$BASE_DIR/.venv/bin/python" "$BASE_DIR/scripts/index_smcp_sqlite.py" >> "$SETUP_LOG" 2>&1 || true
             fi
 
             for f in "${FOLDERS[@]}"; do

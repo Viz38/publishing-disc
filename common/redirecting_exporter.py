@@ -80,6 +80,9 @@ def lookup_primary_domain_profile_ids(
     Batch-queries Tracxn v2.2 `/api/2.2/domains/` (25 domains per request) to
     resolve `Primary Domain Profile ID` for each destination host.
     """
+    from common.local_cache import is_tracxn_write_cutoff_window, is_5am_ist_cutoff
+    if is_tracxn_write_cutoff_window() or is_5am_ist_cutoff():
+        return {}
     if tokens is None:
         raw_pool = (
             os.getenv("TRACXN_ACCESS_TOKENS", "")
@@ -307,15 +310,11 @@ def push_redirecting_domains_to_sheet(
                         time.sleep(sleep_sec)
                 existing[insert_row - 1 : insert_row - 1] = p0_rows
 
-            # 2. Append Non-P0 rows at the bottom (offset by len(p0_rows) inserted above)
+            # 2. Append Non-P0 rows at the bottom using table_range="A1:F1" (never stale-cached A{start}:F{end} overwrites!)
             if non_p0_rows:
-                start_row = max(3, len(existing) + 1)
                 for i in range(0, len(non_p0_rows), step):
                     chunk = non_p0_rows[i : i + step]
-                    r_start = start_row + i
-                    r_end = r_start + len(chunk) - 1
-                    rng = f"A{r_start}:F{r_end}"
-                    retry_call(lambda r=rng, c=chunk: ws.update(range_name=r, values=c, value_input_option="USER_ENTERED"))
+                    retry_call(lambda c=chunk: ws.append_rows(c, value_input_option="USER_ENTERED", table_range="A1:F1"))
                     written += len(chunk)
                     if sleep_sec > 0 and (i + step) < len(non_p0_rows):
                         time.sleep(sleep_sec)

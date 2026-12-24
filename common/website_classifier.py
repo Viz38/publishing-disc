@@ -255,11 +255,10 @@ async def classify_website(
                             f"Redirected to external domain {final_root} ({final_url})",
                             final_url,
                         )
-                    if resp.status not in (405, 501):
-                        if resp.status >= 400 and resp.status not in (401, 403, 429):
-                            last_err = f"HTTP {resp.status}"
-                            continue
+                    if resp.status < 400 or resp.status in (401, 403, 429):
                         return CLASSIFICATION_WORKING, f"HTTP {resp.status}", final_url
+                    # Servers often reject HEAD with 400/404/405/500/501 while serving 200 on GET: fall through to GET
+                    last_err = f"HEAD HTTP {resp.status}"
             except Exception as head_err:
                 last_err = str(head_err)
 

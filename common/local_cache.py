@@ -48,10 +48,12 @@ def is_tc_gen_cutoff_window(current_dt: Optional[datetime.datetime] = None, now_
 
 def is_pre_cutoff_window(current_dt: Optional[datetime.datetime] = None, now_dt: Optional[datetime.datetime] = None) -> bool:
     """
-    Returns True if current time in IST (UTC+5:30) is >= 23:00:00 (11:00 PM IST).
+    Returns True if current time in IST (UTC+5:30) is >= 23:00:00 (11:00 PM IST) or inside 00:00-00:04:59 cutoff.
     At 11:00 PM IST all scraping halts so in-flight rows can finish predictions before 11:30 PM.
     """
     dt = _to_ist(current_dt, now_dt)
+    if dt.hour == 0 and dt.minute < 5:
+        return True
     return dt.hour == 23
 
 
@@ -144,7 +146,7 @@ class LocalSheetCache:
     and supports granular step-level retry.
     """
     CSV_FIELDS = [
-        "domain", "enginePickedTime", "engineClearedTime", "engineClearedStatus", "engineTimeTaken",
+        "domain", "domain_profile_id", "enginePickedTime", "engineClearedTime", "engineClearedStatus", "engineTimeTaken",
         "tc_job_id", "tc_job_gen_time", "tc_completed_time", "tc_status", "tc_final_url",
         "tc_s3_html", "tc_s3_markdown", "tc_http_status", "tc_signals", "tc_url",
         "tc_error_code", "tc_error_reason", "scraping_type", "scrappingBeautySoup", "tc_raw_html",
@@ -890,8 +892,8 @@ class ExecutionTracker:
         if run_date_ist != today_cycle_ist:
             return False, None
 
-        # 3. 11:30 PM IST blackout window: Do not resume while daily sheet refresh occurs
-        if is_5am_ist_cutoff(current_dt):
+        # 3. 11:00 PM - 12:05 AM IST wind-down & blackout window: Do not auto-resume during nightly shutdown
+        if is_pre_cutoff_window(current_dt) or is_5am_ist_cutoff(current_dt):
             return False, None
 
         # 4. Max auto-retries cap to prevent tight crash loops

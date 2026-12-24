@@ -91,9 +91,8 @@ async def check_peer_sheet_active(
                     if status not in ("running", "active") or not active:
                         return False
 
-                    # Sheet has finished all its Phase 2 NIM summarizations
-                    if tc_success > 0 and nim_count >= tc_success:
-                        return False
+                    # Sheet is only done with Phase 2 NIM if ALL domains in the sheet are summarized
+                    # (Never compare nim_count >= tc_success, because Stage 1 leads Stage 2 and would falsely declare a running sheet DONE!)
                     if total > 0 and nim_count >= total:
                         return False
 
@@ -170,12 +169,19 @@ class FleetNIMRebalancer:
 
         if sorted(active_list) != sorted(self.current_active_sheets):
             old_sheets = list(self.current_active_sheets)
-            self.current_active_sheets = sorted(active_list)
             new_keys = compute_dynamic_shard(
                 self.current_sheet_num,
-                self.current_active_sheets,
+                sorted(active_list),
                 self.all_keys
             )
+            # Safety invariant: NEVER wipe an active sheet's NIM key pool to 0 keys!
+            if not is_cur_done and not new_keys:
+                logger.warning(
+                    f"⚠️ [Fleet NIM Rebalancer] Refusing to rebalance active Sheet {self.current_sheet_num} to 0 keys "
+                    f"(active_list={active_list}). Retaining existing keys."
+                )
+                return False
+            self.current_active_sheets = sorted(active_list)
             logger.info(
                 f"🔄 [Fleet NIM Rebalancer] Active fleet sheets changed: {old_sheets} -> {self.current_active_sheets}. "
                 f"Sheet {self.current_sheet_num} rebalanced to {len(new_keys)} keys."

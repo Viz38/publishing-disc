@@ -87,7 +87,7 @@ def strip_tc_header_nav(text: str) -> str:
                 re.match(r'^[\*\-\+]\s*\[[^\[\]\n]{0,120}\]', line_s)
                 or re.match(r'^\[[^\[\]\n]{0,120}\]\([^()\n]{0,300}\)$', line_s)
             )
-            is_nav_keyword = any(k in line_s.lower() for k in [
+            is_nav_keyword = len(line_s) < 40 and any(k in line_s.lower() for k in [
                 'skip to content', 'toggle navigation', 'menu', 'sign in', 'log in', 'cart', 'my account'
             ])
             if (is_nav_bullet and len(line_s) < 80) or is_nav_keyword:

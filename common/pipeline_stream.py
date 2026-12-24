@@ -7,7 +7,13 @@ import aiohttp
 
 import zlib
 from .key_manager import TracxnKeyManager, NIMKeyManager
-from .local_cache import is_pre_cutoff_window, is_5am_ist_cutoff, get_ist_timestamp
+from .local_cache import (
+    is_pre_cutoff_window,
+    is_nim_drain_cutoff_window,
+    is_tracxn_write_cutoff_window,
+    is_5am_ist_cutoff,
+    get_ist_timestamp,
+)
 from .system_health import SystemHealthMonitor, trim_memory
 
 logger = logging.getLogger(__name__)
@@ -163,6 +169,9 @@ class PipelineCoordinator:
 
             self._active_workers += 1
             try:
+                if is_pre_cutoff_window() or is_5am_ist_cutoff():
+                    logger.info(f"⏰ [23:00 IST Scraping Cutoff] Skipping scrape for {item.get('domain')}.")
+                    continue
                 await self.health_monitor.wait_for_resources()
                 processed_item = await self.process_scrape(item)
                 raw_c = processed_item.get("raw_content", "")
@@ -201,6 +210,9 @@ class PipelineCoordinator:
 
             self._active_workers += 1
             try:
+                if is_nim_drain_cutoff_window() or is_5am_ist_cutoff():
+                    logger.info(f"⏰ [23:30 IST Prediction Cutoff] Skipping NIM summary for {item.get('domain')}.")
+                    continue
                 # Keep item['raw_content'] compressed in-flight (90% RAM reduction across Gemini & Write queues).
                 # execute_nim_with_10_retries decompresses into a local variable only for the NIM prompt.
                 processed_item = await self.process_nim_summary(item)
@@ -233,6 +245,9 @@ class PipelineCoordinator:
 
             self._active_workers += 1
             try:
+                if is_nim_drain_cutoff_window() or is_5am_ist_cutoff():
+                    logger.info(f"⏰ [23:30 IST Prediction Cutoff] Skipping Gemini prediction for {item.get('domain')}.")
+                    continue
                 processed_item = await self.process_gemini_predictions(item)
                 await self.write_api_queue.put(processed_item)
             except Exception as e:
@@ -257,7 +272,11 @@ class PipelineCoordinator:
             if item is not None:
                 self._active_workers += 1
                 try:
-                    processed_item = await self.process_write_api(item)
+                    if is_tracxn_write_cutoff_window() or is_5am_ist_cutoff():
+                        logger.info(f"⏰ [23:45 IST Tracxn Cutoff] Skipping outbound Tracxn write for {item.get('domain')}.")
+                        processed_item = item
+                    else:
+                        processed_item = await self.process_write_api(item)
                     batch_buffer.append(processed_item)
                     async with self._state_lock:
                         self.completed_count += 1

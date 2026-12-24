@@ -336,9 +336,7 @@ class DynamicDomainFetcher:
                 break
 
             if code != 200:
-                logger.warning(f"[{source_label}][{filter_name}] Base query returned status {code}. Pivoting to temporal slicing.")
-                pivots_count += 1
-                root_stagnant = True
+                logger.warning(f"[{source_label}][{filter_name}] Base query returned status {code}; aborting payload without 64-window API hammering.")
                 break
 
             total_root_coverage = data.get("total_count", 0)
@@ -370,7 +368,7 @@ class DynamicDomainFetcher:
                 root_stagnant = True
                 break
 
-            from_offset += len(items)
+            from_offset += page_size
             if from_offset >= total_root_coverage:
                 break
 

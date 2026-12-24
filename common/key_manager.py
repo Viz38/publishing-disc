@@ -463,10 +463,10 @@ class TracxnKeyManager:
 
             with self._lock:
                 new_tokens = [t for t in raw_tokens if t]
-                # If fresh tokens were provided, clear invalid/penalty state
+                # Never resurrect tokens previously marked permanently invalid (401/403) in this session;
+                # only clear temporary cooldown penalties on still-valid tokens.
                 for t in new_tokens:
-                    self.invalid_tokens.discard(t)
-                    if t in self._penalties and self._penalties[t] > time.time() + 60.0:
+                    if t not in self.invalid_tokens and t in self._penalties and self._penalties[t] > time.time() + 60.0:
                         del self._penalties[t]
 
                 self.tokens = [t for t in new_tokens if t and t not in self.invalid_tokens]
@@ -757,10 +757,7 @@ class NIMKeyManager:
             cond = self._async_conditions.get(loop_id) or self._async_condition
             if cond is not None:
                 async with cond:
-                    if wake_all:
-                        cond.notify_all()
-                    else:
-                        cond.notify(1)
+                    cond.notify_all()
         finally:
             self._notify_pending.discard(loop_id)
 

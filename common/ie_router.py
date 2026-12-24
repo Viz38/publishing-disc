@@ -447,11 +447,12 @@ async def should_pause_ie_monitor_for_midnight_reset(
     roster_sheet_id: str = IE_ROSTER_SHEET_ID,
 ) -> bool:
     """
-    Pause IE clear-time/dispatch automation during 23:58-23:59 IST and 00:00-00:59 IST
-    until IE - Assignment History logs yesterday's rollover row.
+    Pause IE clear-time/dispatch automation during 23:45-23:59 IST and 00:00-00:59 IST
+    (matching the 23:45 IST Tracxn API cutoff) until IE - Assignment History logs
+    yesterday's rollover row.
     """
     now_ist = now_dt.astimezone(IST) if now_dt is not None else datetime.datetime.now(IST)
-    if now_ist.hour == 23 and now_ist.minute >= 58:
+    if now_ist.hour == 23 and now_ist.minute >= 45:
         return True
     if now_ist.hour != 0:
         return False
@@ -874,6 +875,12 @@ async def dispatch_manual_curation_batches(
             await append_rows_anchored(
                 ws, rows_to_append, table_range="A1:AK2", value_input_option="USER_ENTERED"
             )
+            # Immediately keep cycle_ctx & local row cache updated so Sheets 2-4 respect the 20-domain cap!
+            updated_rows = list(existing_rows) + list(rows_to_append)
+            ws_rows_by_sid[sid] = updated_rows
+            existing_domains_by_sid.setdefault(sid, set()).update(dom_map.keys())
+            if cycle_ctx is not None:
+                cycle_ctx.rows_by_key[(sid, IE_CONSOLE_TAB_NAME)] = updated_rows
             try:
                 reqs = build_ie_added_fill_requests(getattr(ws, "id", 0) or 0, existing_before, existing_before + len(rows_to_append))
                 if reqs and sid in sh_cache:
@@ -1019,15 +1026,25 @@ async def _sync_rejected_ie_rows_to_main_sheet(
     rejected_meta: Dict[str, Dict[str, str]] = {}
     for item in rejected_items or []:
         if isinstance(item, (list, tuple)):
-            dom = _clean(item[IE_IDX_DOMAIN] if len(item) > IE_IDX_DOMAIN else "").lower()
-            dp_id = _clean(item[IE_IDX_PROFILE_ID] if len(item) > IE_IDX_PROFILE_ID else "")
-            comment = _clean(item[IE_IDX_FUNNEL_COMMENTS] if len(item) > IE_IDX_FUNNEL_COMMENTS else "")
+            dom = _ie_col(item, IE_IDX_DOMAIN, 1).lower()
+            dp_id = _ie_col(item, IE_IDX_PROFILE_ID, 2)
+            comment = _ie_col(item, IE_IDX_FUNNEL_COMMENTS, 23)
+            src_fid_ie = _clean(item[2] if len(item) > 2 else "")
+            fg_id_ie = _clean(item[4] if len(item) > 4 else "")
+            f_id_ie = _clean(item[6] if len(item) > 6 else "")
         else:
             dom = _clean(item).lower()
             dp_id = ""
             comment = ""
+            src_fid_ie = fg_id_ie = f_id_ie = ""
         if dom:
-            rejected_meta[dom] = {"dp_id": dp_id, "comment": comment}
+            rejected_meta[dom] = {
+                "dp_id": dp_id,
+                "comment": comment,
+                "src_fid": src_fid_ie,
+                "fg_id": fg_id_ie,
+                "f_id": f_id_ie,
+            }
 
     if not rejected_meta:
         return 0
@@ -1035,8 +1052,10 @@ async def _sync_rejected_ie_rows_to_main_sheet(
     write_apis_enabled = os.getenv("ENABLE_TRACXN_WRITE_APIS", "false").lower() == "true"
     st_col = _col_letter(OP_IDX_MANUAL_STATUS)
     pub_col = _col_letter(OP_IDX_PUBLISHED_STATUS)
+    err_col = _col_letter(COL_ERROR_REASON)
     cnt = 0
-    snooze_targets: List[Tuple[str, str, str]] = []
+    snooze_targets: List[Tuple[str, str, str, str, str, str]] = []
+    matched_in_main: set = set()
 
     for t_sid in _get_target_main_sheet_ids(main_sheet_id):
         try:
@@ -1048,19 +1067,36 @@ async def _sync_rejected_ie_rows_to_main_sheet(
                 dk = _clean(mr[OP_IDX_DOMAIN] if len(mr) > OP_IDX_DOMAIN else "").lower()
                 if not dk or dk not in rejected_meta:
                     continue
+                matched_in_main.add(dk)
                 meta = rejected_meta[dk]
                 prof_id = _clean(mr[OP_IDX_PROFILE_ID] if len(mr) > OP_IDX_PROFILE_ID else "") or meta["dp_id"]
                 comment_text = meta["comment"] or "Rejected by Manager (90-day snooze)"
+                src_fid = _clean(mr[2] if len(mr) > 2 else "") or meta["src_fid"]
+                fg_id = _clean(mr[4] if len(mr) > 4 else "") or meta["fg_id"]
+                f_id = _clean(mr[6] if len(mr) > 6 else "") or meta["f_id"]
                 if prof_id:
-                    snooze_targets.append((dk, prof_id, comment_text))
+                    snooze_targets.append((dk, prof_id, comment_text, src_fid, fg_id, f_id))
                 updates.append({"range": f"{st_col}{r_i}", "values": [["Rejected"]]})
                 updates.append({"range": f"{pub_col}{r_i}", "values": [["Rejected"]]})
+                updates.append({"range": f"{err_col}{r_i}", "values": [[comment_text]]})
                 updates.append({"range": f"{_col_letter(COL_ENGINE_CLEARED_TIME)}{r_i}", "values": [[now_ist]]})
                 cnt += 1
             if updates:
                 await ws_main.batch_update(updates, value_input_option="USER_ENTERED")
         except Exception as err:
             logging.warning(f"IE Reject Sync error ({t_sid}): {err}")
+
+    # Also snooze domains cleared from Main Sheet at midnight when dp_id is present on the Manager row
+    for dk, meta in rejected_meta.items():
+        if dk not in matched_in_main and meta.get("dp_id"):
+            snooze_targets.append((
+                dk,
+                meta["dp_id"],
+                meta.get("comment") or "Rejected by Manager (90-day snooze)",
+                meta.get("src_fid", ""),
+                meta.get("fg_id", ""),
+                meta.get("f_id", ""),
+            ))
 
     if write_apis_enabled and snooze_targets:
         import aiohttp
@@ -1074,10 +1110,11 @@ async def _sync_rejected_ie_rows_to_main_sheet(
             tok = await TRACXN_KEY_MANAGER.acquire()
 
         async with aiohttp.ClientSession() as http_sess:
-            for dk, prof_id, comment_text in snooze_targets:
+            for dk, prof_id, comment_text, src_fid, fg_id, f_id in snooze_targets:
+                eff_fid = src_fid if (src_fid and src_fid != "-") else cf_fid
                 try:
                     await WriteAPI_Domain_Funnel_async(
-                        prof_id, cf_fid, None, None, cf_fid, "SNOOZED", comment_text, tok, session=http_sess, snooze_days="90"
+                        prof_id, eff_fid, fg_id or None, f_id or None, eff_fid, "SNOOZED", comment_text, tok, session=http_sess, snooze_days="90"
                     )
                 except Exception as snz_err:
                     logging.warning(f"IE Reject Snooze error for {dk} ({prof_id}): {snz_err}")
@@ -1209,10 +1246,12 @@ async def sync_ie_clear_times(
         )
         for idx, sid, _ws, r_num, row, cur_done, cdp_done in pending_done_items:
             dkey = _ie_col(row, IE_IDX_DOMAIN, 1).lower()
-            cur_ok, comp_ok = validation_out.get(dkey, (True, True))
+            # Default to (False, False) when domain wasn't synced or publish failed so Clear Time is never stamped prematurely!
+            cur_ok, comp_ok = validation_out.get(dkey, (False, False))
             if (cur_done and not cur_ok) or (cdp_done and not comp_ok):
-                updates_by_sid.setdefault(sid, []).append({"range": f"{st_col}{r_num}", "values": [[STATUS_PENDING]]})
-                _mark_virtual_row(sid, r_num, IE_IDX_MANUAL_STATUS, STATUS_PENDING)
+                if dkey in validation_out:
+                    updates_by_sid.setdefault(sid, []).append({"range": f"{st_col}{r_num}", "values": [[STATUS_PENDING]]})
+                    _mark_virtual_row(sid, r_num, IE_IDX_MANUAL_STATUS, STATUS_PENDING)
                 continue
             updates_by_sid.setdefault(sid, []).append({"range": f"{clr_col}{r_num}", "values": [[now_ist]]})
             _mark_virtual_row(sid, r_num, IE_IDX_CLEAR_TIME, now_ist)
@@ -1289,12 +1328,13 @@ async def sync_completed_ie_rows_to_main_sheet(
         return 0
 
     agc = await _ensure_agc(agc)
-    ie_by_dom: Dict[str, List[Any]] = {}
+    # Aggregate multiple IE rows per domain so concurrent Curation + CDP IE finishes NEVER overwrite each other!
+    ie_rows_by_dom: Dict[str, List[List[Any]]] = {}
     for ir in completed_rows:
         dom = _ie_col(ir, IE_IDX_DOMAIN, 1).lower()
         if dom:
-            ie_by_dom[dom] = list(ir)
-    if not ie_by_dom:
+            ie_rows_by_dom.setdefault(dom, []).append(list(ir))
+    if not ie_rows_by_dom:
         return 0
 
     from common.cpt_extractor import compute_cdp_needs_manual, execute_cpt_write_api, format_ie_address_and_phone
@@ -1321,73 +1361,94 @@ async def sync_completed_ie_rows_to_main_sheet(
             for r_idx, raw_m_row in enumerate(main_rows[2:], start=3):
                 m_row = (list(raw_m_row) + [""] * OP_SCHEMA_COL_COUNT)[:OP_SCHEMA_COL_COUNT]
                 dom = _clean(m_row[OP_IDX_DOMAIN]).lower()
-                if not dom or dom not in ie_by_dom:
+                if not dom or dom not in ie_rows_by_dom:
                     continue
                 if _clean(m_row[OP_IDX_PUBLISHED_STATUS]).lower() == "rejected":
                     continue
 
-                ie_row = ie_by_dom[dom]
-                col_cur = _ie_col(ie_row, IE_IDX_CURATION_REQ, 20).lower()
-                col_cdp = _ie_col(ie_row, IE_IDX_CDP_REQ, 21).lower()
-                w_done = (_ie_col(ie_row, IE_IDX_MANUAL_STATUS, 22).lower() == "done")
-                cur_done = (col_cur == "done") or (w_done and col_cur != "not required")
-                comp_done = (col_cdp == "done") or (w_done and col_cdp != "not required")
+                ie_rows_for_dom = ie_rows_by_dom[dom]
+                cur_done = False
+                comp_done = False
+                for ie_row in ie_rows_for_dom:
+                    col_cur = _ie_col(ie_row, IE_IDX_CURATION_REQ, 20).lower()
+                    col_cdp = _ie_col(ie_row, IE_IDX_CDP_REQ, 21).lower()
+                    w_done = (_ie_col(ie_row, IE_IDX_MANUAL_STATUS, 22).lower() == "done")
+                    row_cur_done = (col_cur == "done") or (w_done and col_cur != "not required")
+                    row_comp_done = (col_cdp == "done") or (w_done and col_cdp != "not required")
+                    cur_done = cur_done or row_cur_done
+                    comp_done = comp_done or row_comp_done
 
-                def _ie_v(i37: int, i24: int) -> str:
-                    rv = _ie_col(ie_row, i37, i24)
-                    return "" if rv.lower() in ("manual - pending", "do not update") else rv
+                    def _ie_v(i37: int, i24: int, _r=ie_row) -> str:
+                        rv = _ie_col(_r, i37, i24)
+                        return "" if rv.lower() in ("manual - pending", "do not update") else rv
 
-                if cur_done:
-                    sd_v = _ie_v(IE_IDX_SD, 6)
-                    ld_v = _ie_v(IE_IDX_LD, 7)
-                    if_name = _ie_v(IE_IDX_INDUSTRY_NAME, 8)
-                    if_id = _ie_v(IE_IDX_INDUSTRY_ID, 9)
-                    feed_name = _ie_v(IE_IDX_FEED_NAME, 10)
-                    feed_id = _ie_v(IE_IDX_FEED_ID, 11)
-                    if sd_v or ld_v:
-                        m_row[OP_IDX_SD] = sd_v or m_row[OP_IDX_SD]
-                        m_row[OP_IDX_LD] = ld_v or m_row[OP_IDX_LD]
-                        updates.append({"range": f"{_col_letter(OP_IDX_SD)}{r_idx}:{_col_letter(OP_IDX_LD)}{r_idx}", "values": [[m_row[OP_IDX_SD], m_row[OP_IDX_LD]]]})
-                    if if_name or if_id:
-                        m_row[OP_IDX_IF_NAME] = if_name or m_row[OP_IDX_IF_NAME]
-                        m_row[OP_IDX_IF_ID] = if_id or m_row[OP_IDX_IF_ID]
-                        updates.append({"range": f"{_col_letter(OP_IDX_IF_NAME)}{r_idx}:{_col_letter(OP_IDX_IF_ID)}{r_idx}", "values": [[m_row[OP_IDX_IF_NAME], m_row[OP_IDX_IF_ID]]]})
-                    if feed_name or feed_id:
-                        m_row[OP_IDX_FEED_NAME] = feed_name or m_row[OP_IDX_FEED_NAME]
-                        m_row[OP_IDX_FEED_ID] = feed_id or m_row[OP_IDX_FEED_ID]
-                        updates.append({"range": f"{_col_letter(OP_IDX_FEED_NAME)}{r_idx}:{_col_letter(OP_IDX_FEED_ID)}{r_idx}", "values": [[m_row[OP_IDX_FEED_NAME], m_row[OP_IDX_FEED_ID]]]})
-                    if _clean(m_row[OP_IDX_SD]) and _clean(m_row[OP_IDX_LD]) and _clean(m_row[OP_IDX_IF_ID]) and _clean(m_row[OP_IDX_FEED_ID]):
-                        if not _clean(m_row[OP_IDX_FEED_VERIFICATION]) or _clean(m_row[OP_IDX_FEED_VERIFICATION]).lower().startswith("no"):
-                            m_row[OP_IDX_FEED_VERIFICATION] = "Yes (Manual)"
-                            updates.append({"range": f"{_col_letter(OP_IDX_FEED_VERIFICATION)}{r_idx}", "values": [["Yes (Manual)"]]})
+                    if row_cur_done:
+                        sd_v = _ie_v(IE_IDX_SD, 6)
+                        ld_v = _ie_v(IE_IDX_LD, 7)
+                        if_name = _ie_v(IE_IDX_INDUSTRY_NAME, 8)
+                        if_id = _ie_v(IE_IDX_INDUSTRY_ID, 9)
+                        feed_name = _ie_v(IE_IDX_FEED_NAME, 10)
+                        feed_id = _ie_v(IE_IDX_FEED_ID, 11)
+                        if sd_v or ld_v:
+                            m_row[OP_IDX_SD] = sd_v or m_row[OP_IDX_SD]
+                            m_row[OP_IDX_LD] = ld_v or m_row[OP_IDX_LD]
+                            updates.append({"range": f"{_col_letter(OP_IDX_SD)}{r_idx}:{_col_letter(OP_IDX_LD)}{r_idx}", "values": [[m_row[OP_IDX_SD], m_row[OP_IDX_LD]]]})
+                        if if_name or if_id:
+                            m_row[OP_IDX_IF_NAME] = if_name or m_row[OP_IDX_IF_NAME]
+                            m_row[OP_IDX_IF_ID] = if_id or m_row[OP_IDX_IF_ID]
+                            updates.append({"range": f"{_col_letter(OP_IDX_IF_NAME)}{r_idx}:{_col_letter(OP_IDX_IF_ID)}{r_idx}", "values": [[m_row[OP_IDX_IF_NAME], m_row[OP_IDX_IF_ID]]]})
+                        if feed_name or feed_id:
+                            m_row[OP_IDX_FEED_NAME] = feed_name or m_row[OP_IDX_FEED_NAME]
+                            m_row[OP_IDX_FEED_ID] = feed_id or m_row[OP_IDX_FEED_ID]
+                            updates.append({"range": f"{_col_letter(OP_IDX_FEED_NAME)}{r_idx}:{_col_letter(OP_IDX_FEED_ID)}{r_idx}", "values": [[m_row[OP_IDX_FEED_NAME], m_row[OP_IDX_FEED_ID]]]})
+                            # Resolve Publish Funnel Name & ID from FeedNameFunnelMap after manual Curation
+                            if not _clean(m_row[OP_IDX_PUB_FUNNEL_ID]):
+                                try:
+                                    from common import pipeline_engine as _pe_ie
+                                    _fmap_ie = getattr(_pe_ie, "config_feed_name_funnel_map", None) or ((getattr(_pe_ie, "_RUN_CACHE", {}) or {}).get("feed_mappings") or {}).get("FeedNameFunnelMap") or {}
+                                    _fn_k = _clean(m_row[OP_IDX_FEED_NAME])
+                                    _frow_ie = _fmap_ie.get(_fn_k) or _fmap_ie.get(_fn_k.lower())
+                                    if isinstance(_frow_ie, (list, tuple)) and len(_frow_ie) > 6:
+                                        _pf_nm = _clean(_frow_ie[5])
+                                        _pf_id = _clean(_frow_ie[6])
+                                        if _pf_nm or _pf_id:
+                                            m_row[OP_IDX_PUB_FUNNEL_NAME] = _pf_nm or m_row[OP_IDX_PUB_FUNNEL_NAME]
+                                            m_row[OP_IDX_PUB_FUNNEL_ID] = _pf_id or m_row[OP_IDX_PUB_FUNNEL_ID]
+                                            updates.append({"range": f"{_col_letter(OP_IDX_PUB_FUNNEL_NAME)}{r_idx}:{_col_letter(OP_IDX_PUB_FUNNEL_ID)}{r_idx}", "values": [[m_row[OP_IDX_PUB_FUNNEL_NAME], m_row[OP_IDX_PUB_FUNNEL_ID]]]})
+                                except Exception:
+                                    pass
+                        if _clean(m_row[OP_IDX_SD]) and _clean(m_row[OP_IDX_LD]) and _clean(m_row[OP_IDX_IF_ID]) and _clean(m_row[OP_IDX_FEED_ID]):
+                            if not _clean(m_row[OP_IDX_FEED_VERIFICATION]) or _clean(m_row[OP_IDX_FEED_VERIFICATION]).lower().startswith("no"):
+                                m_row[OP_IDX_FEED_VERIFICATION] = "Yes (Manual)"
+                                updates.append({"range": f"{_col_letter(OP_IDX_FEED_VERIFICATION)}{r_idx}", "values": [["Yes (Manual)"]]})
 
-                if comp_done:
-                    cdp_pairs = [
-                        (OP_IDX_COMPANY_NAME, IE_IDX_COMPANY_NAME, 12),
-                        (OP_IDX_FY, IE_IDX_FY, 13),
-                        (OP_IDX_LOGO, IE_IDX_LOGO, 14),
-                        (OP_IDX_ADDRESS, IE_IDX_ADDRESS, 15),
-                        (OP_IDX_LINKEDIN, IE_IDX_LINKEDIN, 16),
-                        (OP_IDX_SOCIAL_MEDIA, IE_IDX_SOCIAL_MEDIA, 17),
-                        (OP_IDX_EMAIL, IE_IDX_EMAIL, 18),
-                        (OP_IDX_PHONE, IE_IDX_PHONE, 19),
-                    ]
-                    for m_i, i37, i24 in cdp_pairs:
-                        v = _ie_v(i37, i24)
-                        if v:
-                            m_row[m_i] = v
-                    if _clean(m_row[OP_IDX_ADDRESS]) or _clean(m_row[OP_IDX_PHONE]):
-                        fmt_addr, fmt_phone = await format_ie_address_and_phone(
-                            http_sess, domain=dom, address=_clean(m_row[OP_IDX_ADDRESS]), phone=_clean(m_row[OP_IDX_PHONE])
-                        )
-                        if fmt_addr:
-                            m_row[OP_IDX_ADDRESS] = fmt_addr
-                        if _clean(m_row[OP_IDX_PHONE]):
-                            m_row[OP_IDX_PHONE] = fmt_phone
-                    updates.append({
-                        "range": f"{_col_letter(OP_IDX_COMPANY_NAME)}{r_idx}:{_col_letter(OP_IDX_PHONE)}{r_idx}",
-                        "values": [m_row[OP_IDX_COMPANY_NAME:OP_IDX_PHONE + 1]],
-                    })
+                    if row_comp_done:
+                        cdp_pairs = [
+                            (OP_IDX_COMPANY_NAME, IE_IDX_COMPANY_NAME, 12),
+                            (OP_IDX_FY, IE_IDX_FY, 13),
+                            (OP_IDX_LOGO, IE_IDX_LOGO, 14),
+                            (OP_IDX_ADDRESS, IE_IDX_ADDRESS, 15),
+                            (OP_IDX_LINKEDIN, IE_IDX_LINKEDIN, 16),
+                            (OP_IDX_SOCIAL_MEDIA, IE_IDX_SOCIAL_MEDIA, 17),
+                            (OP_IDX_EMAIL, IE_IDX_EMAIL, 18),
+                            (OP_IDX_PHONE, IE_IDX_PHONE, 19),
+                        ]
+                        for m_i, i37, i24 in cdp_pairs:
+                            v = _ie_v(i37, i24)
+                            if v:
+                                m_row[m_i] = v
+                        if _clean(m_row[OP_IDX_ADDRESS]) or _clean(m_row[OP_IDX_PHONE]):
+                            fmt_addr, fmt_phone = await format_ie_address_and_phone(
+                                http_sess, domain=dom, address=_clean(m_row[OP_IDX_ADDRESS]), phone=_clean(m_row[OP_IDX_PHONE])
+                            )
+                            if fmt_addr:
+                                m_row[OP_IDX_ADDRESS] = fmt_addr
+                            if _clean(m_row[OP_IDX_PHONE]):
+                                m_row[OP_IDX_PHONE] = fmt_phone
+                        updates.append({
+                            "range": f"{_col_letter(OP_IDX_COMPANY_NAME)}{r_idx}:{_col_letter(OP_IDX_PHONE)}{r_idx}",
+                            "values": [m_row[OP_IDX_COMPANY_NAME:OP_IDX_PHONE + 1]],
+                        })
 
                 merged_cdp = {
                     "company_name": m_row[OP_IDX_COMPANY_NAME],
@@ -1492,11 +1553,13 @@ async def sync_completed_ie_rows_to_main_sheet(
                         logging.warning(f"IE Sync: partial CDP write error for {dom}: {cpt_err}")
 
                 if validation_out is not None:
-                    validation_out[dom] = (cur_complete, cdp_complete)
+                    pub_ok = (cpt_write_verified or not write_apis_enabled) if (cur_complete and cdp_complete) else True
+                    validation_out[dom] = (cur_complete and pub_ok, cdp_complete and pub_ok)
 
                 if cur_complete and cdp_complete and (cpt_write_verified or not write_apis_enabled):
                     updates.append({"range": f"{_col_letter(OP_IDX_PUBLISHED_STATUS)}{r_idx}", "values": [["Published"]]})
                     updates.append({"range": f"{_col_letter(OP_IDX_MANUAL_WORK)}{r_idx}", "values": [["Done"]]})
+                    updates.append({"range": f"{_col_letter(COL_ENGINE_CLEARED_TIME)}{r_idx}", "values": [[get_ist_now_str()]]})
                     pub_row_nums_by_dom[dom] = r_idx
                     newly_published_records.append({
                         "domain": _clean(m_row[OP_IDX_DOMAIN]),
@@ -1783,7 +1846,7 @@ async def cleanup_unexhausted_feed_rejections_from_ie_sheets(
 
         if tot_rows != entry["assigned_count"] or done_rows != entry["completed_count"]:
             rnum = entry["row_number"]
-            roster_updates.append({"range": f"L{rnum}:M{rnum}", "values": [[tot_rows, done_rows]]})
+            roster_updates.append({"range": f"S{rnum}:T{rnum}", "values": [[tot_rows, done_rows]]})
 
     if roster_updates:
         await ws_roster.batch_update(roster_updates, value_input_option="USER_ENTERED")

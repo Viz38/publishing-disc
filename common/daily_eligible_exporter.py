@@ -353,10 +353,11 @@ def fetch_peer_sheet_records(
     auth_token: Optional[str] = None,
 ) -> List[List[str]]:
     import requests
-    from common.fleet_orchestrator import get_node_url
+    from common.fleet_orchestrator import get_node_url, get_auth_headers
 
-    token = auth_token or os.getenv("SERVICE_AUTH_TOKEN", "")
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    headers = get_auth_headers()
+    if auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
     url = f"{get_node_url(sheet_num).rstrip('/')}/fleet/eligible-domains"
     if snapshot_date:
         url = f"{url}?date={snapshot_date}"
@@ -610,10 +611,11 @@ def fetch_peer_sheet_gemini_ran_count(
     auth_token: Optional[str] = None,
 ) -> int:
     import requests
-    from common.fleet_orchestrator import get_node_url
+    from common.fleet_orchestrator import get_node_url, get_auth_headers
 
-    token = auth_token or os.getenv("SERVICE_AUTH_TOKEN", "")
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    headers = get_auth_headers()
+    if auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
     url = f"{get_node_url(sheet_num).rstrip('/')}/fleet/eligible-domains"
     if snapshot_date:
         url = f"{url}?date={snapshot_date}"
@@ -794,8 +796,11 @@ def trigger_next_relay_node(
         logger.info(f"🏁 No target URL for node {next_sheet_num}. End of relay chain.")
         return True
 
-    token = auth_token or os.getenv("SERVICE_AUTH_TOKEN", "")
-    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    from common.fleet_orchestrator import get_auth_headers
+    headers = get_auth_headers()
+    if auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
+    headers["Content-Type"] = "application/json"
     payload = {
         "sheet_num": next_sheet_num,
         "snapshot_date": snapshot_date,

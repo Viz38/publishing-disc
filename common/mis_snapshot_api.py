@@ -172,9 +172,6 @@ def _normalize_record(
 
     crawl_st = _s(row, COL_CRAWLING_STATUS).upper()
     tc_raw = _s(row, COL_TC_STATUS)
-    tc_lines = [ln.strip().upper() for ln in tc_raw.splitlines() if ln.strip()]
-    scrap_st = tc_lines[0] if tc_lines else ""
-    tc_pages_ok = sum(1 for ln in tc_lines if "SUCCESS" in ln)
     tc_sig = _s(row, COL_TC_SIGNALS).upper()
     err_code = _s(row, COL_ERROR_CODE)
     err_reason = _s(row, COL_ERROR_REASON)
@@ -201,11 +198,68 @@ def _normalize_record(
     manual_work = _s(row, COL_MANUAL_WORK)
     curation_sheet = _s(row, COL_CURATION_SHEET)
     cdp_sheet = _s(row, COL_CDP_SHEET)
+
+    # Hydrate missing/stale sheet cells from local cache_rec so MIS & archive accurately reflect un-flushed state
     if isinstance(cache_rec, dict):
+        def _cg(k: str) -> str:
+            return str(cache_rec.get(k) or "").strip()
+        if not crawl_st:
+            crawl_st = _cg("engineClearedStatus").upper()
+        if not tc_raw:
+            tc_raw = _cg("tc_status")
+        if not tc_sig:
+            tc_sig = _cg("tc_signals").upper()
+        if not err_code:
+            err_code = _cg("tc_error_code")
+        if not err_reason:
+            err_reason = _cg("tc_error_reason")
+        c_sd = _cg("sr_sd") or _cg("output_data_summery")
+        if (not sd or sd.upper() in ("NO_DATA", "NO_CONTENT")) and c_sd and c_sd.upper() not in ("NO_DATA", "NO_CONTENT"):
+            sd = c_sd
+        if not if_num:
+            if_num = _cg("output_data_if").upper()
+        if not if_name:
+            if_name = _cg("output_data_if_name")
+        if not feed_num:
+            feed_num = _cg("output_data_feed")
+        if not feed_name:
+            feed_name = _cg("final_feed_name")
+        if not feed_verif:
+            feed_verif = _cg("feed_verification").lower()
+        if not cf_st:
+            cf_st = _cg("cf_if_status").upper()
+        if not pf_st:
+            pf_st = _cg("if_pf_status").upper()
+        if not comp_name and _valid_cdp(_cg("cdp_company_name")):
+            comp_name = _cg("cdp_company_name")
+        if not fy and _valid_cdp(_cg("cdp_fy")):
+            fy = _cg("cdp_fy")
+        if not logo and _valid_cdp(_cg("cdp_logo")):
+            logo = _cg("cdp_logo")
+        if not address and _valid_cdp(_cg("cdp_address")):
+            address = _cg("cdp_address")
+        if not li_raw and _valid_cdp(_cg("cdp_linkedin")):
+            li_raw = _cg("cdp_linkedin")
+        if not sm_raw and _valid_cdp(_cg("cdp_social_media")):
+            sm_raw = _cg("cdp_social_media")
+        if not email_raw and _valid_cdp(_cg("cdp_email")):
+            email_raw = _cg("cdp_email")
+        if not phone_raw and _valid_cdp(_cg("cdp_phone")):
+            phone_raw = _cg("cdp_phone")
+        if not pub_st:
+            pub_st = _cg("cdp_published_status").upper()
+        if cur_type == "OTHER" and _cg("curation_type"):
+            cur_type = _parse_curation_bucket(_cg("curation_type"))
+        if not manual_work:
+            manual_work = _cg("manual_team")
         if not curation_sheet:
-            curation_sheet = str(cache_rec.get("curation_sheet") or "").strip()
+            curation_sheet = _cg("curation_sheet")
         if not cdp_sheet:
-            cdp_sheet = str(cache_rec.get("cdp_sheet") or "").strip()
+            cdp_sheet = _cg("cdp_sheet")
+
+    tc_lines = [ln.strip().upper() for ln in tc_raw.splitlines() if ln.strip()]
+    scrap_st = tc_lines[0] if tc_lines else ""
+    tc_pages_ok = sum(1 for ln in tc_lines if "SUCCESS" in ln)
     filter_group = _s(row, COL_FILTER_GROUP_NAME) or _s(row, COL_FUNNEL_NAME) or "Other"
     sub_filter = _s(row, COL_FILTER_NAME)
 
@@ -318,6 +372,7 @@ def _normalize_record(
     is_sent_to_manual = bool(
         manual_work
         and mw_low not in ("done", "no", "-", "rejected", "reject")
+        and not mw_low.startswith("skipped")
         and not is_manual_done
         and not is_manual_rejected
     )
@@ -1049,38 +1104,41 @@ def save_daily_sheet_archive(
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(headers)
+            seen_archive_doms: set = set()
             for row in rows:
                 if not row:
                     continue
                 dom = _s(row, COL_DOMAIN).lower()
-                if not dom or dom in ("domain", "url", "input"):
+                if not dom or dom in ("domain", "url", "input") or dom in seen_archive_doms:
                     continue
+                seen_archive_doms.add(dom)
                 c_rec = cache.get(dom)
                 info = _normalize_record(row, c_rec)
                 if not info:
                     continue
-                tc_raw = _s(row, COL_TC_STATUS)
+                tc_raw = _s(row, COL_TC_STATUS) or (str(c_rec.get("tc_status") or "").strip() if isinstance(c_rec, dict) else "")
                 tc_first = next((ln.strip() for ln in tc_raw.splitlines() if ln.strip()), "")
                 nim_st = ""
                 if isinstance(c_rec, dict):
                     nim_st = str(c_rec.get("summary_status") or "").strip()
-                if not nim_st and _s(row, COL_SD):
-                    nim_st = "NO_CONTENT" if _s(row, COL_SD).upper() == "NO_CONTENT" else "SUCCESS"
+                sd_cell_up = _s(row, COL_SD).upper()
+                if not nim_st and sd_cell_up:
+                    nim_st = "NO_CONTENT" if sd_cell_up in ("NO_CONTENT", "NO_DATA") else "SUCCESS"
                 writer.writerow([
                     _s(row, COL_DOMAIN),
-                    _s(row, 10),
+                    _s(row, 10) or (str(c_rec.get("domain_profile_id") or "").strip() if isinstance(c_rec, dict) else ""),
                     _s(row, 3),
                     _s(row, 5),
                     info.get("bucket", ""),
-                    _s(row, COL_CRAWLING_STATUS),
+                    _s(row, COL_CRAWLING_STATUS) or (str(c_rec.get("engineClearedStatus") or "").strip() if isinstance(c_rec, dict) else ""),
                     tc_first,
-                    _s(row, COL_ERROR_CODE),
-                    _s(row, COL_ERROR_REASON),
+                    _s(row, COL_ERROR_CODE) or (str(c_rec.get("tc_error_code") or "").strip() if isinstance(c_rec, dict) else ""),
+                    _s(row, COL_ERROR_REASON) or (str(c_rec.get("tc_error_reason") or "").strip() if isinstance(c_rec, dict) else ""),
                     nim_st,
-                    _s(row, COL_IF_NAME),
-                    _s(row, COL_FEED_NAME),
-                    _s(row, COL_FEED_VERIFICATION),
-                    _s(row, COL_PUBLISHED_STATUS),
+                    _s(row, COL_IF_NAME) or (str(c_rec.get("output_data_if_name") or "").strip() if isinstance(c_rec, dict) else ""),
+                    _s(row, COL_FEED_NAME) or (str(c_rec.get("final_feed_name") or "").strip() if isinstance(c_rec, dict) else ""),
+                    _s(row, COL_FEED_VERIFICATION) or (str(c_rec.get("feed_verification") or "").strip() if isinstance(c_rec, dict) else ""),
+                    _s(row, COL_PUBLISHED_STATUS) or (str(c_rec.get("cdp_published_status") or "").strip() if isinstance(c_rec, dict) else ""),
                 ])
         os.replace(tmp_path, out_path)
     except Exception:
@@ -1150,8 +1208,10 @@ def register_mis_snapshot_routes(
     _build_lock = asyncio.Lock()
 
     async def _build_snapshot(date: Optional[str] = None):
+        # When date is omitted on live on-demand /build, default to TODAY IST (never silently overwrite yesterday's finalized snapshot!)
+        eff_date = date if (date and str(date).strip()) else datetime.datetime.now(_IST).strftime("%Y-%m-%d")
         try:
-            iso_date, _ = normalize_snapshot_date(date)
+            iso_date, _ = normalize_snapshot_date(eff_date)
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
         async with _build_lock:

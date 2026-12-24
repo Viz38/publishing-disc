@@ -191,6 +191,54 @@ def save_staged_domains_json(folder: str, domains: List[str]):
     except Exception as e:
         logger.warning(f"Could not save {out_path}: {e}")
 
+_STAGE_JOBS: Dict[int, Dict[str, Any]] = {}
+_BG_STAGE_TASKS: Set[asyncio.Task] = set()
+
+
+def get_stage_job_status(sheet_num: int) -> Dict[str, Any]:
+    """Returns live status of the async fetch-and-stage background task for `sheet_num`."""
+    return dict(_STAGE_JOBS.get(int(sheet_num), {"sheet_num": int(sheet_num), "status": "idle", "domains_staged": 0}))
+
+
+async def start_async_fetch_and_stage(sheet_num: int, exclusions: Set[str]) -> Dict[str, Any]:
+    """
+    Starts `fetch_and_stage_sheet` in a tracked background task so cross-desktop HTTP POST
+    returns immediately (`status: running`) and avoids Cloudflare's 100-second HTTP 524 timeout.
+    Callers poll `GET /fleet/stage-status` until `status in ('done', 'failed')`.
+    """
+    s_num = int(sheet_num)
+    cur = _STAGE_JOBS.get(s_num)
+    if cur and cur.get("status") == "running":
+        return dict(cur)
+
+    state = {
+        "sheet_num": s_num,
+        "status": "running",
+        "domains_staged": 0,
+        "started_at": time.time(),
+        "error": "",
+    }
+    _STAGE_JOBS[s_num] = state
+    excl_copy = set(exclusions or set())
+
+    async def _runner():
+        try:
+            rows = await fetch_and_stage_sheet(s_num, excl_copy)
+            state["domains_staged"] = len(rows)
+            state["status"] = "done"
+            state["finished_at"] = time.time()
+        except Exception as exc:
+            state["status"] = "failed"
+            state["error"] = str(exc)
+            state["finished_at"] = time.time()
+            logger.error(f"❌ Async fetch-and-stage failed for Sheet {s_num}: {exc}")
+
+    task = asyncio.create_task(_runner())
+    _BG_STAGE_TASKS.add(task)
+    task.add_done_callback(_BG_STAGE_TASKS.discard)
+    return dict(state)
+
+
 async def fetch_and_stage_sheet(sheet_num: int, exclusions: Set[str]) -> List[List[str]]:
     """
     Fetches domains from Tracxn API for sheet_num, respecting exclusions.
@@ -286,35 +334,58 @@ async def orchestrate_fleet_precrawl_relay() -> Dict[str, Any]:
         "duplicates_across_sheets": 0
     }
 
-    async with httpx.AsyncClient(timeout=900.0, verify=False) as client:
+    async with httpx.AsyncClient(timeout=60.0, verify=False) as client:
         for sheet_num in [1, 2, 3, 4]:
             node = FLEET_NODES[sheet_num]
             s_name = node["name"]
             node_url = get_node_url(sheet_num)
 
-            # 1. Trigger domain fetch on that node
+            # 1. Trigger domain fetch on that node using async non-blocking mode (avoids Cloudflare 100s HTTP 524!)
             logger.info(f"▶ [Relay Step] Triggering domain fetch on {s_name} ({node_url})...")
             fetch_url = f"{node_url}/fleet/fetch-and-stage"
+            status_url = f"{node_url}/fleet/stage-status"
             t0 = time.time()
             staged_count = 0
             api_success = False
-            payload = {"exclusions": list(exclusions)}
+            payload = {"exclusions": list(exclusions), "async_mode": True}
             try:
                 fetch_resp = await client.post(fetch_url, json=payload, headers=get_auth_headers())
-                if fetch_resp.status_code == 200:
+                if fetch_resp.status_code in (200, 202):
                     fetch_data = fetch_resp.json()
-                    staged_count = fetch_data.get("domains_staged", 0)
-                    api_success = True
-                    logger.info(f"✅ {s_name} successfully staged {staged_count} domains via API in {time.time() - t0:.1f}s.")
+                    if fetch_data.get("status") == "running":
+                        # Poll GET /fleet/stage-status every 15s (max 30 min) until done
+                        poll_deadline = time.time() + 1800.0
+                        while time.time() < poll_deadline:
+                            await asyncio.sleep(15.0)
+                            st_resp = await client.get(status_url, headers=get_auth_headers())
+                            if st_resp.status_code == 200:
+                                st_data = st_resp.json()
+                                if st_data.get("status") == "done":
+                                    staged_count = int(st_data.get("domains_staged", 0))
+                                    api_success = True
+                                    logger.info(f"✅ {s_name} finished async staging {staged_count} domains in {time.time() - t0:.1f}s.")
+                                    break
+                                if st_data.get("status") == "failed":
+                                    logger.error(f"❌ {s_name} async staging failed: {st_data.get('error')}")
+                                    break
+                    else:
+                        staged_count = fetch_data.get("domains_staged", 0)
+                        api_success = True
+                        logger.info(f"✅ {s_name} successfully staged {staged_count} domains via API in {time.time() - t0:.1f}s.")
                 else:
-                    logger.warning(f"⚠️ {s_name} API returned status {fetch_resp.status_code}. Falling back to direct fetch.")
+                    logger.warning(f"⚠️ {s_name} API returned status {fetch_resp.status_code}.")
             except Exception as e:
-                logger.warning(f"⚠️ Could not reach {s_name} via {fetch_url} ({e}). Falling back to direct fetch.")
+                logger.warning(f"⚠️ Could not reach {s_name} via {fetch_url} ({e}).")
 
-            if not api_success:
-                # Direct in-process fetch fallback (used in unit tests or offline recovery)
+            rows = []
+            # Only fall back to local in-process fetch when targeting a sheet hosted on THIS machine!
+            cur_host = os.getenv("FLEET_HOST_ID", "").strip()
+            is_local_node = (not cur_host) or (node.get("host") == cur_host)
+            if not api_success and is_local_node:
                 rows = await fetch_and_stage_sheet(sheet_num, exclusions)
                 staged_count = len(rows)
+            elif not api_success:
+                logger.error(f"🚨 Skipping local fallback for remote {s_name} (host={node.get('host')} != {cur_host}) so staged CSV is not stranded on wrong desktop.")
 
             # 2. Immediately dispatch background TC job generation on that node
             gen_url = f"{node_url}/fleet/generate-job-ids"

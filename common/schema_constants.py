@@ -597,6 +597,14 @@ def sanitize_precrawl_row_to_op(
     return convert_legacy_row_to_62col(row, cache_rec=cache_rec)
 
 
+_HEX24_RE = re.compile(r"^[0-9a-fA-F]{24}$")
+
+
+def is_valid_domain_profile_id(val: Any) -> bool:
+    """Returns True ONLY for genuine 24-char hexadecimal Mongo/Tracxn Domain Profile IDs (rejects 43-char base64 entity IDs)."""
+    return bool(_HEX24_RE.fullmatch(str(val or "").strip()))
+
+
 def build_op_company_row(
     company: Dict[str, Any],
     funnel_name: str,
@@ -626,7 +634,11 @@ def build_op_company_row(
     row[COL_PAYLOAD] = payload_str
     row[COL_PLATFORM_LINK] = company.get("tracxnUrl", "") or f"https://tracxn.com/d/companies/{company.get('id', '')}"
     row[COL_DOMAIN_STATUS] = str(company.get("domainStatus", "") or "")
-    row[COL_DOMAIN_PROFILE_ID] = str(company.get("domainProfileId", "") or company.get("id", "") or "")
+    raw_dp_id = str(company.get("domainProfileId", "") or "").strip()
+    if not is_valid_domain_profile_id(raw_dp_id):
+        alt_id = str(company.get("id", "") or "").strip()
+        raw_dp_id = alt_id if is_valid_domain_profile_id(alt_id) else ""
+    row[COL_DOMAIN_PROFILE_ID] = raw_dp_id
     row[COL_GLOBAL_PUBLISHED_STATUS] = str(company.get("globalPublishedStatus", "") or "")
 
     pub_date = company.get("companyPublishDate") or {}

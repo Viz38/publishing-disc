@@ -4,6 +4,7 @@ import logging
 import random
 from typing import Any, Dict, Optional, Union, List, Set, Tuple
 import aiohttp
+from .local_cache import is_tracxn_write_cutoff_window, is_5am_ist_cutoff
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,7 @@ class TracxnClient:
     def __init__(self, token: Optional[str] = None, token_rotator: Optional[Any] = None):
         self.static_token = token
         self.token_rotator = token_rotator
+        self._last_winning_tokens: Dict[str, str] = {}
 
     def get_token(self, override_token: Optional[str] = None) -> str:
         if override_token and str(override_token).strip():
@@ -98,6 +100,9 @@ class TracxnClient:
         token: Optional[str] = None,
         strict_token: bool = False,
     ) -> str:
+        if is_tracxn_write_cutoff_window() or is_5am_ist_cutoff():
+            logger.info(f"⏰ [23:45 IST Tracxn Cutoff] Skipping outbound PUT {url}")
+            return "NO"
         max_attempts = max(3, len(getattr(self.token_rotator, "tokens", []))) if self.token_rotator else 1
         for attempt in range(max_attempts):
             tok_hint = token if (attempt == 0 or strict_token) else None
@@ -114,6 +119,11 @@ class TracxnClient:
                 ) as resp:
                     if resp.status == 200:
                         await resp.read()
+                        dp_key = str(payload.get("domainProfileId") or "").strip()
+                        if dp_key:
+                            if len(self._last_winning_tokens) > 2000:
+                                self._last_winning_tokens.clear()
+                            self._last_winning_tokens[dp_key] = tok
                         return "YES"
                     elif resp.status in (401, 403, 429) and self.token_rotator is not None:
                         await resp.read()
@@ -187,6 +197,9 @@ class TracxnClient:
         token: Optional[str] = None,
     ) -> tuple:
         """Associate a Feed (`themeId`) with a company (`companyId`) via `theme-company-association`. Returns `(ok, tdp_id)`."""
+        if is_tracxn_write_cutoff_window() or is_5am_ist_cutoff():
+            logger.info(f"⏰ [23:45 IST Tracxn Cutoff] Skipping associate_feed_to_company({domain_profile_id}, {feed_id})")
+            return False, ""
         dp_id = str(domain_profile_id or "").strip()
         f_id = str(feed_id or "").strip()
         if not dp_id or not f_id or session is None:
@@ -282,6 +295,9 @@ class TracxnClient:
           3. Calls `snooze_domain` ONLY when assigned (`assign_res == "YES"`), preventing
              HTTP 400 `Required current funnel state: '[ASSIGNED]'` storms.
         """
+        if is_tracxn_write_cutoff_window() or is_5am_ist_cutoff():
+            logger.info(f"⏰ [23:45 IST Tracxn Cutoff] Skipping snooze_domain_safe({domain_profile_id})")
+            return "NO"
         tok = await self._acquire_token(token)
         if not tok:
             return "NO"
@@ -331,6 +347,8 @@ class TracxnClient:
         if assign_res != "YES":
             return "UNASSIGNABLE" if assign_res == "UNASSIGNABLE" else "NO"
 
+        # Use the exact winning token that succeeded on force_assign_domain (prevents self-inflicted 422!)
+        assigned_tok = self._last_winning_tokens.get(str(domain_profile_id).strip()) or tok
         return await self._send_put(
             session,
             self.SNOOZE_URL,
@@ -341,7 +359,7 @@ class TracxnClient:
                 "sourceDetails": self._build_source_details(filter_group_id, filter_id),
                 "snoozeMethod": {"type": "period", "value": str(snooze_days or "30")},
             },
-            token=tok,
+            token=assigned_tok,
             strict_token=True,
         )
 
@@ -473,6 +491,9 @@ class TracxnClient:
         CRITICAL: All steps for a domain MUST use the exact same user token, because Tracxn
         strictly requires the moving user to match the assigned user.
         """
+        if is_tracxn_write_cutoff_window() or is_5am_ist_cutoff():
+            logger.info(f"⏰ [23:45 IST Tracxn Cutoff] Skipping unsnooze_and_move_domain({domain_profile_id})")
+            return "NO"
         tok = await self._acquire_token(token)
         # Try force-assign FIRST without wasting an UNSNOOZED PUT on the ~98% of non-snoozed domains.
         # Only call unsnooze_domain() if Tracxn actually reports the domain is in SNOOZED state.
@@ -492,6 +513,8 @@ class TracxnClient:
         if assign_res != "YES":
             return assign_res or "NO"
 
+        # Use the exact winning token that succeeded on force_assign_domain (prevents self-inflicted 422!)
+        assigned_tok = self._last_winning_tokens.get(str(domain_profile_id).strip()) or tok
         move_res = await self.move_domain_funnel(
             session,
             domain_profile_id,
@@ -500,18 +523,19 @@ class TracxnClient:
             filter_id,
             dest_funnel,
             comments,
-            token=tok,
+            token=assigned_tok,
             strict_token=True,
         )
         if move_res == "SNOOZED_STATE" and is_snoozed:
             await self.unsnooze_domain(
-                session, domain_profile_id, current_funnel_id, filter_group_id, filter_id, comments, token=tok
+                session, domain_profile_id, current_funnel_id, filter_group_id, filter_id, comments, token=assigned_tok
             )
             re_assign = await self.force_assign_domain(
-                session, domain_profile_id, current_funnel_id, filter_group_id, filter_id, comments, token=tok
+                session, domain_profile_id, current_funnel_id, filter_group_id, filter_id, comments, token=assigned_tok
             )
             if re_assign != "YES":
                 return re_assign or "NO"
+            assigned_tok = self._last_winning_tokens.get(str(domain_profile_id).strip()) or assigned_tok
             move_res = await self.move_domain_funnel(
                 session,
                 domain_profile_id,
@@ -520,7 +544,7 @@ class TracxnClient:
                 filter_id,
                 dest_funnel,
                 comments,
-                token=tok,
+                token=assigned_tok,
                 strict_token=True,
             )
         if move_res in ("YES", "ALREADY_MOVED"):
@@ -660,6 +684,9 @@ class TracxnClient:
         Synchronizes hashtags for a domain in a single optimized pass.
         Aborts PUT if existing hashtag lookup fails (prevents silent hashtag wipes).
         """
+        if is_tracxn_write_cutoff_window() or is_5am_ist_cutoff():
+            logger.info(f"⏰ [23:45 IST Tracxn Cutoff] Skipping sync_domain_hashtags({domain})")
+            return "NO"
         if isinstance(add_tags, str):
             add_tags = [add_tags] if add_tags and add_tags != "NO" else []
         if isinstance(remove_tags, str):

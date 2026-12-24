@@ -88,7 +88,7 @@ def check_sheet_responsiveness(sheet_id: str, sheet_name: Optional[str] = None) 
         return False
 
 def _restore_staging_to_sync_file(staging_file: str, sync_file: str, lock: Optional[threading.Lock] = None) -> None:
-    """Safely merges unflushed staging rows back into sync_file on failure without losing concurrent writes."""
+    """Safely merges unflushed staging rows BEFORE newer concurrent sync_file rows so chronological replay order is preserved."""
     def _do_restore():
         if not os.path.exists(staging_file):
             return
@@ -96,15 +96,22 @@ def _restore_staging_to_sync_file(staging_file: str, sync_file: str, lock: Optio
             if not os.path.exists(sync_file) or os.path.getsize(sync_file) == 0:
                 os.replace(staging_file, sync_file)
                 return
-            with open(staging_file, "r", encoding="utf-8", errors="ignore") as src, open(
-                sync_file, "a", encoding="utf-8", newline=""
-            ) as dst:
-                reader = csv.reader(src)
-                next(reader, None)  # skip header
-                writer = csv.writer(dst)
-                for row in reader:
-                    if row:
-                        writer.writerow(row)
+            merged_tmp = f"{sync_file}.merge_{os.getpid()}_{int(time.time() * 1000)}"
+            with open(merged_tmp, "w", encoding="utf-8", newline="") as out_f:
+                writer = csv.writer(out_f)
+                # 1. Older staging rows first (including header)
+                with open(staging_file, "r", encoding="utf-8", errors="ignore") as src_old:
+                    for row in csv.reader(src_old):
+                        if row:
+                            writer.writerow(row)
+                # 2. Newer concurrent rows second (skipping duplicate header)
+                with open(sync_file, "r", encoding="utf-8", errors="ignore") as src_new:
+                    new_reader = csv.reader(src_new)
+                    next(new_reader, None)
+                    for row in new_reader:
+                        if row:
+                            writer.writerow(row)
+            os.replace(merged_tmp, sync_file)
             try:
                 os.remove(staging_file)
             except OSError:
@@ -169,11 +176,12 @@ def flush_pending_backlog_to_sheet(
                     row_num = int(r[2])
                     start_col = int(r[3])
                     vals = json.loads(r[4])
-                    # Mask Col AD (1-based index 30) if present in vals
-                    ad_idx = 30 - start_col
-                    if 0 <= ad_idx < len(vals):
-                        if vals[ad_idx] and vals[ad_idx] != "Raw Data Appended - csv only":
-                            vals[ad_idx] = "Raw Data Appended - csv only"
+                    # Mask Col AC (COL_RAW_DATA + 1 = 1-based index 29) if present in vals
+                    raw_col_1based = 29
+                    ac_idx = raw_col_1based - start_col
+                    if 0 <= ac_idx < len(vals):
+                        if vals[ac_idx] and vals[ac_idx] != "Raw Data Appended - csv only":
+                            vals[ac_idx] = "Raw Data Appended - csv only"
 
                     start_letter = col_to_letter(start_col)
                     end_letter = col_to_letter(start_col + len(vals) - 1)

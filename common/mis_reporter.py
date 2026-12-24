@@ -270,7 +270,7 @@ def fetch_published_domains_for_range(start_date_dmy: str, end_date_dmy: str) ->
                     "publishDate": pd_date.strftime("%d-%m-%Y"),
                 })
 
-            if len(items) < page_size or from_idx + page_size >= 10000:
+            if not items or from_idx + page_size >= 10000:
                 break
             from_idx += page_size
 

@@ -547,6 +547,9 @@ async def generate_sr_sd_ld_async(
     Generates SR Short Description (SD) and Long Description (LD) using Col AK
     (`Industry Prediction Summary Input`) and Main Fleet Gemini API.
     """
+    from common.local_cache import is_nim_drain_cutoff_window, is_5am_ist_cutoff
+    if is_nim_drain_cutoff_window() or is_5am_ist_cutoff():
+        return "", ""
     content = str(col_ak_input or "").strip()
     if not content:
         return "", ""
@@ -651,6 +654,9 @@ async def sync_sr_profile_descriptions_async(
     """
     Writes SD, LD, and combined hashtags to Tracxn domain-profile API (2.0).
     """
+    from common.local_cache import is_tracxn_write_cutoff_window, is_5am_ist_cutoff
+    if is_tracxn_write_cutoff_window() or is_5am_ist_cutoff():
+        return False
     if os.getenv("ENABLE_TRACXN_WRITE_APIS", "true").strip().lower() in ("false", "0", "no"):
         logger.info(f"[DRY-RUN] ENABLE_TRACXN_WRITE_APIS=false — skipping sync_sr_profile_descriptions_async({domain_profile_id})")
         return False
@@ -664,6 +670,7 @@ async def sync_sr_profile_descriptions_async(
     import aiohttp
 
     url = "https://platform.tracxn.com/data/entities/2.0/domain-profile"
+    domains_url = "https://platform.tracxn.com/api/2.2/domains"
     headers = {
         "Content-Type": "application/json",
         "accessToken": token,
@@ -673,7 +680,6 @@ async def sync_sr_profile_descriptions_async(
         "id": domain_profile_id,
         "description": {"value": ld},
         "shortDescription": {"value": sd},
-        "keywords": {"value": {"HASHTAGS": list(hashtags)}},
         "publishingDepth": {"value": "Pub 2 - Partial"},
     }
     close_sess = False
@@ -682,6 +688,37 @@ async def sync_sr_profile_descriptions_async(
         active_sess = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
         close_sess = True
     try:
+        # Fetch & merge existing Tracxn hashtags before PUTting so Unified_Engine_Processed
+        # and pre-existing tags are NEVER wiped! If fetch fails, omit keywords completely.
+        req_tags = [str(t).strip() for t in (hashtags or []) if str(t).strip()]
+        if req_tags:
+            existing_tags: Optional[List[str]] = None
+            try:
+                async with active_sess.post(
+                    domains_url,
+                    json={"dataset": "internal", "filter": {"id": [str(domain_profile_id).strip()]}, "size": 1},
+                    headers=headers,
+                    ssl=False,
+                ) as get_resp:
+                    if get_resp.status == 200:
+                        gdata = await get_resp.json()
+                        res_list = (gdata or {}).get("result") or []
+                        if res_list and isinstance(res_list[0], dict):
+                            kws = res_list[0].get("keywords") or {}
+                            raw_existing = kws.get("hashTags") if isinstance(kws, dict) else []
+                            existing_tags = [str(t).strip() for t in (raw_existing or []) if str(t).strip()]
+            except Exception as g_err:
+                logger.warning(f"SR hashtag pre-fetch failed for {domain_profile_id} (omitting keywords to avoid wipe): {g_err}")
+
+            if existing_tags is not None:
+                seen_lower = {t.lower() for t in existing_tags}
+                merged_tags = list(existing_tags)
+                for rt in req_tags:
+                    if rt.lower() not in seen_lower:
+                        seen_lower.add(rt.lower())
+                        merged_tags.append(rt)
+                payload["keywords"] = {"value": {"HASHTAGS": merged_tags}}
+
         async with active_sess.put(url, json=payload, headers=headers, ssl=False) as resp:
             await resp.read()
             if resp.status == 200:

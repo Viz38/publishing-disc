@@ -68,7 +68,18 @@ _SCOPES = [
     "https://www.googleapis.com/auth/drive",
 ]
 
-_HANDOFF_LOCK = asyncio.Lock()
+_HANDOFF_LOCKS: Dict[int, asyncio.Lock] = {}
+
+
+def _get_handoff_lock() -> asyncio.Lock:
+    loop_id = id(asyncio.get_running_loop())
+    lock = _HANDOFF_LOCKS.get(loop_id)
+    if lock is None:
+        if len(_HANDOFF_LOCKS) > 16:
+            _HANDOFF_LOCKS.clear()
+        lock = asyncio.Lock()
+        _HANDOFF_LOCKS[loop_id] = lock
+    return lock
 _IN_FLIGHT_DOMAINS: set = set()
 _AGC_MGR_CACHE: Dict[str, gspread_asyncio.AsyncioGspreadClientManager] = {}
 _TICKET_META_CACHE: Dict[str, Any] = {
@@ -592,15 +603,36 @@ async def _reassociate_missing_tdp(
             tdp_ids_by_domain[dom_norm] = tdp_assoc
 
         try:
+            from common.schema_constants import is_valid_domain_profile_id
             frow_mv = _fmap.get(fname) or _fmap.get(fname.lower())
+            if_fid = _clean(r.get("industry_funnel_id") or r.get("if_fid"))
+            pf_fid = ""
             if isinstance(frow_mv, (list, tuple)) and len(frow_mv) > 6:
-                if_fid = _clean(frow_mv[1])
                 pf_fid = _clean(frow_mv[6])
-                if if_fid and pf_fid:
-                    await _tr_client.move_domain_funnel(
-                        session, dp_id, if_fid, None, None, pf_fid, "MOVED_OUT", "SS Handoff retry IF->PF"
-                    )
-            await _tr_client.sync_domain_hashtags(session, dp_id, [], is_published=False)
+                if not if_fid:
+                    # Resolve real 24-char Industry Funnel ID from FunnelName -> FunnelId map (NOT Feed Serial Number frow_mv[1]!)
+                    if_name_mv = _clean(frow_mv[0])
+                    if if_name_mv and _pe_mod:
+                        _fn_map = getattr(_pe_mod, "funnel_name_map", {}) or {}
+                        if_fid = _clean(_fn_map.get(if_name_mv) or _fn_map.get(if_name_mv.lower()))
+            if is_valid_domain_profile_id(if_fid) and is_valid_domain_profile_id(pf_fid):
+                await _tr_client.unsnooze_and_move_domain(
+                    session,
+                    dp_id,
+                    if_fid,
+                    None,
+                    None,
+                    pf_fid,
+                    "SS Handoff retry IF->PF",
+                    token=token,
+                )
+            await _tr_client.sync_domain_hashtags(
+                session,
+                dom_norm,
+                add_tags=["bu_llm_feed_prediction"],
+                domain_profile_id=dp_id,
+                token=token,
+            )
         except Exception as mv_exc:
             logger.warning(f"SS Handoff: Movement/hashtag sync warning for '{dom_norm}': {mv_exc}")
 
@@ -664,7 +696,7 @@ async def push_published_domains_to_ss(
     reserved_norms: List[str] = []
 
     # Phase 1 (short lock): resolve cached worksheet & filter/reserve pending domains
-    async with _HANDOFF_LOCK:
+    async with _get_handoff_lock():
         cache_entry = _SS_WS_CACHE.get(loop_id)
         now_m = _time.monotonic()
         if (
@@ -778,7 +810,7 @@ async def push_published_domains_to_ss(
             return 0
 
         # Phase 3 (short lock): deduplicate and append rows cleanly to the worksheet
-        async with _HANDOFF_LOCK:
+        async with _get_handoff_lock():
             cache_entry = _SS_WS_CACHE.get(loop_id)
             if agc is None and cache_entry is not None and cache_entry.get("ws") is not None:
                 ws = cache_entry["ws"]
@@ -796,7 +828,7 @@ async def push_published_domains_to_ss(
             if not final_rows:
                 return 0
             try:
-                await ws.append_rows(final_rows, value_input_option="USER_ENTERED")
+                await ws.append_rows(final_rows, value_input_option="USER_ENTERED", table_range="A1:N1")
             except Exception:
                 _SS_WS_CACHE.pop(loop_id, None)
                 raise

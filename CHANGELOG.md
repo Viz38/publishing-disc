@@ -1,6 +1,27 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-24] Full-System Audit & Hardening (Workstreams 1–7): Fleet Uniqueness, Cutoffs, Key Balancer, Browser Pools, Social Media/Tracxn Safety, IE/MIS & Control Center
+Files changed:
+- `common/fleet_deduplicator.py`, `common/tracxn_domain_ingestor.py`, `common/advance_precrawl.py`, `common/fleet_orchestrator.py`, `common/budget_allocator.py`, `common/dynamic_domain_fetcher.py`, `common/daily_eligible_exporter.py`
+- `common/local_cache.py`, `common/__init__.py`, `common/pipeline_stream.py`, `Sheet1/api.py`, `Sheet2/api.py`, `Sheet3/api.py`, `Sheet4/api.py`
+- `common/fleet_rebalancer.py`, `common/key_manager.py`, `common/waterfall_scraper.py`, `common/website_classifier.py`, `common/raw_data_cleaner.py`, `common/tech_crawler.py`
+- `common/pipeline_engine.py`, `common/gsheet_circuit_breaker.py`
+- `common/cpt_extractor.py`, `common/cdp_integration.py`, `common/cdp_rules.py`, `common/sr_integration.py`, `common/tracxn_client.py`, `common/ss_handoff.py`, `common/schema_constants.py`, `common/domain_creator.py`
+- `common/ie_router.py`, `common/mis_snapshot_api.py`, `common/mis_reporter.py`, `common/redirecting_exporter.py`
+- `pyproject.toml`, `requirements.txt`, `control.sh`
+Reason:
+Completed all 7 workstreams of the full-system audit & hardening plan:
+1. Guaranteed fleet-wide domain uniqueness & running-domain deduplication: 21:00 IST single-coordinator advance pre-crawl (Sheet 1 primary, Sheet 3 HA fallback) with async 202 + `/fleet/stage-status` polling (eliminating Cloudflare 100s HTTP 524), isolated `next_day_precrawl_cache.csv`, running-domain + OR Engine snapshot before clear, fixed `sheet_num`/`folder` stagger gate & consecutive-poll stability check, fixed `clean_and_deduplicate_all_sheets()` self-wipe bug, preserved blank P0 "Clear-All" budgets, fixed `DynamicDomainFetcher` pagination & session leaks, and added CF Access headers to peer relay exports.
+2. Enforced strict nightly IST cutoffs across every phase (`22:45` TC gen, `23:00` all scraping, `23:30` NIM/Gemini/CDP LLM predictions + `.flush_requested`, `23:45` all Tracxn APIs + IE monitor pause, `00:00` clean rollover), unified `Sheet1..4/api.py` routes & identities (`/sheet1..4/*`, `CF-1..Filter-V2`), fixed Watchdog Step 5 completed/cancelled restart loop, skipped carryover RAM loading when `ENABLE_DAILY_CARRYOVER=false`, and fixed `FLUSH_FILE` path.
+3. Eliminated `Sheet 4 rebalanced to 0 keys` & NIM `>65s` timeout pileups (`is_current_nim_done()` uses producer completion, worker cap = SD/LD pool slots, `if not api_key:` guard against empty `Bearer ` 401s, `TracxnKeyManager` invalid-token non-resurrection), hardened `PersistentPlaywrightPool`/`PersistentCamoufoxPool` with monotonic generation IDs & separated context-vs-navigation timeouts, repaired corrupted `scrape_domain_with_html()`, fixed `website_classifier` HEAD->GET fallback and `raw_data_cleaner` nav keyword guard.
+4. Made Feed Check 3-Try candidate staging atomic, fixed `Execute_Phase4_Ingestion_Write_APIs` 5-col `COL_WRITE_API_STATUS + 1` writeback & `downstream_consumer_worker` short-slice padding, fixed Waterfall failure cache/90d snooze/redirection handling, passed `sheet_id` to `GSheetCircuitBreaker`, fixed Col AC masking & chronological restore ordering.
+5. Implemented unified Social Media classification (`facebook.com`/`fb.com` -> `facebookHandle`, `twitter.com`/`x.com` -> `twitterHandle`, `instagram.com` in sheet only, any other valid non-LinkedIn URL -> `blogUrl`), preserved dotted & `/p`/`/tr` handles, omitted empty fields from `execute_cpt_write_api` (no `{"value": None}` wipes), merged existing Tracxn hashtags in `sync_sr_profile_descriptions_async` (preventing `Unified_Engine_Processed` wipes), propagated winning `force_assign` tokens in `TracxnClient`, fixed `ss_handoff._reassociate_missing_tdp()`, and enforced 24-char hex `Domain Profile ID` validation.
+6. Fixed `ie_router.py` 20-domain cap (`cycle_ctx` cache update), concurrent Curation+CDP row merging, fail-safe `(False, False)` `Clear Time` gating, `Publish Funnel ID` resolution, `S:T` roster writeback, and rejection snoozes; fixed `mis_snapshot_api.py` cache hydration, `"Skipped (Non-P0)"` exclusion, archive dedup, today-default `/mis-snapshot/build`, `mis_reporter.py` partial-page pagination, and `redirecting_exporter.py` `table_range="A1:F1"`.
+7. Synced `pyproject.toml` (`curl_cffi`, `pytest-asyncio`) & `requirements.txt`, and hardened `control.sh` (`exec`, no double `api.logs` writes, full detached process + orphan browser + `/tmp` teardown, SQLite auto-indexing, `restart`/`service`/`health`/`update` CLI commands, resource status telemetry).
+Related tests:
+- `Temp_Test/test_fleet_uniqueness_and_precrawl.py`, `Temp_Test/test_staggered_ingestion_dedup.py`, `Temp_Test/test_cutoff_enforcement_all_phases.py`, `Temp_Test/test_key_rebalancer_and_browser_gen.py`, `Temp_Test/test_ai_pipeline_and_writeback_integrity.py`, `Temp_Test/test_social_media_tracxn_and_ie_integrity.py`, `Temp_Test/test_ie_routing_and_mis_accuracy.py`, `Temp_Test/test_system_hygiene.py` (51 passed, 0 failed; `bash -n control.sh` & `py_compile` passed)
+
 ## [2026-12-24] Remove Daily Carryovers & Enforce 23:00/23:30/23:45/00:00 IST Cutoff Schedule
 Files changed:
 - `common/local_cache.py`

@@ -37,7 +37,12 @@ def build_target_sheets() -> List[Dict[str, Any]]:
     from common.key_manager import get_fleet_sheet_count
     fleet_count = get_fleet_sheet_count()
     return [
-        {"num": num, "id": get_main_sheet_id(num), "name": f"Sheet {num} (FWD Engine {num})"}
+        {
+            "num": num,
+            "id": get_main_sheet_id(num),
+            "name": f"Sheet {num} (FWD Engine {num})",
+            "folder": f"Sheet{num}",
+        }
         for num in range(1, min(fleet_count, 4) + 1)
     ]
 
@@ -49,6 +54,19 @@ OR_SHEET_ID = get_sheet_id("OR_SHEET_ID")
 OR_SHEET_TAB_NAME = get_sheet_str("OR_SHEET_TAB_NAME")
 
 
+def _normalize_domain_str(val: Any) -> str:
+    """Pure domain normalizer stripping scheme, www., path/query/port, quotes and casing."""
+    s = str(val or "").strip().strip('"').strip("'").lower()
+    if not s:
+        return ""
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    s = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].split(":", 1)[0]
+    if s.startswith("www."):
+        s = s[4:]
+    return s.strip()
+
+
 def load_or_sheet_domains(
     gc=None,
     or_sheet_id: Optional[str] = None,
@@ -57,7 +75,7 @@ def load_or_sheet_domains(
     """
     Reads active domains picked up by the OR Engine from `OR_SHEET_ID`
     (tab `OR_SHEET_TAB_NAME`, Col B Row 3+).
-    Returns a lowercased set of domains.
+    Returns a lowercased normalized set of domains.
     """
     sid = (or_sheet_id or get_sheet_id("OR_SHEET_ID") or OR_SHEET_ID or "").strip()
     tname = (tab_name or get_sheet_str("OR_SHEET_TAB_NAME") or OR_SHEET_TAB_NAME).strip()
@@ -78,8 +96,8 @@ def load_or_sheet_domains(
         # OR Engine Console stores Domain in Col B (1-based col 2), data starting Row 3
         col_b = retry_gspread_call(lambda: ws.col_values(2))
         for val in col_b[2:]:
-            d = str(val or "").strip().lower()
-            if d and "." in d:
+            d = _normalize_domain_str(val)
+            if d and "." in d and " " not in d:
                 domains.add(d)
         logger.info(f"Loaded {len(domains)} active domains from OR sheet ({sid}, tab='{tname}').")
     except Exception as e:
@@ -251,8 +269,8 @@ class DailyProcessedRegistry:
                 except Exception as e:
                     logger.debug(f"Error bootstrapping from {eligible_file}: {e}")
 
-            # 3. Check discovery_cache_YYYY-MM-DD.csv if still empty
-            if not found_domains and os.path.exists(cache_dir):
+            # 3. Always also check discovery_cache_YYYY-MM-DD.csv (daily_eligible only holds ~15% of processed domains!)
+            if os.path.exists(cache_dir):
                 dcache_file = os.path.join(cache_dir, f"discovery_cache_{date_str}.csv")
                 if os.path.exists(dcache_file):
                     try:
@@ -296,7 +314,8 @@ class DailyProcessedRegistry:
         days: int = 7,
         target_date: Optional[Union[datetime.date, datetime.datetime, str]] = None,
         include_peer_endpoints: bool = True,
-        include_cumulative_sheet: bool = True
+        include_cumulative_sheet: bool = False,
+        include_tomorrow: bool = True,
     ) -> Set[str]:
         """
         Retrieves all domains processed within a rolling window of `days` up to target_date (inclusive).
@@ -321,6 +340,10 @@ class DailyProcessedRegistry:
             d_str = d_curr.strftime("%Y-%m-%d")
             daily_doms = self.get_daily_processed(d_str, allow_bootstrap=True)
             historical_pool.update(daily_doms)
+
+        if include_tomorrow:
+            tmrw_str = (base_dt + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+            historical_pool.update(self.get_daily_processed(tmrw_str, allow_bootstrap=False))
 
         if include_cumulative_sheet:
             try:
@@ -711,15 +734,16 @@ from common.advance_precrawl import get_gspread_client, fetch_domains_for_sheet
 def clean_and_deduplicate_all_sheets(
     gc=None,
     dry_run: bool = False,
-    backfill: bool = True,
-    history_days: int = 7
+    backfill: bool = False,
+    history_days: int = 0
 ) -> Dict[str, Any]:
     """
     Full cross-sheet cleaning operation across all 4 sheets.
     1. Reads active domains across Sheets 1-4.
-    2. Identifies all duplicates respecting priority (Sheet 1 > 2 > 3 > 4) and rolling 7-day history.
-    3. Purges duplicate rows from Google Sheets (blanks Col A so engine bypasses them).
-    4. Automated Budget Backfill: Re-fetches replacement domains for purged rows excluding 7-day history.
+    2. Identifies intra-sheet, cross-sheet (Sheet 1 > 2 > 3 > 4), and OR Engine overlaps
+       WITHOUT self-wiping today's own valid first-occurrence domains via today's registry.
+    3. Purges duplicate rows from Google Sheets (blanks Col A..BJ so engine bypasses them).
+    4. Optional Budget Backfill (off by default): Re-fetches replacement domains excluding all active sheets.
     5. Persists valid unique domains into the daily registry.
     6. Returns audit report.
     """
@@ -727,12 +751,22 @@ def clean_and_deduplicate_all_sheets(
         gc = get_gspread_client()
 
     registry = DailyProcessedRegistry()
-    daily_seen = registry.get_daily_processed()
-    historical_seen = registry.get_historical_processed(days=history_days)
+    # Only exclude OR Engine domains (and optional strictly PRIOR days if history_days > 0).
+    # NEVER pass today's own daily_processed_YYYY-MM-DD.json into prior_done — doing so
+    # flags Sheet 1's valid first occurrences as duplicates and blanks 100% of all 4 sheets!
     or_seen = load_or_sheet_domains(gc=gc)
-    if or_seen:
-        daily_seen = set(daily_seen) | or_seen
-    logger.info(f"Loaded {len(daily_seen)} domains from today's registry (+ {len(or_seen)} OR sheet), {len(historical_seen)} from {history_days}-day history.")
+    daily_seen: Set[str] = set(or_seen) if or_seen else set()
+    historical_seen: Set[str] = set()
+    if history_days and history_days > 0:
+        yesterday_dt = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=5, minutes=30)).date() - datetime.timedelta(days=1)
+        historical_seen = registry.get_historical_processed(
+            days=max(0, history_days - 1),
+            target_date=yesterday_dt,
+            include_peer_endpoints=False,
+            include_cumulative_sheet=False,
+            include_tomorrow=False,
+        )
+    logger.info(f"Loaded {len(or_seen)} OR sheet domains + {len(historical_seen)} prior-day domains for cross-sheet dedup.")
 
     sheets_data = load_all_active_fleet_domains(gc)
     duplicates = identify_fleet_duplicates(sheets_data, daily_seen=daily_seen, historical_seen=historical_seen)
@@ -799,7 +833,8 @@ def clean_and_deduplicate_all_sheets(
                 if backfill and len(s_dups) > 0:
                     missing_count = len(s_dups)
                     logger.info(f"[{s_cfg['name']}] Refetching {missing_count} fresh replacement domains to maintain full budget...")
-                    exclusions = set(historical_seen) | set(daily_seen) | set(all_valid_unique_domains)
+                    all_sheet_doms = {d for rows_s in sheets_data.values() for _, d in rows_s if d}
+                    exclusions = set(historical_seen) | set(daily_seen) | set(all_valid_unique_domains) | all_sheet_doms
                     try:
                         replacement_rows = fetch_domains_for_sheet(
                             sheet_id=s_id,

@@ -2,6 +2,7 @@
 
 Rule: valid Company Name AND at least one of (Logo, FY, Address, LinkedIn).
 """
+import datetime
 import re
 from typing import Any, Dict, List
 
@@ -9,7 +10,7 @@ INVALID_CDP_VALUES = {"", "-", "NOT FOUND", "MISMATCH", "NO_DATA", "PARKED_LLM",
 SKIP_INSUFFICIENT_CDP = "Skipped (Insufficient CDP)"
 SKIP_LABELS_UPPER = {"SKIPPED (NO COMPANY NAME)", SKIP_INSUFFICIENT_CDP.upper()}
 
-_YEAR_RE = re.compile(r"(18|19|20)\d{2}")
+_YEAR_RE = re.compile(r"(17|18|19|20)\d{2}")
 
 
 def _s(val: Any) -> str:
@@ -26,7 +27,11 @@ def is_valid_logo(val: Any) -> bool:
 
 
 def is_valid_fy(val: Any) -> bool:
-    return bool(_YEAR_RE.fullmatch(_s(val)))
+    s = _s(val)
+    if not _YEAR_RE.fullmatch(s):
+        return False
+    y = int(s)
+    return 1700 <= y <= datetime.datetime.now().year
 
 
 def is_valid_address(val: Any) -> bool:
@@ -36,7 +41,13 @@ def is_valid_address(val: Any) -> bool:
 
 def is_valid_linkedin(val: Any) -> bool:
     s = _s(val)
-    return s.upper() not in INVALID_CDP_VALUES and "linkedin.com/" in s.lower()
+    low = s.lower()
+    if s.upper() in INVALID_CDP_VALUES or "linkedin.com/" not in low:
+        return False
+    # Reject personal profiles (/in/, /pub/)
+    if "/in/" in low or "/pub/" in low:
+        return False
+    return True
 
 
 def missing_publish_cdp(cdp: Dict[str, Any]) -> List[str]:

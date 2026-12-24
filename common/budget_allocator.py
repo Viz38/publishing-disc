@@ -226,19 +226,24 @@ def load_payload_rows_for_sheet(
             r = raw_rows[idx]
             if not r or not any(c.strip() for c in r[:4]):
                 continue
-            b_str = _get(r, overall_idx, "0").replace(",", "").strip()
-            try:
-                overall_b = int(b_str)
-            except ValueError:
-                overall_b = 0
+            raw_overall_str = _get(r, overall_idx, "").replace(",", "").strip()
+            raw_sheet_str = _get(r, sheet_col_idx, "").replace(",", "").strip() if sheet_col_idx is not None else ""
 
-            sheet_b_val = None
-            if sheet_col_idx is not None:
-                s_str = _get(r, sheet_col_idx, "").replace(",", "").strip()
-                if s_str.isdigit():
-                    sheet_b_val = int(s_str)
-            if sheet_b_val is None:
-                sheet_b_val = overall_b if is_single_sheet_schema else get_sheet_budget_slice(overall_b, resolved_num)
+            # Preserve blank P0 "Clear-All" budgets as "" instead of turning them into "0"
+            if raw_overall_str == "" and raw_sheet_str == "":
+                sheet_b_str = ""
+            else:
+                try:
+                    overall_b = int(raw_overall_str) if raw_overall_str else 0
+                except ValueError:
+                    overall_b = 0
+
+                sheet_b_val = None
+                if raw_sheet_str.isdigit():
+                    sheet_b_val = int(raw_sheet_str)
+                if sheet_b_val is None:
+                    sheet_b_val = overall_b if is_single_sheet_schema else get_sheet_budget_slice(overall_b, resolved_num)
+                sheet_b_str = str(sheet_b_val)
 
             primary_payload = _get(r, payload_col_idx).strip() or _get(r, sub_payload_idx).strip()
             platform_link = _get(r, platform_link_col_idx).strip()
@@ -253,7 +258,7 @@ def load_payload_rows_for_sheet(
                 filter_id_val,
                 primary_payload,
                 _get(r, fgid_idx).strip(),
-                str(sheet_b_val),
+                sheet_b_str,
                 funnel_id_val,
                 _get(r, sel_idx, "All").strip() or "All",
                 "",
@@ -273,3 +278,9 @@ def load_payload_rows_for_sheet(
     except Exception as e:
         logger.error(f"[{sheet_name}] Failed loading master payloads from {master_sid}: {e}")
         return [], f"Failed to load master payloads ({e})"
+
+
+def clear_payload_rows_cache() -> None:
+    """Clears the in-memory payload rows TTL cache (useful in tests and rollover reloads)."""
+    with _PAYLOAD_ROWS_LOCK:
+        _PAYLOAD_ROWS_CACHE.clear()

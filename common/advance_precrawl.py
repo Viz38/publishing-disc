@@ -176,17 +176,25 @@ def initialize_fleet_exclusion_pool(gc=None) -> Set[str]:
         except Exception as ee:
             logger.warning(f"Could not load active domains from {s_target['name']} for exclusion: {ee}")
 
-    # Exclude all domains already staged for tomorrow across the fleet
+    # Also include currently running local_sheet.csv and discovery_cache.csv on this host
+    # so CSV-only sheets and un-flushed running domains are ALWAYS excluded when picking next day's domains.
     for s_target in TARGET_SHEETS:
-        p_csv = os.path.join(BASE_DIR, s_target["folder"], "next_day_pre_crawl.csv")
-        if os.path.exists(p_csv):
-            try:
-                with open(p_csv, "r", encoding="utf-8", errors="ignore") as f_precrawl:
-                    for row in csv.reader(f_precrawl):
-                        if row and row[0].strip():
-                            pool.add(row[0].strip().lower())
-            except Exception as pe:
-                logger.warning(f"Could not read local precrawl for {s_target['folder']}: {pe}")
+        s_dir = os.path.join(BASE_DIR, s_target["folder"])
+        for running_csv in (
+            os.path.join(s_dir, "local_sheet.csv"),
+            os.path.join(s_dir, "discovery_cache.csv"),
+            os.path.join(s_dir, "next_day_pre_crawl.csv"),
+        ):
+            if os.path.exists(running_csv):
+                try:
+                    with open(running_csv, "r", encoding="utf-8", errors="ignore") as f_run:
+                        for row in csv.reader(f_run):
+                            if row and row[0].strip():
+                                d_low = row[0].strip().lower()
+                                if "." in d_low and d_low != "domain":
+                                    pool.add(d_low)
+                except Exception as pe:
+                    logger.warning(f"Could not read running CSV {running_csv}: {pe}")
 
     fleet_domain = os.getenv("FLEET_DOMAIN", "rajath.world").strip() or "rajath.world"
     fleet_staged_endpoints = [
@@ -266,14 +274,10 @@ def fetch_domains_for_sheet(
                 payload_str=p_payload,
             )
 
-    if total_payload_budget > 0:
-        if total_payload_budget > 15000:
-            effective_target_count = total_payload_budget
-            logger.info(f"User-defined payload budget ({total_payload_budget}) exceeds 15k limit. Overriding 15k rule to fetch full budget.")
-        elif target_count is None or target_count == 15000:
-            effective_target_count = total_payload_budget
-        else:
-            effective_target_count = target_count
+    if target_count is not None and target_count > 0 and target_count != 15000:
+        effective_target_count = target_count
+    elif total_payload_budget > 0:
+        effective_target_count = total_payload_budget
     else:
         effective_target_count = get_effective_budget(target_count or 15000, target_date=target_run_date)
 
@@ -376,11 +380,6 @@ def fetch_domains_for_sheet(
                 }
                 payload_str = json.dumps(query_payload)
 
-            fetcher = DynamicDomainFetcher(
-                key_manager=km,
-                stagnation_item_threshold=2500,
-                max_window_coverage=85000,
-            )
             needed_for_budget = effective_budget - domain_added_count
             if not is_clear_all:
                 sheet_remaining = effective_target_count - (len(new_rows_57) - p0_clear_all_added)
@@ -388,6 +387,12 @@ def fetch_domains_for_sheet(
 
             if needed_for_budget <= 0:
                 break
+
+            fetcher = DynamicDomainFetcher(
+                key_manager=km,
+                stagnation_item_threshold=2500,
+                max_window_coverage=85000,
+            )
 
             def accept_precrawl_item(item: Dict[str, Any]) -> bool:
                 nonlocal domain_added_count, p0_clear_all_added
@@ -429,13 +434,16 @@ def fetch_domains_for_sheet(
                     return False
                 return True
 
-            fetch_res = fetcher.fetch_for_budget(
-                base_payload=query_payload,
-                budget=needed_for_budget,
-                accept_item_fn=accept_precrawl_item,
-                source_label=s_name,
-                filter_name=filter_name,
-            )
+            try:
+                fetch_res = fetcher.fetch_for_budget(
+                    base_payload=query_payload,
+                    budget=needed_for_budget,
+                    accept_item_fn=accept_precrawl_item,
+                    source_label=s_name,
+                    filter_name=filter_name,
+                )
+            finally:
+                fetcher.close()
 
             if custom_payload_template and "funnelId" not in custom_payload_template.get("filter", {}):
                 break
@@ -496,10 +504,16 @@ async def generate_job_ids_for_rows(
         f"tc_max_internal_pages={max_internal_pages} | waterfall_max_subpages={wf_max_sub}"
     )
 
+    from common.local_cache import is_tc_gen_cutoff_window, is_pre_cutoff_window, is_5am_ist_cutoff
+    if is_tc_gen_cutoff_window() or is_pre_cutoff_window() or is_5am_ist_cutoff():
+        logger.warning("🛑 [Advance Pre-Crawl] Skipping TC Job ID generation inside nightly cutoff window (>=22:45 IST).")
+        return rows
+
     token_manager = TracxnKeyManager()
     tc_client = TechCrawlerClient(token_rotator=token_manager)
+    # Use an ISOLATED pre-crawl cache file so tomorrow's domains NEVER pollute today's live discovery_cache.csv!
     precrawl_cache = (
-        await asyncio.to_thread(LocalSheetCache, os.path.join(BASE_DIR, save_folder, "discovery_cache.csv"))
+        await asyncio.to_thread(LocalSheetCache, os.path.join(BASE_DIR, save_folder, "next_day_precrawl_cache.csv"))
         if save_folder
         else None
     )
@@ -866,7 +880,12 @@ def build_fleet_relay_headers() -> Dict[str, str]:
     return headers
 
 
-async def run_precrawl_for_sheet(target: Dict[str, Any], budget: Optional[int] = None, shared_exclusion_set: Optional[Set[str]] = None):
+async def run_precrawl_for_sheet(
+    target: Dict[str, Any],
+    budget: Optional[int] = None,
+    shared_exclusion_set: Optional[Set[str]] = None,
+    trigger_relay: bool = True,
+):
     num = target["num"]
     sheet_id = target["id"]
     folder = target["folder"]
@@ -904,7 +923,7 @@ async def run_precrawl_for_sheet(target: Dict[str, Any], budget: Optional[int] =
     # Guarantees 100% strict cross-sheet uniqueness without parallel collision.
     # =========================================================================
     sheet_num = target.get("num")
-    if should_trigger_precrawl_relay(sheet_num):
+    if trigger_relay and should_trigger_precrawl_relay(sheet_num):
         next_num = sheet_num + 1
         fleet_domain = os.getenv("FLEET_DOMAIN", "rajath.world").strip() or "rajath.world"
         next_urls = {
@@ -939,7 +958,12 @@ async def run_full_advance_precrawl(budget_per_sheet: Optional[int] = None):
 
     total_generated = 0
     for target in TARGET_SHEETS:
-        cnt = await run_precrawl_for_sheet(target, budget=budget_per_sheet, shared_exclusion_set=shared_exclusion_pool)
+        cnt = await run_precrawl_for_sheet(
+            target,
+            budget=budget_per_sheet,
+            shared_exclusion_set=shared_exclusion_pool,
+            trigger_relay=False,
+        )
         total_generated += cnt
 
     logger.info(f"\n🏆 ALL SHEETS ADVANCE PRE-CRAWL COMPLETE! Total: {total_generated} domains prepared with Job IDs.")
@@ -1047,14 +1071,47 @@ def load_precrawl_to_sheet(sheet_id: str, folder: str, chunk_size: int = 500) ->
         return 0
 
     # =========================================================================
-    # PRE-LOAD GATEKEEPER: 7-Day Deduplication & Leak Validation Gate
+    # PRE-LOAD GATEKEEPER: Cross-Sheet, OR Engine, Registry & Leak Validation
     # =========================================================================
     logger.info(f"🛡️ [Pre-Load Gatekeeper] Auditing {len(rows_to_load)} staged pre-crawl rows for {folder} before sheet loading...")
-    
-    # 1. 7-Day Historical Registry Exclusion disabled per user directive
-    historical_seen = set()
-    non_historical_rows = list(rows_to_load)
+
+    from common.fleet_deduplicator import (
+        DailyProcessedRegistry,
+        TARGET_SHEETS as FLEET_TARGET_SHEETS,
+        load_or_sheet_domains,
+    )
+    registry = DailyProcessedRegistry()
+    exclude_set: Set[str] = set()
+    try:
+        gc_gate = get_gspread_client()
+        exclude_set.update(load_or_sheet_domains(gc=gc_gate))
+        for other_s in FLEET_TARGET_SHEETS:
+            if other_s.get("id") == sheet_id:
+                continue
+            try:
+                osh = retry_call(lambda sid=other_s["id"]: gc_gate.open_by_key(sid), max_retries=2, delay=1)
+                try:
+                    ows = osh.worksheet(get_sheet_str("CF_EXTRACTING_SHEET_NAME"))
+                except Exception:
+                    ows = osh.get_worksheet(0)
+                for d_val in retry_call(lambda: ows.col_values(1), max_retries=2, delay=1)[2:]:
+                    if d_val and d_val.strip():
+                        exclude_set.add(d_val.strip().lower())
+            except Exception as oe:
+                logger.debug(f"[Pre-Load Gatekeeper] Could not read {other_s.get('name')}: {oe}")
+    except Exception as ge:
+        logger.warning(f"[Pre-Load Gatekeeper] Could not build OR/cross-sheet exclusion set: {ge}")
+
+    non_historical_rows = []
+    seen_in_csv: Set[str] = set()
     historical_purged = 0
+    for r in rows_to_load:
+        dom_k = r[0].strip().lower() if r and r[0] else ""
+        if not dom_k or dom_k in seen_in_csv or dom_k in exclude_set:
+            historical_purged += 1
+            continue
+        seen_in_csv.add(dom_k)
+        non_historical_rows.append(r)
 
     # 2. Live Platform Leak & Published Status Validation Gate
     from common.domain_filter_validator import batch_validate_domains
@@ -1145,7 +1202,22 @@ def load_precrawl_to_sheet(sheet_id: str, folder: str, chunk_size: int = 500) ->
             writer.writerows(rows_to_load)
         logger.info(f"✅ Staged {total_rows} domains into {local_sheet_csv}")
 
-    # 4. Archive pre-crawl CSV so tomorrow has a clean slate
+    # 4. Record loaded domains in DailyProcessedRegistry and archive pre-crawl CSV + clear stale staged_domains.json
+    try:
+        loaded_doms = [r[0].strip().lower() for r in rows_to_load if r and r[0]]
+        if loaded_doms:
+            registry.record_daily_processed(loaded_doms)
+    except Exception as rpe:
+        logger.warning(f"Could not record loaded pre-crawl domains in daily registry: {rpe}")
+
+    staged_json_path = os.path.join(sheet_dir, "staged_domains.json")
+    if os.path.exists(staged_json_path):
+        try:
+            os.remove(staged_json_path)
+            logger.info(f"Removed consumed {staged_json_path}")
+        except OSError as se:
+            logger.warning(f"Could not remove {staged_json_path}: {se}")
+
     cache_dir = os.path.join(sheet_dir, "Logs", "Cache")
     os.makedirs(cache_dir, exist_ok=True)
     date_str = datetime.datetime.now().strftime("%Y-%m-%d")

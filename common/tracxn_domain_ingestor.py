@@ -470,16 +470,19 @@ class TracxnDomainIngestor:
         except Exception:
             db_ws = sh.get_worksheet(0)
 
-        # Resolve local sheet directory for CSV-only mode
+        # Resolve local sheet directory & sheet_num cleanly (never silently default Sheets 2..4 to 1!)
         from common.fleet_deduplicator import TARGET_SHEETS as FLEET_TARGET_SHEETS
         folder = sheet_cfg.get("folder")
-        if not folder:
-            for ts in FLEET_TARGET_SHEETS:
-                if ts.get("id") == s_id or ts.get("sheet_id") == s_id:
-                    folder = ts.get("folder")
-                    break
-        if not folder and "sheet_num" in sheet_cfg:
-            folder = f"Sheet{sheet_cfg['sheet_num']}"
+        resolved_num = sheet_cfg.get("sheet_num")
+        for ts in FLEET_TARGET_SHEETS:
+            if ts.get("id") == s_id or ts.get("sheet_id") == s_id:
+                if not folder:
+                    folder = ts.get("folder") or (f"Sheet{ts['num']}" if ts.get("num") else None)
+                if not resolved_num and ts.get("num"):
+                    resolved_num = ts["num"]
+                break
+        if not folder and resolved_num:
+            folder = f"Sheet{resolved_num}"
         sheet_dir = os.path.join(BASE_DIR, folder) if folder else None
 
         use_csv_only = is_csv_only_mode(sheet_dir) if sheet_dir else False
@@ -492,6 +495,27 @@ class TracxnDomainIngestor:
                 asyncio.run(ensure_operations_49col_schema(db_ws))
             except Exception as mig_err:
                 logger.warning(f"[{s_name}] 49-col schema check warning: {mig_err}")
+
+        # Capture THIS sheet's currently running domains BEFORE clearing so next-day live ingest
+        # never re-picks currently running domains!
+        running_before_clear: Set[str] = set()
+        if not use_csv_only and db_ws is not None:
+            try:
+                for _d in retry_call(lambda: db_ws.col_values(1), max_retries=2, delay=1)[2:]:
+                    if _d and _d.strip():
+                        running_before_clear.add(_d.strip().lower())
+            except Exception as _rce:
+                logger.debug(f"[{s_name}] Could not snapshot pre-clear running domains: {_rce}")
+        if sheet_dir:
+            for _run_csv in (os.path.join(sheet_dir, "local_sheet.csv"), os.path.join(sheet_dir, "discovery_cache.csv")):
+                if os.path.exists(_run_csv):
+                    try:
+                        with open(_run_csv, "r", encoding="utf-8", errors="ignore") as _rf:
+                            for _r in csv.reader(_rf):
+                                if _r and _r[0].strip() and "." in _r[0] and _r[0].strip().lower() != "domain":
+                                    running_before_clear.add(_r[0].strip().lower())
+                    except Exception:
+                        pass
 
         # 2. Clear Database if requested (Rows 3+)
         if clear_first and not use_csv_only:
@@ -536,7 +560,7 @@ class TracxnDomainIngestor:
                 all_other_sheets.append(s_cfg)
 
         # Resolve sheet number for staggered cross-sheet dedup ordering (Sheet 1 -> 2 -> 3 -> 4)
-        cur_sheet_num = sheet_cfg.get("sheet_num")
+        cur_sheet_num = resolved_num or sheet_cfg.get("sheet_num")
         if not cur_sheet_num and folder and folder.startswith("Sheet") and folder[5:].isdigit():
             cur_sheet_num = int(folder[5:])
         try:
@@ -556,31 +580,36 @@ class TracxnDomainIngestor:
                     o_ws = o_sh.worksheet(get_sheet_str("CF_EXTRACTING_SHEET_NAME"))
                 except Exception:
                     o_ws = o_sh.get_worksheet(0)
-                col_a = o_ws.col_values(1)
+                col_a = retry_call(lambda: o_ws.col_values(1), max_retries=3, delay=2)
                 return max(0, sum(1 for d in col_a[2:] if d and d.strip()))
 
+            # Require preceding sheet to stabilize (avoid partial-chunk false positive on first 500 rows)
+            # and wait up to 2400s per preceding stage (realistic for 15k ingest + validation).
             wait_for_preceding_sheets_populated(
                 sheet_num=cur_sheet_num,
                 preceding_sheet_ids=preceding_ids,
                 read_row_count_fn=_read_sheet_domain_count,
-                poll_interval_sec=float(os.getenv("INGESTION_STAGGER_POLL_SEC", "15")),
-                max_wait_sec=float(os.getenv("INGESTION_STAGGER_MAX_WAIT_SEC", "480")),
+                poll_interval_sec=float(os.getenv("INGESTION_STAGGER_POLL_SEC", "20")),
+                max_wait_sec=float(os.getenv("INGESTION_STAGGER_MAX_WAIT_SEC", str(1800 * (cur_sheet_num - 1)))),
             )
+            # Reload daily_seen AFTER waiting so same-desktop sibling's freshly ingested domains are included!
+            daily_seen = registry.get_daily_processed()
 
         for other_s in all_other_sheets:
             try:
-                other_sh = retry_call(lambda: self.gc.open_by_key(other_s["id"]))
+                other_sh = retry_call(lambda sid=other_s["id"]: self.gc.open_by_key(sid))
                 try:
                     other_ws = other_sh.worksheet(get_sheet_str("CF_EXTRACTING_SHEET_NAME"))
                 except Exception:
                     other_ws = other_sh.get_worksheet(0)
-                col_a = other_ws.col_values(1)
+                col_a = retry_call(lambda: other_ws.col_values(1), max_retries=3, delay=2)
                 for d in col_a[2:]:
                     if d and d.strip():
                         cross_sheet_seen.add(d.strip().lower())
             except Exception as ex:
                 logger.warning(f"[{s_name}] Could not load domains from {other_s['name']} for cross-sheet exclusion: {ex}")
-        logger.info(f"[{s_name}] Loaded {len(cross_sheet_seen)} active domains from other fleet sheets to exclude.")
+        cross_sheet_seen.update(running_before_clear)
+        logger.info(f"[{s_name}] Loaded {len(cross_sheet_seen)} active/pre-clear domains from fleet sheets to exclude.")
 
         try:
             or_sheet_seen = load_or_sheet_domains(gc=self.gc)
@@ -728,13 +757,16 @@ class TracxnDomainIngestor:
                     domain_added_count += 1
                     return True
 
-                fetch_res = fetcher.fetch_for_budget(
-                    base_payload=query_payload,
-                    budget=needed_for_funnel,
-                    accept_item_fn=accept_item_fn,
-                    source_label=s_name,
-                    filter_name=filter_name,
-                )
+                try:
+                    fetch_res = fetcher.fetch_for_budget(
+                        base_payload=query_payload,
+                        budget=needed_for_funnel,
+                        accept_item_fn=accept_item_fn,
+                        source_label=s_name,
+                        filter_name=filter_name,
+                    )
+                finally:
+                    fetcher.close()
 
                 funnel_coverage = fetch_res.total_coverage
                 if f_id == "5dc559138787070a80be21ba":
@@ -776,7 +808,7 @@ class TracxnDomainIngestor:
                     logger.warning(f"[{s_name}] Post-ingestion audit purged leaked domain '{dom}' (Reason: {reason})")
                     leaked_purged += 1
                     continue
-                if dom in sheet_clean_doms or dom in fleet_seen or dom in daily_seen or (historical_seen and dom in historical_seen):
+                if dom in sheet_clean_doms or dom in fleet_seen or dom in daily_seen or dom in cross_sheet_seen or (historical_seen and dom in historical_seen):
                     logger.warning(f"[{s_name}] Post-ingestion audit purged duplicate domain '{dom}'")
                     dups_purged += 1
                     continue
@@ -920,29 +952,34 @@ def wait_for_preceding_sheets_populated(
 
     deadline = time.monotonic() + max(0.0, float(max_wait_sec))
     pending = list(preceding_sheet_ids)
+    last_counts: Dict[str, int] = {}
     while pending:
-        still_empty = []
+        still_waiting = []
         for sid in pending:
             try:
                 cnt = int(read_row_count_fn(sid) or 0)
             except Exception as exc:
                 logger.warning(f"[Sheet {sheet_num}] Could not check preceding sheet {sid} row count: {exc}")
                 cnt = 0
-            if cnt <= 0:
-                still_empty.append(sid)
-        if not still_empty:
+            prev_cnt = last_counts.get(sid, -1)
+            last_counts[sid] = cnt
+            # Require a non-zero count that has stabilized across two consecutive polls
+            # (prevents unblocking after chunk #1 of 30 while 14,500 rows are still writing!)
+            if cnt <= 0 or (prev_cnt >= 0 and cnt != prev_cnt):
+                still_waiting.append(sid)
+        if not still_waiting:
             logger.info(
                 f"✅ [Staggered Ingestion] Sheet {sheet_num}: all {len(preceding_sheet_ids)} "
-                f"preceding sheet(s) populated; proceeding to cross-sheet dedup fetch."
+                f"preceding sheet(s) populated & stable; proceeding to cross-sheet dedup fetch."
             )
             return True
         if time.monotonic() >= deadline:
             logger.warning(
                 f"⚠️ [Staggered Ingestion] Sheet {sheet_num}: timed out after {max_wait_sec:.0f}s "
-                f"waiting for {len(still_empty)} preceding sheet(s); proceeding anyway."
+                f"waiting for {len(still_waiting)} preceding sheet(s); proceeding anyway."
             )
             return False
-        pending = still_empty
+        pending = still_waiting
         logger.info(
             f"⏳ [Staggered Ingestion] Sheet {sheet_num} waiting {poll_interval_sec:.0f}s for "
             f"{len(pending)} preceding sheet(s) to finish populating..."

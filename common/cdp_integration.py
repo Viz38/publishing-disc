@@ -597,6 +597,9 @@ async def publish_cdp_to_tracxn_async(
 
     if not domain or not domain_profile_id:
         return "SKIPPED_NO_TOKEN"
+    from common.local_cache import is_tracxn_write_cutoff_window, is_5am_ist_cutoff
+    if not dry_run and (is_tracxn_write_cutoff_window() or is_5am_ist_cutoff()):
+        return "CUTOFF"
     if not dry_run and os.getenv("ENABLE_TRACXN_WRITE_APIS", "true").strip().lower() == "false":
         return "DISABLED"
 
@@ -649,16 +652,15 @@ async def publish_cdp_to_tracxn_async(
                 val = re.sub(r"^https?://(?:[a-z]{2,3}\.)?linkedin\.com/", "https://www.linkedin.com/", val, flags=re.I)
             hm[field] = {"value": val}
 
-    # Handle comma-separated social URLs (without prefix) in 49-col Col AO
-    for item in sm.split(","):
-        u = item.strip()
-        low = u.lower()
-        if not u or u.upper() in invalid:
-            continue
-        if "twitterHandle" not in hm and ("twitter.com/" in low or "x.com/" in low):
-            hm["twitterHandle"] = {"value": u}
-        elif "facebookHandle" not in hm and "facebook.com/" in low:
-            hm["facebookHandle"] = {"value": u}
+    # Handle comma-separated social URLs (FB/Twitter/Insta/Blog) in 62-col Col BC
+    from common.cpt_extractor import split_social_media_links
+    _sp_cdp = split_social_media_links(sm)
+    if "twitterHandle" not in hm and _sp_cdp.get("twitter"):
+        hm["twitterHandle"] = {"value": _sp_cdp["twitter"]}
+    if "facebookHandle" not in hm and _sp_cdp.get("facebook"):
+        hm["facebookHandle"] = {"value": _sp_cdp["facebook"]}
+    if "blogUrl" not in hm and _sp_cdp.get("blog"):
+        hm["blogUrl"] = {"value": _sp_cdp["blog"]}
 
     raw_email_str = str(cdp_res.get("email") or "").strip()
     if raw_email_str.upper() not in invalid:
@@ -1147,6 +1149,15 @@ def normalize_address(addr: str) -> str:
     return s if s else VAL_NOT_FOUND
 
 
+def _has_ignored_social_segment(url: str) -> bool:
+    """Checks exact URL path segments against _IGNORED_SOCIAL_HANDLES so /paypal, /tracxn, /postman are NOT dropped."""
+    try:
+        segs = [s.strip().lower() for s in (urlparse(url).path or "").split("/") if s.strip()]
+    except Exception:
+        segs = []
+    return any(seg in _IGNORED_SOCIAL_HANDLES for seg in segs)
+
+
 def extract_social_and_contact_from_raw(
     raw_data: str, domain: str = "", address: str = ""
 ) -> Tuple[Dict[str, str], Dict[str, List[str]]]:
@@ -1157,7 +1168,7 @@ def extract_social_and_contact_from_raw(
         matches = _clean_list_dedup(rx.findall(text), limit=2)
         if matches:
             cand = matches[0].split("?")[0].rstrip("/")
-            if not any(f"/{bad}" in cand.lower() for bad in _IGNORED_SOCIAL_HANDLES):
+            if not _has_ignored_social_segment(cand):
                 socials[label] = cand
 
     raw_emails = _EMAIL_RE.findall(text)
@@ -1255,7 +1266,7 @@ def extract_html_signals(raw_html: str, domain: str = "", address: str = "") -> 
             for label, rx in _SOCIAL_PATTERNS.items():
                 if label not in socials and rx.search(href):
                     cand = href.split("?")[0].rstrip("/")
-                    if not any(f"/{bad}" in cand.lower() for bad in _IGNORED_SOCIAL_HANDLES):
+                    if not _has_ignored_social_segment(cand):
                         socials[label] = cand
 
     body_text = soup.get_text(" ", strip=True)
@@ -1341,6 +1352,9 @@ async def fetch_about_contact_subpages_async(
     limit: int = 3,
 ) -> Tuple[Dict[str, str], str]:
     """Fetch internal /about & /contact subpages to enrich missing FY, email, phone, address, and socials."""
+    from common.local_cache import is_pre_cutoff_window, is_5am_ist_cutoff
+    if is_pre_cutoff_window() or is_5am_ist_cutoff():
+        return {}, ""
     if session is None or not raw_html:
         return {}, ""
     urls = extract_about_contact_urls(raw_html, domain, limit=limit)
@@ -1420,6 +1434,9 @@ async def _call_dedicated_nvidia_nim(
     max_tokens: int = 800,
 ) -> str:
     """Call NVIDIA NIM using dedicated NVIDIA_KEY_1..27 keys with semaphore + per-key 429 cooldown."""
+    from common.local_cache import is_nim_drain_cutoff_window, is_5am_ist_cutoff
+    if is_nim_drain_cutoff_window() or is_5am_ist_cutoff():
+        return ""
     keys = _get_dedicated_nvidia_keys()
     if not keys or session is None:
         return ""

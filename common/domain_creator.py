@@ -200,6 +200,10 @@ def _call_json_with_rotation(
     key_manager: Any = None,
     timeout: int = 25,
 ) -> Tuple[int, Dict[str, Any], str]:
+    from common.local_cache import is_tracxn_write_cutoff_window, is_5am_ist_cutoff
+    if is_tracxn_write_cutoff_window() or is_5am_ist_cutoff():
+        logger.info(f"⏰ [23:45 IST Tracxn Cutoff] Skipping outbound {method.upper()} {url}")
+        return 0, {}, "cutoff_active"
     km, static_tok = _resolve_token_source(token, key_manager)
     max_attempts = max(3, len(getattr(km, "tokens", []) or [])) if km else 2
     last_status = 0
