@@ -1,6 +1,14 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-24] Fix Midnight Cross-Sheet Duplicate Ingestion Race Condition
+Files changed:
+- `common/tracxn_domain_ingestor.py`
+Reason:
+Added `wait_for_preceding_sheets_populated()` staggered ingestion gate (enabled by default via `ENABLE_STAGGERED_INGESTION=true`). During `clear_first=True`, Sheets 2, 3, and 4 now wait until preceding sheets (Sheet 1..N-1) have non-empty rows populated before reading `cross_sheet_seen`, eliminating the midnight clear-then-read race condition that caused all 4 sheets to ingest the same ~15K domains (45,383 duplicate rows on Dec 24).
+Related tests:
+- `Temp_Test/test_staggered_ingestion_dedup.py` (2 passed)
+
 ## [2026-12-24] Fix MIS Rejection Classifier False Positives (`DNS_SUCCESS`, Cloudflare/WWW Redirects)
 Files changed:
 - `common/mis_snapshot_api.py`

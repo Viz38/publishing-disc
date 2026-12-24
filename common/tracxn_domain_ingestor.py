@@ -535,6 +535,38 @@ class TracxnDomainIngestor:
                 seen_sids.add(sid)
                 all_other_sheets.append(s_cfg)
 
+        # Resolve sheet number for staggered cross-sheet dedup ordering (Sheet 1 -> 2 -> 3 -> 4)
+        cur_sheet_num = sheet_cfg.get("sheet_num")
+        if not cur_sheet_num and folder and folder.startswith("Sheet") and folder[5:].isdigit():
+            cur_sheet_num = int(folder[5:])
+        try:
+            cur_sheet_num = int(cur_sheet_num or 1)
+        except Exception:
+            cur_sheet_num = 1
+
+        if clear_first and cur_sheet_num > 1 and os.getenv("ENABLE_STAGGERED_INGESTION", "true").lower() in ("1", "true", "yes"):
+            preceding_ids = [
+                get_main_sheet_id(n)
+                for n in range(1, cur_sheet_num)
+                if get_main_sheet_id(n) and get_main_sheet_id(n) != s_id
+            ]
+            def _read_sheet_domain_count(target_sid: str) -> int:
+                o_sh = retry_call(lambda: self.gc.open_by_key(target_sid))
+                try:
+                    o_ws = o_sh.worksheet(get_sheet_str("CF_EXTRACTING_SHEET_NAME"))
+                except Exception:
+                    o_ws = o_sh.get_worksheet(0)
+                col_a = o_ws.col_values(1)
+                return max(0, sum(1 for d in col_a[2:] if d and d.strip()))
+
+            wait_for_preceding_sheets_populated(
+                sheet_num=cur_sheet_num,
+                preceding_sheet_ids=preceding_ids,
+                read_row_count_fn=_read_sheet_domain_count,
+                poll_interval_sec=float(os.getenv("INGESTION_STAGGER_POLL_SEC", "15")),
+                max_wait_sec=float(os.getenv("INGESTION_STAGGER_MAX_WAIT_SEC", "480")),
+            )
+
         for other_s in all_other_sheets:
             try:
                 other_sh = retry_call(lambda: self.gc.open_by_key(other_s["id"]))
@@ -867,3 +899,53 @@ class TracxnDomainIngestor:
 if __name__ == "__main__":
     ingestor = TracxnDomainIngestor()
     ingestor.start_discovery_engine_all_sheets(clear_first=True)
+
+
+def wait_for_preceding_sheets_populated(
+    sheet_num: int,
+    preceding_sheet_ids: List[str],
+    read_row_count_fn,
+    poll_interval_sec: float = 15.0,
+    max_wait_sec: float = 480.0,
+) -> bool:
+    """
+    Waits until all preceding fleet sheets (Sheet 1..sheet_num-1) have non-empty
+    domain rows populated before this sheet reads `cross_sheet_seen`.
+    Prevents the midnight concurrent clear-then-read race condition where all 4
+    sheets clear simultaneously, read 0 rows from each other, and ingest the same
+    ~15K domains 4 times.
+    """
+    if sheet_num <= 1 or not preceding_sheet_ids:
+        return True
+
+    deadline = time.monotonic() + max(0.0, float(max_wait_sec))
+    pending = list(preceding_sheet_ids)
+    while pending:
+        still_empty = []
+        for sid in pending:
+            try:
+                cnt = int(read_row_count_fn(sid) or 0)
+            except Exception as exc:
+                logger.warning(f"[Sheet {sheet_num}] Could not check preceding sheet {sid} row count: {exc}")
+                cnt = 0
+            if cnt <= 0:
+                still_empty.append(sid)
+        if not still_empty:
+            logger.info(
+                f"✅ [Staggered Ingestion] Sheet {sheet_num}: all {len(preceding_sheet_ids)} "
+                f"preceding sheet(s) populated; proceeding to cross-sheet dedup fetch."
+            )
+            return True
+        if time.monotonic() >= deadline:
+            logger.warning(
+                f"⚠️ [Staggered Ingestion] Sheet {sheet_num}: timed out after {max_wait_sec:.0f}s "
+                f"waiting for {len(still_empty)} preceding sheet(s); proceeding anyway."
+            )
+            return False
+        pending = still_empty
+        logger.info(
+            f"⏳ [Staggered Ingestion] Sheet {sheet_num} waiting {poll_interval_sec:.0f}s for "
+            f"{len(pending)} preceding sheet(s) to finish populating..."
+        )
+        time.sleep(max(0.01, float(poll_interval_sec)))
+    return True
