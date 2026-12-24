@@ -1699,6 +1699,7 @@ class WaterfallScraper:
         progressive waterfall model, clubbing all page text together.
         Returns: (clean_text, winning_method)
         """
+        self.last_pages_scraped = 0
         domain_clean = domain.strip().lower()
         if not domain_clean.startswith("http://") and not domain_clean.startswith("https://"):
             start_url = f"https://{domain_clean}"
@@ -1788,6 +1789,7 @@ class WaterfallScraper:
                                 html_total_len += min(len(sub_h), rem)
 
         self.last_html = ("\n".join(html_sections))[:_MAX_LAST_HTML_CHARS]
+        self.last_pages_scraped = len(sections) if sections else (1 if main_text else 0)
         clubbed = "\n\n".join(sections) if sections else main_text
         return clubbed[: self.max_chars], method
 

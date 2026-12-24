@@ -268,6 +268,37 @@ function isValidCdpVal_(val) {
 }
 
 /**
+ * Parse exact Waterfall (BU) pages scraped from Col W (tcStatus) & Col AB (tcSignals).
+ * Handles full Waterfall (`WATERFALL_HTTP_TLS (11p)`), TC-homepage + Waterfall subpages
+ * (`SUBPAGES_MERGED_9/12`), partial TC recovery (`WATERFALL_PARTIAL_4/6`), and prevents
+ * legacy low-content Waterfall rows (`SUCCESS: 57` with blank signals) from being counted as TC.
+ */
+function parseWaterfallPages_(tcStatus, tcSignals) {
+  var st = String(tcStatus || '').trim().toUpperCase();
+  var sig = String(tcSignals || '').trim().toUpperCase();
+  var isWfPartial = sig.indexOf('WATERFALL_PARTIAL') !== -1;
+  var isWfLenStatus = /^SUCCESS:\s*\d+$/.test(st);
+  var isWfFull = (
+    (sig.indexOf('WATERFALL_') !== -1 && !isWfPartial && sig.indexOf('WATERFALL_FAILED') === -1) ||
+    (isWfLenStatus && !isWfPartial && sig.indexOf('SUBPAGES_MERGED_') === -1)
+  );
+  var wfPages = 0;
+  if (isWfFull) {
+    var mWfp = sig.match(/WATERFALL_[^,\n]*\((\d+)P\)/);
+    wfPages += mWfp ? Number(mWfp[1]) : 1;
+  }
+  if (isWfPartial && sig.indexOf('WATERFALL_PARTIAL_FAILED') === -1 && sig.indexOf('WATERFALL_PARTIAL_0/') === -1) {
+    var mPart = sig.match(/WATERFALL_PARTIAL_(\d+)\/\d+/);
+    wfPages += mPart ? Number(mPart[1]) : 1;
+  }
+  var mSub = sig.match(/SUBPAGES_MERGED_(\d+)\/\d+/);
+  if (mSub) {
+    wfPages += Number(mSub[1]);
+  }
+  return { isWfFull: isWfFull, wfPages: wfPages };
+}
+
+/**
  * Empty audit structure matching all 20-column dashboard metrics.
  */
 function emptyAuditMetrics_() {
@@ -338,12 +369,11 @@ function auditFwdSheetDynamically(sheetId, tabName) {
       } else if (isTcTerm) {
         m.tcResolved++;
       }
-      var isWfPartial = tcSignals.indexOf('WATERFALL_PARTIAL') !== -1;
-      var isWfFull = tcSignals.indexOf('WATERFALL_') !== -1 && !isWfPartial && tcSignals.indexOf('WATERFALL_FAILED') === -1;
-      if (isWfFull || (isWfPartial && tcSignals.indexOf('WATERFALL_PARTIAL_FAILED') === -1 && tcSignals.indexOf('WATERFALL_PARTIAL_0/') === -1)) {
-        m.waterfallScraped++;
+      var wfInfo = parseWaterfallPages_(tcStatus, tcSignals);
+      if (wfInfo.wfPages > 0) {
+        m.waterfallScraped += wfInfo.wfPages;
       }
-      if (!isWfFull) {
+      if (!wfInfo.isWfFull) {
         var stLines = tcStatus ? tcStatus.split(/\r?\n/) : [];
         for (var si = 0; si < stLines.length; si++) {
           if (stLines[si].indexOf('SUCCESS') !== -1) m.tcPagesScraped++;

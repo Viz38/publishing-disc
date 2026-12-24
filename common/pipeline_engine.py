@@ -6300,7 +6300,8 @@ async def Integrated_Process_domain(
                     if lf_html:
                         tc_raw_html = lf_html
                     tc_status = f"SUCCESS: {len(scrappingBeautySoup)}"
-                    tc_signals = f"WATERFALL_{lf_method}"
+                    _lf_pages = max(1, int(getattr(wf_local, "last_pages_scraped", 1) or 1))
+                    tc_signals = f"WATERFALL_{lf_method} ({_lf_pages}p)"
                     tc_error_code = ""
                     tc_error_reason = ""
                     logging.info(f"⚡ [Local-First] Scraped {domain} via {lf_method} ({len(home_body)} chars, 0 TC calls)")
@@ -6594,7 +6595,8 @@ async def Integrated_Process_domain(
                         if not tc_raw_html and wf_raw_html:
                             tc_raw_html = wf_raw_html
                         tc_status = f"SUCCESS: {len(scrappingBeautySoup)}"
-                        tc_signals = f"WATERFALL_{scrape_method}"
+                        _wf_pages = max(1, int(getattr(waterfall_scraper, "last_pages_scraped", 1) or 1))
+                        tc_signals = f"WATERFALL_{scrape_method} ({_wf_pages}p)"
                         tc_error_code = ""
                         tc_error_reason = ""
                         logging.info(f"✅ Waterfall Scraper recovered {domain} via {scrape_method} (length: {len(home_body)})")
@@ -6676,12 +6678,19 @@ async def Integrated_Process_domain(
                 )
                 snooze_unscr = await _apply_non_p0_snooze_if_needed("30", "Unable to scrape website - snoozed for 30 days")
                 man_unscr = "Discovery - Manual" if row_is_p0 else ""
-                if snooze_unscr or man_unscr:
-                    LOCAL_CACHE.save_record(domain, {
-                        "cf_if_status": snooze_unscr,
-                        "manual_team": man_unscr,
-                        "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
-                    })
+                _low_rec = {
+                    "tc_status": tc_status or "FAILED",
+                    "tc_signals": tc_signals,
+                    "summary_status": "NO_CONTENT",
+                    "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
+                }
+                if snooze_unscr:
+                    _low_rec["cf_if_status"] = snooze_unscr
+                if man_unscr:
+                    _low_rec["manual_team"] = man_unscr
+                LOCAL_CACHE.save_record(domain, _low_rec)
+                if write_to_sheet and tc_signals:
+                    await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [[tc_signals]], row, COL_TC_SIGNALS + 1)
                 if snooze_unscr and write_to_sheet:
                     await write_sheet_data(client, SHEET_ID, EXTRACTING_SHEET_NAME, [[snooze_unscr, datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S")]], row, COL_WRITE_API_STATUS + 1)
                 if man_unscr and write_to_sheet:

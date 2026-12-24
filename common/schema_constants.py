@@ -350,7 +350,7 @@ def build_ie_added_fill_requests(
     *,
     col_count: int = IE_TOTAL_SCHEMA_COLUMNS,
 ) -> List[Dict[str, Any]]:
-    """Build subtle light-blue row background formatting requests for newly appended IE Console rows."""
+    """Clear explicit row background fill (so Conditional Formatting works) and ensure data rows are not bold."""
     if end_row <= start_row:
         return []
     return [{
@@ -364,10 +364,10 @@ def build_ie_added_fill_requests(
             },
             "cell": {
                 "userEnteredFormat": {
-                    "backgroundColor": {"red": 0.94, "green": 0.97, "blue": 1.0},
+                    "textFormat": {"bold": False},
                 }
             },
-            "fields": "userEnteredFormat.backgroundColor",
+            "fields": "userEnteredFormat.backgroundColor,userEnteredFormat.backgroundColorStyle,userEnteredFormat.textFormat.bold",
         }
     }]
 

@@ -1,6 +1,20 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-24] Fix Waterfall Exact Page-Count Telemetry, Low-Content Signals & FWD IE Row Formatting
+Files changed:
+- `common/waterfall_scraper.py`
+- `common/pipeline_engine.py`
+- `common/mis_snapshot_api.py`
+- `common/schema_constants.py`
+- `status_dashboard.gs`
+Reason:
+1. Tracked exact pages scraped per domain (`last_pages_scraped`) in `WaterfallScraper.scrape_domain()` and appended `(<N>p)` to `tc_signals` (`WATERFALL_<method> (<N>p)`); also persisted `tc_signals` to `LOCAL_CACHE` and Col AB on `< 400 chars` low-content Waterfall rows so they are no longer left blank and miscounted as TC pages.
+2. Updated `common/mis_snapshot_api.py`, `status_dashboard.gs` (pushed to Operations Dashboard Apps Script `11P99Kmn-Eg1m4dylSR924ekGcY0OMWcsVYiJrDo48ThEAZD4ynBsaqex`), and Central MIS `mis_data_sync.js` (pushed via `clasp`) to parse and sum exact Waterfall pages across full Waterfall (`(Np)`), TC-homepage + Waterfall subpages (`SUBPAGES_MERGED_X/Y`), and partial TC recovery (`WATERFALL_PARTIAL_X/Y`), while guarding against miscounting `SUCCESS: <digits>` Waterfall rows as TC pages.
+3. Updated `build_ie_added_fill_requests()` in `common/schema_constants.py` to clear explicit `backgroundColor`/`backgroundColorStyle` (unblocking user Conditional Formatting on FWD IE sheets) and enforce `textFormat.bold = False` on appended data rows.
+Related tests:
+- `Temp_Test/test_waterfall_pages_and_ie_format.py`, `Temp_Test/test_ie_routing_and_mis_accuracy.py`, `Temp_Test/test_no_weekend_cap.py`, `Temp_Test/test_external_api_tracker.py`
+
 ## [2026-12-24] Remove 10k Weekend Cap & Track Serper/Enrichment API Calls in MIS
 Files changed:
 - `common/daily_lifecycle.py`

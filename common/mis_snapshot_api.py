@@ -412,7 +412,22 @@ def _normalize_record(
     has_phone = any(ch.isdigit() for ch in phone_raw)
 
     is_wf_partial = "WATERFALL_PARTIAL" in tc_sig
-    is_wf_full = "WATERFALL_" in tc_sig and not is_wf_partial and "WATERFALL_FAILED" not in tc_sig
+    is_wf_len_status = bool(re.match(r"^SUCCESS:\s*\d+$", tc_raw.strip(), re.IGNORECASE))
+    is_wf_full = (
+        ("WATERFALL_" in tc_sig and not is_wf_partial and "WATERFALL_FAILED" not in tc_sig)
+        or (is_wf_len_status and not is_wf_partial and "SUBPAGES_MERGED_" not in tc_sig)
+    )
+    wf_pages = 0
+    if is_wf_full:
+        m_wfp = re.search(r"WATERFALL_[^,\n]*\((\d+)P\)", tc_sig, re.IGNORECASE)
+        wf_pages += int(m_wfp.group(1)) if m_wfp else 1
+    if is_wf_partial and "WATERFALL_PARTIAL_FAILED" not in tc_sig and "WATERFALL_PARTIAL_0/" not in tc_sig:
+        m_part = re.search(r"WATERFALL_PARTIAL_(\d+)/\d+", tc_sig, re.IGNORECASE)
+        wf_pages += int(m_part.group(1)) if m_part else 1
+    m_sub = re.search(r"SUBPAGES_MERGED_(\d+)/\d+", tc_sig, re.IGNORECASE)
+    if m_sub:
+        wf_pages += int(m_sub.group(1))
+    effective_tc_pages_ok = 0 if is_wf_full else tc_pages_ok
 
     from common.cdp_rules import has_min_publish_cdp
     has_min_cdp = has_min_publish_cdp({
@@ -458,8 +473,8 @@ def _normalize_record(
         "has_cdp_assign": has_cdp_assign,
         "is_completed": is_completed,
         "curation_type": cur_type,
-        "tc_pages_ok": tc_pages_ok,
-        "wf_hit": 1 if (is_wf_partial or is_wf_full) else 0,
+        "tc_pages_ok": effective_tc_pages_ok,
+        "wf_hit": wf_pages,
     }
 
 
