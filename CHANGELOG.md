@@ -1,6 +1,14 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-24] Rewrite GEMINI.md Knowledge Base for Current 62-Col FWD Engine Architecture
+Files changed:
+- `GEMINI.md`
+Reason:
+Updated `GEMINI.md` end-to-end to accurately reflect the current `origin/Operations` FWD Engine architecture: 62-column Operations schema (`A..BJ`) and 37-column IE Console (`A..AK`), live spreadsheet & Apps Script IDs, 68-key NIM / 16-token Tracxn sharding (`nemotron-3.5-super-vl-120b-a12b` + Gemini Feed Check 3-Try), hybrid `TC_HOMEPAGE_ONLY` + multi-page `WaterfallScraper` (`<=18` subpages) with exact page-count telemetry, CDP/CPT extraction waterfall & unified social media classification, `external_api_tracker.py` (Serper & CompanyEnrich), IE Router Col C vs Col R Manager routing matrix & cleared row fill/unbold rules, 30k payload budget with weekend 10k cap removed, 21:00 IST single-coordinator advance pre-crawl, strict nightly IST cutoffs (`22:45`/`23:00`/`23:30`/`23:45`/`00:00`, `ENABLE_DAILY_CARRYOVER=false`), 77-metric v1 MIS Snapshot API, `control.sh` CLI, and hard-won operational learnings.
+Related tests:
+- Documentation sync verified against `common/schema_constants.py`, `common/local_cache.py`, `common/cdp_rules.py`, `common/ie_router.py`, `common/mis_snapshot_api.py`, `Sheet1/api.py`, `control.sh`, and `.env` (no secrets included).
+
 ## [2026-12-24] Align Manager Col C vs Col R Routing in IE Router
 Files changed:
 - `common/ie_router.py`
