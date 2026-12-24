@@ -259,15 +259,44 @@ def _normalize_record(
     )
 
     # Section 1 (Overall Processing) bucket: strictly Ingestion/Scraping stage
+    is_waf_block = (
+        ("cloud_flare_block" in combined_err)
+        or ("cloudflare" in combined_err)
+        or (err_code.strip() == "403")
+    )
+    is_www_only_redirect = (
+        ("redirect_to_www" in combined_err)
+        and ("redirect_domain_changed" not in combined_err)
+        and (crawl_st != "REDIRECTION")
+    )
+    is_real_redirect = (
+        crawl_st == "REDIRECTION"
+        or (("redirect" in combined_err) and (not is_waf_block) and (not is_www_only_redirect))
+    )
+    is_dns_or_dead = (
+        crawl_st == "NOT WORKING"
+        or any(
+            k in combined_err
+            for k in (
+                "not working",
+                "nxdomain",
+                "dns_failed",
+                "dns failed",
+                "dns resolution failed",
+                "failed_dns",
+                "name or service not known",
+            )
+        )
+    )
     if is_published:
         bucket = "accepted"
     elif is_already_published:
         bucket = "already_published"
-    elif crawl_st == "REDIRECTION" or "redirect" in combined_err:
+    elif is_real_redirect:
         bucket = "redirecting"
     elif crawl_st == "PARKED" or "parked" in combined_err:
         bucket = "parked"
-    elif crawl_st == "NOT WORKING" or any(k in combined_err for k in ("not working", "nxdomain", "dns")):
+    elif is_dns_or_dead:
         bucket = "not_working"
     elif scrap_st in ("FAILED", "FAILED_SCRAPE"):
         bucket = "unable_to_scrape"

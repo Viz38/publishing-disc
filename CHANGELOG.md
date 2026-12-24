@@ -1,6 +1,15 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-24] Fix MIS Rejection Classifier False Positives (`DNS_SUCCESS`, Cloudflare/WWW Redirects)
+Files changed:
+- `common/mis_snapshot_api.py`
+Reason:
+Fixed substring matching bug in `_normalize_record()` where `"dns" in combined_err` matched `INITIAL_TCP_PRECHECK_DNS_SUCCESS` (misclassifying live HTTP 403/409/5xx sites as `not_working` instead of `unable_to_scrape`), and where `"redirect" in combined_err` matched `CLOUD_FLARE_BLOCK` (403 challenge redirects) and `REDIRECT_TO_WWW` (same-domain www canonicalization) as `redirecting`.
+Related tests:
+- `Temp_Test/test_daily_sheet_archive.py` (`test_mis_classifier_does_not_misclassify_dns_success_or_cf_www_redirect`)
+- `Temp_Test/test_mis_snapshot_api.py`, `Temp_Test/test_mis_template_telemetry.py` (14 passed)
+
 ## [2026-12-24] Daily Pre-Clear Archive CSV (Preserving All TC Failures & Metadata)
 Files changed:
 - `common/mis_snapshot_api.py`
