@@ -1,6 +1,18 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-24] Classify Social Media URLs (FB, Twitter, Instagram, Blog) & Write blogUrl to Tracxn
+Files changed:
+- `common/cpt_extractor.py`
+- `Temp_Test/test_social_media_blog_classification.py` (local test; gitignored under `Temp_Test/`)
+Reason:
+1. Added `_classify_social_media()` separating `twitter` (`twitter.com/`, `x.com/`), `facebook` (`facebook.com/`, `fb.com/`), `instagram` (`instagram.com/`), and `blog` (matching explicit `blog`/`blogs`/`news`/`newsroom`/`article`/`articles`/`journal`/`insights`/`medium.com`/`substack.com`/`wordpress.com`/`blogspot.com` URL patterns only, excluding non-blog social hosts and non-URL noise, and stripping `#...` fragments).
+2. Kept `_split_social_handles()` backwards-compatible by delegating to `_classify_social_media()`.
+3. Updated `execute_cpt_write_api()` to include `hm["blogUrl"] = {"value": blog_url}` only when a blog URL is matched (never clobbering existing Tracxn `blogUrl`).
+Related tests:
+- `python3 -m py_compile common/cpt_extractor.py Temp_Test/test_social_media_blog_classification.py` (PASS)
+- `python3 -m unittest Temp_Test/test_social_media_blog_classification.py Temp_Test/test_domain_creator.py -v` (12/12 PASS)
+
 ## [2026-12-23] Add manual_field_stats to OR-Engine MIS Snapshot API (Parity with Operations 751360f)
 Files changed:
 - `common/mis_snapshot_api.py`

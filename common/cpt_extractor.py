@@ -2812,17 +2812,44 @@ async def _write_curation_date(
                 return
 
 
-def _split_social_handles(social_media: str) -> Tuple[str, str]:
-    """Split comma-separated social URLs into (twitterHandle, facebookHandle)."""
-    tw, fb = "", ""
+_NON_BLOG_SOCIAL_HOSTS = (
+    "facebook.com", "fb.com", "twitter.com", "x.com", "instagram.com",
+    "linkedin.com", "youtube.com", "youtu.be", "tiktok.com", "pinterest.com",
+)
+_BLOG_URL_RE = re.compile(
+    r"(?:/(?:blog|blogs|news|newsroom|article|articles|journal|insights)(?:/|$|[?#])"
+    r"|(?:^|//)(?:www\.)?(?:blog|news)\."
+    r"|\bmedium\.com\b|\bsubstack\.com\b|\bwordpress\.com\b|\bblogspot\.com\b)",
+    re.IGNORECASE,
+)
+
+
+def _classify_social_media(social_media: str) -> Dict[str, str]:
+    """Classify comma-separated social URLs into twitter, facebook, instagram, and blog."""
+    out = {"twitter": "", "facebook": "", "instagram": "", "blog": ""}
     for item in str(social_media or "").split(","):
         u = item.strip()
+        if not u:
+            continue
         low = u.lower()
-        if not tw and ("twitter.com/" in low or "x.com/" in low):
-            tw = u
-        elif not fb and "facebook.com/" in low:
-            fb = u
-    return tw, fb
+        if not out["twitter"] and ("twitter.com/" in low or "x.com/" in low):
+            out["twitter"] = u
+        elif not out["facebook"] and ("facebook.com/" in low or "fb.com/" in low):
+            out["facebook"] = u
+        elif not out["instagram"] and "instagram.com/" in low:
+            out["instagram"] = u
+        elif not out["blog"] and low.startswith(("http://", "https://")):
+            if any(h in low for h in _NON_BLOG_SOCIAL_HOSTS):
+                continue
+            if _BLOG_URL_RE.search(u):
+                out["blog"] = u.split("#", 1)[0].strip()
+    return out
+
+
+def _split_social_handles(social_media: str) -> Tuple[str, str]:
+    """Split comma-separated social URLs into (twitterHandle, facebookHandle)."""
+    classified = _classify_social_media(social_media)
+    return classified["twitter"], classified["facebook"]
 
 
 _S3_UPLOAD_URL = "https://platform.tracxn.com/fm/upload/multi-part"
@@ -3121,7 +3148,10 @@ async def execute_cpt_write_api(
     if raw_phone:
         raw_phone = normalize_phone_e164(raw_phone, domain=dom_norm, address=addr_val) or raw_phone
 
-    tw, fb = _split_social_handles(str(cdp_data.get("social_media") or ""))
+    social_classified = _classify_social_media(str(cdp_data.get("social_media") or ""))
+    tw = social_classified["twitter"]
+    fb = social_classified["facebook"]
+    blog_url = social_classified["blog"]
     emails = [e.strip() for e in str(cdp_data.get("email") or "").split(",") if e.strip() and e.strip() != "-"]
     phone_objs = _format_tracxn_phone_list(raw_phone)
     fy_val = _clean_fy(cdp_data.get("fy") or "")
@@ -3165,6 +3195,8 @@ async def execute_cpt_write_api(
         "domainEmailList": {"value": {"others": emails or None}},
         "domainPhoneList": {"value": phone_objs or None},
     }
+    if blog_url:
+        hm["blogUrl"] = {"value": blog_url}
     if not is_virtual_domain:
         hm["domain"] = {"value": dom_norm}
     sd_val = str(cdp_data.get("sd") or "").strip()
