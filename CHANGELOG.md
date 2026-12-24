@@ -1,6 +1,15 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-24] Hotfix: Bounded 60s Recycle Drain Gate & Context Timeout in Browser Pools
+Files changed:
+- `common/waterfall_scraper.py`
+Reason:
+Prevent `PersistentCamoufoxPool` and `PersistentPlaywrightPool` from deadlocking all scraper workers when a single browser page/context hangs during a recycle cycle. Added a 60-second max drain timeout (`drain_timeout=60.0`) on `cond.wait()` that force-recycles wedged browsers and wakes waiters, plus a 15-second timeout (`context_timeout=15.0`) on `browser.new_context()` and `new_page()`.
+Related tests:
+- `Temp_Test/test_deadlocks_and_sheets_quota.py` (`test_camoufox_pool_recovers_from_wedged_page_on_recycle_drain_timeout`, `test_playwright_pool_recovers_from_wedged_context_and_new_context_timeout`)
+- `Temp_Test/test_scraping_revamp_100pct.py` (29 passed)
+
 ## [2026-12-23] Fleet-Wide Resource Efficiency, Leak Elimination & Throughput Revamp (Workstreams 1–6)
 Files changed:
 - **Workstream 1 — Browser Pools, `/tmp` Hygiene & Process Lifecycle**:

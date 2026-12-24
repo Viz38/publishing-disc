@@ -89,9 +89,13 @@ class PersistentPlaywrightPool:
         self,
         max_pages_per_browser: int = 100,
         launcher_fn: Optional[Callable[[], Any]] = None,
+        drain_timeout: float = 60.0,
+        context_timeout: float = 15.0,
     ):
         self.max_pages_per_browser = max(1, int(max_pages_per_browser))
         self._launcher_fn = launcher_fn
+        self._drain_timeout = max(0.05, float(drain_timeout))
+        self._context_timeout = max(0.05, float(context_timeout))
         self._pw_cm = None
         self._pw = None
         self._browser = None
@@ -118,10 +122,34 @@ class PersistentPlaywrightPool:
 
     async def _ensure_browser(self):
         cond = self._get_cond()
+        loop = asyncio.get_running_loop()
         async with cond:
-            # Gate new admissions while a recycle is pending so active slots drain cleanly to 0
-            while self._browser is not None and self._recycle_pending and self._active_contexts > 0:
-                await cond.wait()
+            # Gate new admissions while a recycle is pending so active slots drain cleanly to 0,
+            # with a bounded max drain timeout so a wedged page can never deadlock the pool.
+            if self._browser is not None and self._recycle_pending and self._active_contexts > 0:
+                deadline = loop.time() + self._drain_timeout
+                while self._browser is not None and self._recycle_pending and self._active_contexts > 0:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        logger.warning(
+                            f"⚠️ [PlaywrightPool] Recycle drain timed out after {self._drain_timeout:.1f}s "
+                            f"with {self._active_contexts} active slot(s); force-recycling browser."
+                        )
+                        await self._close_browser_unlocked()
+                        self._active_contexts = 0
+                        cond.notify_all()
+                        break
+                    try:
+                        await asyncio.wait_for(cond.wait(), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        logger.warning(
+                            f"⚠️ [PlaywrightPool] Recycle drain timed out after {self._drain_timeout:.1f}s "
+                            f"with {self._active_contexts} active slot(s); force-recycling browser."
+                        )
+                        await self._close_browser_unlocked()
+                        self._active_contexts = 0
+                        cond.notify_all()
+                        break
 
             if self._browser is not None:
                 is_conn = True
@@ -134,9 +162,18 @@ class PersistentPlaywrightPool:
                     await self._close_browser_unlocked()
                 elif not is_conn:
                     self._recycle_pending = True
-                    while self._active_contexts > 0:
-                        await cond.wait()
+                    deadline = loop.time() + self._drain_timeout
+                    while self._browser is not None and self._active_contexts > 0:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            break
+                        try:
+                            await asyncio.wait_for(cond.wait(), timeout=remaining)
+                        except asyncio.TimeoutError:
+                            break
                     await self._close_browser_unlocked()
+                    self._active_contexts = 0
+                    cond.notify_all()
                 elif self._recycle_pending and self._active_contexts == 0:
                     await self._close_browser_unlocked()
 
@@ -200,11 +237,14 @@ class PersistentPlaywrightPool:
         page = None
         crashed = False
         try:
-            context = await browser.new_context(
-                user_agent=user_agent,
-                ignore_https_errors=True,
+            context = await asyncio.wait_for(
+                browser.new_context(
+                    user_agent=user_agent,
+                    ignore_https_errors=True,
+                ),
+                timeout=self._context_timeout,
             )
-            page = await context.new_page()
+            page = await asyncio.wait_for(context.new_page(), timeout=self._context_timeout)
             if block_resources and hasattr(page, "route"):
                 async def _abort_heavy(route):
                     try:
@@ -222,6 +262,9 @@ class PersistentPlaywrightPool:
                 except Exception:
                     pass
             yield page
+        except asyncio.TimeoutError:
+            crashed = True
+            raise
         except Exception:
             if hasattr(browser, "is_connected"):
                 try:
@@ -316,11 +359,15 @@ class PersistentCamoufoxPool:
         stealth: bool = False,
         block_images: Optional[bool] = None,
         launcher_fn: Optional[Callable[[], Any]] = None,
+        drain_timeout: float = 60.0,
+        context_timeout: float = 15.0,
     ):
         self.max_pages_per_browser = max(1, int(max_pages_per_browser))
         self.stealth = bool(stealth)
         self.block_images = (not self.stealth) if block_images is None else bool(block_images)
         self._launcher_fn = launcher_fn
+        self._drain_timeout = max(0.05, float(drain_timeout))
+        self._context_timeout = max(0.05, float(context_timeout))
         self._cm = None
         self._browser = None
         self._pages_served = 0
@@ -362,11 +409,34 @@ class PersistentCamoufoxPool:
 
     async def _ensure_browser(self):
         cond = self._get_cond()
+        loop = asyncio.get_running_loop()
         async with cond:
             if self._browser is not None and self._ram_exceeded():
                 self._recycle_pending = True
-            while self._browser is not None and self._recycle_pending and self._active_pages > 0:
-                await cond.wait()
+            if self._browser is not None and self._recycle_pending and self._active_pages > 0:
+                deadline = loop.time() + self._drain_timeout
+                while self._browser is not None and self._recycle_pending and self._active_pages > 0:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        logger.warning(
+                            f"⚠️ [CamoufoxPool] Recycle drain timed out after {self._drain_timeout:.1f}s "
+                            f"with {self._active_pages} active page(s); force-recycling browser."
+                        )
+                        await self._close_browser_unlocked()
+                        self._active_pages = 0
+                        cond.notify_all()
+                        break
+                    try:
+                        await asyncio.wait_for(cond.wait(), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        logger.warning(
+                            f"⚠️ [CamoufoxPool] Recycle drain timed out after {self._drain_timeout:.1f}s "
+                            f"with {self._active_pages} active page(s); force-recycling browser."
+                        )
+                        await self._close_browser_unlocked()
+                        self._active_pages = 0
+                        cond.notify_all()
+                        break
             if self._browser is not None:
                 is_conn = True
                 if hasattr(self._browser, "is_connected"):
@@ -421,11 +491,17 @@ class PersistentCamoufoxPool:
         crashed = False
         try:
             if hasattr(browser, "new_context"):
-                context = await browser.new_context(ignore_https_errors=True)
-                page = await context.new_page()
+                context = await asyncio.wait_for(
+                    browser.new_context(ignore_https_errors=True),
+                    timeout=self._context_timeout,
+                )
+                page = await asyncio.wait_for(context.new_page(), timeout=self._context_timeout)
             else:
-                page = await browser.new_page()
+                page = await asyncio.wait_for(browser.new_page(), timeout=self._context_timeout)
             yield page
+        except asyncio.TimeoutError:
+            crashed = True
+            raise
         except Exception:
             if hasattr(browser, "is_connected"):
                 try:
