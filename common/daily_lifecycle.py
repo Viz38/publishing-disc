@@ -306,7 +306,11 @@ def snapshot_sheet_before_clear(
     try:
         from common.cdp_source_tracker import flush_cdp_source_tracker
         from common.gemini_call_tracker import flush_gemini_call_tracker
-        from common.mis_snapshot_api import compute_fwd_mis_snapshot, save_mis_snapshot
+        from common.mis_snapshot_api import (
+            compute_fwd_mis_snapshot,
+            save_daily_sheet_archive,
+            save_mis_snapshot,
+        )
         flush_gemini_call_tracker(base_dir)
         flush_cdp_source_tracker(base_dir)
         sn = get_sheet_num_from_dir(base_dir)
@@ -322,6 +326,16 @@ def snapshot_sheet_before_clear(
             base_dir=base_dir,
         )
         snap_path = save_mis_snapshot(base_dir, mis_snap)
+        try:
+            arch_path = save_daily_sheet_archive(
+                base_dir=base_dir,
+                rows=rows,
+                cache_map=cache_map,
+                iso_date=mis_date,
+            )
+            logger.info(f"🗂️ [12:00 AM Daily Archive] Saved full pre-clear CSV archive -> {arch_path}")
+        except Exception as ae:
+            logger.error(f"Error saving midnight daily archive CSV: {ae}")
         logger.info(
             f"📊 [12:00 AM MIS Snapshot] Saved {snap_path} "
             f"(fetched={mis_snap['metrics']['fetched']}, processed={mis_snap['metrics']['processed']}, "
