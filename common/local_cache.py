@@ -48,19 +48,28 @@ def is_tc_gen_cutoff_window(current_dt: Optional[datetime.datetime] = None, now_
 
 def is_pre_cutoff_window(current_dt: Optional[datetime.datetime] = None, now_dt: Optional[datetime.datetime] = None) -> bool:
     """
-    Returns True if current time in IST (UTC+5:30) is within the Pre-Cutoff Flush window (23:30:00 - 23:59:59 IST).
-    During this 11:30 PM - 12:00 AM window, no new URLs are accepted for scraping; already-scraped domains
-    drain through NIM until 23:45 IST and all summarized domains flush through Gemini & Write APIs before 12:00 AM.
+    Returns True if current time in IST (UTC+5:30) is >= 23:00:00 (11:00 PM IST).
+    At 11:00 PM IST all scraping halts so in-flight rows can finish predictions before 11:30 PM.
     """
     dt = _to_ist(current_dt, now_dt)
-    return dt.hour == 23 and dt.minute >= 30
+    return dt.hour == 23
 
 
 def is_nim_drain_cutoff_window(current_dt: Optional[datetime.datetime] = None, now_dt: Optional[datetime.datetime] = None) -> bool:
     """
-    Returns True if current time in IST is >= 23:45:00 (or inside 00:00-00:04:59 cutoff).
-    Gives already-scraped (>= 400 chars) domains an exclusive 15-minute NIM drain window
-    (23:30-23:45 IST) after scraping stops before final Gemini/Write/Sheet buffer flush.
+    Returns True if current time in IST is >= 23:30:00 (11:30 PM IST) or inside 00:00-00:04:59 cutoff.
+    At 11:30 PM IST all predictions (NIM & Gemini) stop.
+    """
+    dt = _to_ist(current_dt, now_dt)
+    if dt.hour == 0 and dt.minute < 5:
+        return True
+    return dt.hour == 23 and dt.minute >= 30
+
+
+def is_tracxn_write_cutoff_window(current_dt: Optional[datetime.datetime] = None, now_dt: Optional[datetime.datetime] = None) -> bool:
+    """
+    Returns True if current time in IST is >= 23:45:00 (11:45 PM IST) or inside 00:00-00:04:59 cutoff.
+    At 11:45 PM IST all Tracxn API calls stop so everything settles by 12:00 AM for an accurate MIS.
     """
     dt = _to_ist(current_dt, now_dt)
     if dt.hour == 0 and dt.minute < 5:
@@ -70,11 +79,11 @@ def is_nim_drain_cutoff_window(current_dt: Optional[datetime.datetime] = None, n
 def is_before_4am_ist(current_dt: Optional[datetime.datetime] = None, now_dt: Optional[datetime.datetime] = None) -> bool:
     """
     Returns True if current time in IST (UTC+5:30) is outside the nightly wind-down / midnight cutoff window.
-    Between 23:30:00 and 00:04:59 IST, pipeline retries of previously failed phases are halted
+    Between 23:00:00 and 00:04:59 IST, pipeline retries of previously failed phases are halted
     in preparation for the 12:00 AM daily refresh window.
     """
     dt = _to_ist(current_dt, now_dt)
-    if (dt.hour == 23 and dt.minute >= 30) or (dt.hour == 0 and dt.minute < 5):
+    if dt.hour == 23 or (dt.hour == 0 and dt.minute < 5):
         return False
     return True
 

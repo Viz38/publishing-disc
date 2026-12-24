@@ -1,6 +1,15 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-24] Remove Daily Carryovers & Enforce 23:00/23:30/23:45/00:00 IST Cutoff Schedule
+Files changed:
+- `common/local_cache.py`
+- `common/daily_lifecycle.py`
+Reason:
+Updated nightly IST cutoff schedule: scraping stops at `23:00` (`is_pre_cutoff_window`), predictions (NIM & Gemini) stop at `23:30` (`is_nim_drain_cutoff_window`), and Tracxn API calls stop at `23:45` (`is_tracxn_write_cutoff_window`), so all day functions complete cleanly by `00:00` IST for an accurate MIS. Disabled daily carryover backlog saving and appending by default (`ENABLE_DAILY_CARRYOVER=false`).
+Related tests:
+- `Temp_Test/test_nightly_cutoff_schedule.py`, `Temp_Test/test_daily_sheet_archive.py`, `Temp_Test/test_staggered_ingestion_dedup.py` (7 passed)
+
 ## [2026-12-24] Fix Midnight Cross-Sheet Duplicate Ingestion Race Condition
 Files changed:
 - `common/tracxn_domain_ingestor.py`

@@ -289,17 +289,20 @@ def snapshot_sheet_before_clear(
     )
 
     try:
-        backlog_items = backlog_manager.extract_uncompleted_items_from_rows(
-            rows,
-            cache_map=cache_map,
-            max_cap=BacklogManager.MAX_PER_SHEET_BACKLOG,
-        )
-        if backlog_items:
-            backlog_manager.save_scraped_backlog(backlog_items)
-            logger.info(
-                f"📌 [12:00 AM Carryover] Saved {len(backlog_items)} uncompleted domains "
-                f"for tomorrow's backfill ({os.path.basename(base_dir)})."
+        if os.getenv("ENABLE_DAILY_CARRYOVER", "false").lower() in ("1", "true", "yes"):
+            backlog_items = backlog_manager.extract_uncompleted_items_from_rows(
+                rows,
+                cache_map=cache_map,
+                max_cap=BacklogManager.MAX_PER_SHEET_BACKLOG,
             )
+            if backlog_items:
+                backlog_manager.save_scraped_backlog(backlog_items)
+                logger.info(
+                    f"📌 [12:00 AM Carryover] Saved {len(backlog_items)} uncompleted domains "
+                    f"for tomorrow's backfill ({os.path.basename(base_dir)})."
+                )
+        else:
+            logger.info(f"🚫 [12:00 AM Carryover] Disabled (ENABLE_DAILY_CARRYOVER=false) for {os.path.basename(base_dir)}.")
     except Exception as be:
         logger.error(f"Error saving uncompleted carryover backlog: {be}")
 
@@ -518,6 +521,9 @@ def append_carryover_backlog_sync(
     base_dir: str,
     local_cache: Any = None,
 ) -> int:
+    if os.getenv("ENABLE_DAILY_CARRYOVER", "false").lower() not in ("1", "true", "yes"):
+        logger.info("🚫 Carryover backlog append skipped (ENABLE_DAILY_CARRYOVER=false).")
+        return 0
     return backlog_manager.append_backlog_to_sheet_or_csv(
         gspread_client=sync_gc,
         sheet_id=sheet_id,
