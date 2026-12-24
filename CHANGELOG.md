@@ -5,7 +5,7 @@ All notable changes to this project are documented here.
 Files changed:
 - `common/ie_router.py`
 Reason:
-Updated `load_available_ies()` so Managers with `Col R (Manager Esclation) == "In"` receive escalations only, while Managers with `Col C (Availability (Today)) == "In"` and `Col R != "In"` receive both normal Curation/CDP work and escalations.
+Updated `load_available_ies()` and `sync_ie_clear_times()` so `Col C (Availability (Today)) == "Out"` strictly blocks all assignments (including escalations even if `Col R == "In"`), `Col C == "In"` + `Col R == "In"` sends escalations only, and `Col C == "In"` + `Col R != "In"` sends both normal Curation/CDP work and escalations.
 Related tests:
 - `Temp_Test/test_manager_col_c_col_r_routing.py`, `Temp_Test/test_ie_router_or_alignment.py`, `Temp_Test/test_ie_routing_and_mis_accuracy.py`
 
