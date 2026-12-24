@@ -1,6 +1,14 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-24] Fix Operations Dashboard Feed Predicted Denominator (Feed / Industry Predicted)
+Files changed:
+- `status_dashboard.gs`
+Reason:
+Fixed `Feed Predicted` display fraction in both per-sheet rows and the Fleet Total row of the Operations Dashboard (`11P99Kmn-Eg1m4dylSR924ekGcY0OMWcsVYiJrDo48ThEAZD4ynBsaqex`) to show `Feed Predicted / Industry Predicted` instead of `Feed Predicted / SD/LD`.
+Related tests:
+- `Temp_Test/test_waterfall_pages_and_ie_format.py`
+
 ## [2026-12-24] Rewrite GEMINI.md Knowledge Base for Current 62-Col FWD Engine Architecture
 Files changed:
 - `GEMINI.md`
