@@ -1206,6 +1206,7 @@ async def _lookup_serper_linkedin(
     api_key = os.getenv("SERPER_API_KEY", "").strip()
     if not api_key or session is None:
         return ""
+    from common.external_api_tracker import record_external_api_call
     q = f'site:linkedin.com/company "{_norm_domain(domain)}"'
     if company_name:
         q = f'site:linkedin.com/company ("{company_name}" OR "{_norm_domain(domain)}")'
@@ -1217,14 +1218,17 @@ async def _lookup_serper_linkedin(
             timeout=aiohttp.ClientTimeout(total=10),
         ) as resp:
             if resp.status != 200:
+                record_external_api_call("serper", outcome="error")
                 return ""
             data = await resp.json()
             for item in data.get("organic") or []:
                 link = str(item.get("link") or "").strip()
                 if "linkedin.com/company/" in link.lower():
+                    record_external_api_call("serper", outcome="hit")
                     return _clean_social_url(link)
+            record_external_api_call("serper", outcome="miss")
     except Exception:
-        pass
+        record_external_api_call("serper", outcome="error")
     return ""
 
 
@@ -1232,6 +1236,7 @@ async def _lookup_companyenrich(session: Optional[aiohttp.ClientSession], domain
     api_key = os.getenv("COMPANYENRICH_API_KEY", "").strip()
     if not api_key or session is None:
         return {}
+    from common.external_api_tracker import record_external_api_call
     dom = _norm_domain(domain)
     url = f"https://api.companyenrich.com/companies/enrich?domain={dom}"
     headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
@@ -1250,7 +1255,7 @@ async def _lookup_companyenrich(session: Optional[aiohttp.ClientSession], domain
                     sv = str(socials.get(sk) or "").strip()
                     if sv:
                         social_urls.append(sv)
-                return {
+                res = {
                     "company_name": str(d.get("name") or "").strip(),
                     "fy": _clean_fy(d.get("founded_year") or ""),
                     "logo": str(d.get("logo_url") or "").strip(),
@@ -1258,7 +1263,11 @@ async def _lookup_companyenrich(session: Optional[aiohttp.ClientSession], domain
                     "linkedin": str(socials.get("linkedin_url") or "").strip(),
                     "social_media": ", ".join(social_urls),
                 }
+                record_external_api_call("enrichment", outcome="hit" if any(res.values()) else "miss")
+                return res
+            record_external_api_call("enrichment", outcome="miss" if resp.status == 404 else "error")
     except Exception as e:
+        record_external_api_call("enrichment", outcome="error")
         logger.debug(f"CompanyEnrich lookup failed for {domain}: {e}")
     return {}
 

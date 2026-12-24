@@ -66,6 +66,7 @@ from common.schema_constants import (
     split_sd_ld,
 )
 from common.cdp_source_tracker import init_cdp_source_tracker, record_cdp_sources
+from common.external_api_tracker import init_external_api_tracker
 from common.gemini_call_tracker import init_gemini_call_tracker, record_gemini_call
 
 import asyncio
@@ -112,6 +113,7 @@ _SHEET_DIR = os.path.join(_ROOT_DIR, "Sheet1")
 BASE_DIR = _SHEET_DIR
 init_gemini_call_tracker(_SHEET_DIR)
 init_cdp_source_tracker(_SHEET_DIR)
+init_external_api_tracker(_SHEET_DIR)
 LOGS_DIR = os.path.join(BASE_DIR, 'Logs')
 PROGRESS_FILE = os.path.join(BASE_DIR, '.progress.json')
 STOP_FILE = os.path.join(BASE_DIR, '.stop_requested')

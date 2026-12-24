@@ -1,6 +1,19 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-24] Track Serper & Enrichment (CompanyEnrich) API Calls in OR Engine MIS
+Files changed:
+- `common/external_api_tracker.py` (new)
+- `common/cpt_extractor.py`
+- `common/pipeline_engine.py`
+- `common/mis_snapshot_api.py`
+Reason:
+1. Added atomic daily external API call tracker (`common/external_api_tracker.py`, persisting `Logs/external_api_calls_YYYY-MM-DD.json`) for Serper and CompanyEnrich API cost monitoring.
+2. Instrumented `_lookup_serper_linkedin()` and `_lookup_companyenrich()` in `common/cpt_extractor.py`; wired tracker init in `common/pipeline_engine.py` and pre-snapshot flush in `common/mis_snapshot_api.py`.
+3. Added `serper_api_calls` and `enrichment_api_calls` to `MIS_METRIC_KEYS`, exposed `external_api_usage` in `compute_or_mis_snapshot()`, and registered `GET {prefix}/external-api-calls`.
+Related tests:
+- `python3 -m py_compile common/external_api_tracker.py common/cpt_extractor.py common/pipeline_engine.py common/mis_snapshot_api.py` (PASS)
+
 ## [2026-12-24] Allow YouTube/TikTok/Pinterest/Other Valid URLs as Fallback blogUrl
 Files changed:
 - `common/cpt_extractor.py`

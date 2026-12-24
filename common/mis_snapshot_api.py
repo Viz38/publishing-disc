@@ -102,7 +102,10 @@ MIS_METRIC_KEYS: Tuple[str, ...] = (
     "feed_yes_insufficient_cdp",
     "low_content",
     "cdp_sent_forward",
+    "serper_api_calls",
+    "enrichment_api_calls",
 )
+METRIC_KEYS = MIS_METRIC_KEYS
 
 _SKIP_CDP = {"", "-", "NOT FOUND", "MISMATCH", "NO_DATA", "PARKED_LLM", "N/A", "NONE", "NULL"}
 _DONE_MOVES = {
@@ -1028,6 +1031,17 @@ def compute_or_mis_snapshot(
     m["gemini_api_calls"] = int(g_stats.get("total_calls") or 0)
     g_by_type = {str(k): int(v or 0) for k, v in (g_stats.get("by_type") or {}).items()}
 
+    ext_stats: Dict[str, Any] = {}
+    if base_dir:
+        try:
+            from common.external_api_tracker import get_external_api_stats
+            ext_stats = get_external_api_stats(date_iso=iso_date, base_dir=base_dir) or {}
+        except Exception:
+            ext_stats = {}
+    m["serper_api_calls"] = int(ext_stats.get("serper_calls") or 0)
+    m["enrichment_api_calls"] = int(ext_stats.get("enrichment_calls") or 0)
+    ext_by_provider = dict(ext_stats.get("by_provider") or {})
+
     if cdp_source_stats_override is not None:
         cdp_source_stats = cdp_source_stats_override
     else:
@@ -1059,6 +1073,12 @@ def compute_or_mis_snapshot(
         "gemini_usage": {
             "total_calls": int(m["gemini_api_calls"]),
             "by_type": g_by_type,
+        },
+        "external_api_usage": {
+            "serper_calls": int(m["serper_api_calls"]),
+            "enrichment_calls": int(m["enrichment_api_calls"]),
+            "total_calls": int(m["serper_api_calls"]) + int(m["enrichment_api_calls"]),
+            "by_provider": ext_by_provider,
         },
         "cdp_source_stats": cdp_source_stats,
         "feed_stats": feed_stats_list,
@@ -1322,6 +1342,11 @@ def build_and_save_or_mis_snapshot_live(
         flush_cdp_source_tracker(base_dir)
     except Exception as fl_err:
         logger.warning(f"MIS Snapshot: Could not flush CDP source tracker: {fl_err}")
+    try:
+        from common.external_api_tracker import flush_external_api_tracker
+        flush_external_api_tracker(base_dir)
+    except Exception as fl_err:
+        logger.warning(f"MIS Snapshot: Could not flush external API tracker: {fl_err}")
 
     ie_rows, ie_assigned, ie_completed = _load_or_ie_metrics_sync(clients, iso_date, dmy_date)
     ss_bm_sf_done_domains = _load_ss_bm_sf_done_domains_sync(clients)
@@ -1412,10 +1437,35 @@ def register_mis_snapshot_routes(
             "updated_at_ist": stats.get("updated_at_ist", ""),
         }
 
+    async def _get_external_api_calls(date: Optional[str] = None):
+        from common.external_api_tracker import get_external_api_stats
+        try:
+            iso_date, dmy_date = normalize_snapshot_date(date)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        stats = await asyncio.to_thread(get_external_api_stats, iso_date, base_dir)
+        return {
+            "engine": f"{engine_name}-{sheet_num}",
+            "sheet_id": sheet_id,
+            "date_iso": iso_date,
+            "date_dmy": dmy_date,
+            "serper_calls": int(stats.get("serper_calls") or 0),
+            "enrichment_calls": int(stats.get("enrichment_calls") or 0),
+            "total_calls": int(stats.get("total_calls") or 0),
+            "by_provider": dict(stats.get("by_provider") or {}),
+            "updated_at_ist": stats.get("updated_at_ist", ""),
+        }
+
     for prefix in prefixes:
         app.add_api_route(
             f"{prefix}/gemini-calls",
             _get_gemini_calls,
+            methods=["GET"],
+            dependencies=[Depends(verify_token_dep)],
+        )
+        app.add_api_route(
+            f"{prefix}/external-api-calls",
+            _get_external_api_calls,
             methods=["GET"],
             dependencies=[Depends(verify_token_dep)],
         )
