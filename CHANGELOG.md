@@ -1,6 +1,16 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-24] Allow YouTube/TikTok/Pinterest/Other Valid URLs as Fallback blogUrl
+Files changed:
+- `common/cpt_extractor.py`
+- `Temp_Test/test_social_media_blog_classification.py` (local test; gitignored under `Temp_Test/`)
+Reason:
+- Updated `_classify_social_media()` to prefer explicit blog/news/article URL patterns for `blogUrl` and fall back to any other valid `http(s)://` URL (e.g., `youtube.com`, `youtu.be`, `tiktok.com`, `pinterest.com`) when no explicit blog URL is present, while still excluding Twitter/X, Facebook, Instagram, LinkedIn, emails, and plain text noise.
+Related tests:
+- `python3 -m py_compile common/cpt_extractor.py Temp_Test/test_social_media_blog_classification.py` (PASS)
+- `python3 -m unittest Temp_Test/test_social_media_blog_classification.py -v` (PASS)
+
 ## [2026-12-24] Classify Social Media URLs (FB, Twitter, Instagram, Blog) & Write blogUrl to Tracxn
 Files changed:
 - `common/cpt_extractor.py`

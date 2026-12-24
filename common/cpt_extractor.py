@@ -2812,10 +2812,6 @@ async def _write_curation_date(
                 return
 
 
-_NON_BLOG_SOCIAL_HOSTS = (
-    "facebook.com", "fb.com", "twitter.com", "x.com", "instagram.com",
-    "linkedin.com", "youtube.com", "youtu.be", "tiktok.com", "pinterest.com",
-)
 _BLOG_URL_RE = re.compile(
     r"(?:/(?:blog|blogs|news|newsroom|article|articles|journal|insights)(?:/|$|[?#])"
     r"|(?:^|//)(?:www\.)?(?:blog|news)\."
@@ -2825,8 +2821,14 @@ _BLOG_URL_RE = re.compile(
 
 
 def _classify_social_media(social_media: str) -> Dict[str, str]:
-    """Classify comma-separated social URLs into twitter, facebook, instagram, and blog."""
+    """
+    Classify comma-separated social URLs into twitter, facebook, instagram, and blog.
+    For blog (written to Tracxn `blogUrl`), prefers explicit blog/news/article URLs and
+    falls back to any other valid http(s) URL (e.g. YouTube, TikTok, Pinterest) excluding
+    Twitter/X, Facebook, Instagram, LinkedIn, and non-URL text/emails.
+    """
     out = {"twitter": "", "facebook": "", "instagram": "", "blog": ""}
+    fallback_blog = ""
     for item in str(social_media or "").split(","):
         u = item.strip()
         if not u:
@@ -2838,11 +2840,16 @@ def _classify_social_media(social_media: str) -> Dict[str, str]:
             out["facebook"] = u
         elif not out["instagram"] and "instagram.com/" in low:
             out["instagram"] = u
-        elif not out["blog"] and low.startswith(("http://", "https://")):
-            if any(h in low for h in _NON_BLOG_SOCIAL_HOSTS):
-                continue
-            if _BLOG_URL_RE.search(u):
-                out["blog"] = u.split("#", 1)[0].strip()
+        elif low.startswith(("http://", "https://")) and not any(
+            h in low for h in ("twitter.com/", "x.com/", "facebook.com/", "fb.com/", "instagram.com/", "linkedin.com/")
+        ):
+            clean_u = u.split("#", 1)[0].strip()
+            if not out["blog"] and _BLOG_URL_RE.search(clean_u):
+                out["blog"] = clean_u
+            elif not fallback_blog:
+                fallback_blog = clean_u
+    if not out["blog"] and fallback_blog:
+        out["blog"] = fallback_blog
     return out
 
 
