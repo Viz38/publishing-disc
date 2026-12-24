@@ -332,9 +332,12 @@ async def _load_roster_entries(
 
 
 async def load_available_ies(agc: Any, roster_sheet_id: str = "") -> List[Dict[str, Any]]:
-    """Load IEs marked 'In' in Col C with their Curation (Col D) & Company Data (Col E) capabilities."""
+    """Load IEs marked 'In' in Col C for normal batches; managers with Col R == 'In' receive escalations only."""
     _, _, ies = await _load_roster_entries(agc, roster_sheet_id=roster_sheet_id, include_out=False)
-    return ies
+    return [
+        e for e in ies
+        if not (e.get("is_manager") and e.get("escalation_availability") == "in")
+    ]
 
 
 async def increment_ie_roster_counts(

@@ -1,6 +1,14 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-24] Align Manager Col C vs Col R Routing in OR Engine IE Router
+Files changed:
+- `common/ie_router.py`
+Reason:
+Updated `load_available_ies()` so Managers with `Col R (Manager Esclation) == "In"` receive escalations only, while Managers with `Col C (Availability (Today)) == "In"` and `Col R != "In"` receive both normal Curation/CDP work and escalations.
+Related tests:
+- `python3 -m py_compile common/ie_router.py` (PASS)
+
 ## [2026-12-24] Track Serper & Enrichment (CompanyEnrich) API Calls in OR Engine MIS
 Files changed:
 - `common/external_api_tracker.py` (new)
