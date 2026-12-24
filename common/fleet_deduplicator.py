@@ -813,15 +813,25 @@ def clean_and_deduplicate_all_sheets(
                 except Exception:
                     ws = sh.get_worksheet(0)
 
-                # Batch clear/blank duplicate rows
-                # Blanks Col A and Col U so engine skips row and never creates TC job ID
+                # Coalesce contiguous duplicate row numbers into A1 block ranges (e.g. A3:BJ15007)
+                # so purging 15,000 duplicate rows uses ~1-5 API calls instead of 150+ calls (zero 429 quota exhaustion!)
+                sorted_row_nums = sorted({int(row_num) for row_num, _, _ in s_dups})
                 clear_ranges = []
-                for row_num, dom, reason in s_dups:
-                    clear_ranges.append(f"A{row_num}:BJ{row_num}")
-                    logger.info(f"  - Purging Row {row_num}: '{dom}' ({reason})")
+                if sorted_row_nums:
+                    blk_start = sorted_row_nums[0]
+                    blk_end = sorted_row_nums[0]
+                    for rn in sorted_row_nums[1:]:
+                        if rn == blk_end + 1:
+                            blk_end = rn
+                        else:
+                            clear_ranges.append(f"A{blk_start}:BJ{blk_end}")
+                            blk_start = blk_end = rn
+                    clear_ranges.append(f"A{blk_start}:BJ{blk_end}")
+                logger.info(
+                    f"[{s_cfg['name']}] Coalesced {len(sorted_row_nums)} duplicate row(s) into {len(clear_ranges)} contiguous clear range(s)."
+                )
 
                 # In gspread, batch_clear accepts a list of range strings
-                # Chunk into batches of 100 to prevent URL length limits
                 CHUNK = 100
                 for c_idx in range(0, len(clear_ranges), CHUNK):
                     sub_ranges = clear_ranges[c_idx : c_idx + CHUNK]
