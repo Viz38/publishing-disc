@@ -409,7 +409,13 @@ async def load_available_ies(
     _, _, entries = await _load_roster_entries(
         agc, roster_sheet_id=roster_sheet_id, include_out=False, require_capability=True, cycle_ctx=cycle_ctx
     )
-    return [e for e in entries if (e["can_curation"] or e["can_company"]) and not e.get("is_manager")]
+    # Managers with Col R (Manager Esclation) == "In" receive ONLY escalations;
+    # Managers with Col C == "In" and Col R != "In" receive BOTH normal work and escalations.
+    return [
+        e for e in entries
+        if (e["can_curation"] or e["can_company"])
+        and not (e.get("is_manager") and e.get("escalation_availability") == "in")
+    ]
 
 
 def _count_sheet_totals_from_rows(rows: List[List[Any]], *, is_manager: bool = False) -> Tuple[int, int]:

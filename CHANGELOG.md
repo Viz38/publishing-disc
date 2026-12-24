@@ -1,6 +1,14 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-24] Align Manager Col C vs Col R Routing in IE Router
+Files changed:
+- `common/ie_router.py`
+Reason:
+Updated `load_available_ies()` so Managers with `Col R (Manager Esclation) == "In"` receive escalations only, while Managers with `Col C (Availability (Today)) == "In"` and `Col R != "In"` receive both normal Curation/CDP work and escalations.
+Related tests:
+- `Temp_Test/test_manager_col_c_col_r_routing.py`, `Temp_Test/test_ie_router_or_alignment.py`, `Temp_Test/test_ie_routing_and_mis_accuracy.py`
+
 ## [2026-12-24] Fix Waterfall Exact Page-Count Telemetry, Low-Content Signals & FWD IE Row Formatting
 Files changed:
 - `common/waterfall_scraper.py`
