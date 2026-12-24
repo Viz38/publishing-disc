@@ -65,6 +65,7 @@ from common.cdp_integration import classify_manual_team_with_reason, is_cdp_read
 from common.cpt_extractor import compute_cdp_needs_manual, execute_cpt_write_api, extract_company_data_points
 from common.daily_lifecycle import is_waterfall_only_today
 from common.cdp_source_tracker import init_cdp_source_tracker, record_cdp_sources
+from common.external_api_tracker import init_external_api_tracker
 from common.gemini_call_tracker import init_gemini_call_tracker, record_gemini_call
 from common.sheet_registry import get_main_sheet_ids, get_sheet_id, get_sheet_str
 from common.redirecting_exporter import (
@@ -406,6 +407,7 @@ def configure_engine(sheet_num: int = 1, sheet_dir: str = None, sheet_id: str = 
     )
     init_gemini_call_tracker(_SHEET_DIR)
     init_cdp_source_tracker(_SHEET_DIR)
+    init_external_api_tracker(_SHEET_DIR)
 
     return {
         "sheet_num": sheet_num,

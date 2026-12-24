@@ -75,30 +75,9 @@ def get_effective_budget(
     payload_str: str = "",
 ) -> Union[int, float]:
     """
-    Calculates the effective daily budget applying the fleet weekend 10k policy:
-    - Weekdays (Monday through Friday in IST): returns 100% of base_budget (60,000 fleet / 15,000 per sheet).
-    - Weekends (Saturday and Sunday in IST):
-        * Total fleet target is 10,000 domains daily (2,500 per sheet across the 4 engines).
-        * Scales proportionally from the 60,000 weekday base (1/6 factor) preserving the 70/20/10 split:
-            - 70% Bright Data Set 3: 10,500 -> 1,750 per sheet (7,000 fleet)
-            - 20% Product (P1 Unpublished): 3,000 -> 500 per sheet (2,000 fleet)
-            - 10% Others: 1,500 -> 250 per sheet (1,000 fleet)
-    - Zero or infinite budgets are preserved as-is.
+    Returns the effective daily budget directly from the payload sheet (100% of base_budget every day).
+    Weekend 10k reduction policy has been removed so weekends follow the configured sheet budget.
     """
-    if base_budget == float("inf") or base_budget <= 0:
-        return base_budget
-    if target_date is None:
-        target_date = get_now_ist().date()
-    elif isinstance(target_date, datetime.datetime):
-        target_date = target_date.date()
-
-    # weekday(): Monday=0, Tuesday=1, Wednesday=2, Thursday=3, Friday=4, Saturday=5, Sunday=6
-    if target_date.weekday() in (5, 6):
-        # Exclude testing / NIM fleet and explicit one-shot runs from weekend 10k fleet reductions
-        if os.getenv("FLEET_ROLE", "main").strip().lower() == "nim" or os.getenv("ONE_SHOT_MODE", "false").strip().lower() in ("true", "1", "yes"):
-            return base_budget
-
-        return max(1, round(base_budget * (10000.0 / 60000.0)))
     return base_budget
 
 
@@ -308,6 +287,7 @@ def snapshot_sheet_before_clear(
 
     try:
         from common.cdp_source_tracker import flush_cdp_source_tracker
+        from common.external_api_tracker import flush_external_api_tracker
         from common.gemini_call_tracker import flush_gemini_call_tracker
         from common.mis_snapshot_api import (
             compute_fwd_mis_snapshot,
@@ -316,6 +296,7 @@ def snapshot_sheet_before_clear(
         )
         flush_gemini_call_tracker(base_dir)
         flush_cdp_source_tracker(base_dir)
+        flush_external_api_tracker(base_dir)
         sn = get_sheet_num_from_dir(base_dir)
         mis_date = resolve_mis_snapshot_date(snapshot_date)
         mis_snap = compute_fwd_mis_snapshot(

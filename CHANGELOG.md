@@ -1,6 +1,22 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-24] Remove 10k Weekend Cap & Track Serper/Enrichment API Calls in MIS
+Files changed:
+- `common/daily_lifecycle.py`
+- `common/external_api_tracker.py` (new)
+- `common/cpt_extractor.py`
+- `common/cdp_integration.py`
+- `common/pipeline_engine.py`
+- `common/mis_snapshot_api.py`
+Reason:
+1. Removed the 10k weekend domain budget reduction rule in `get_effective_budget()` so weekends always ingest 100% of the configured payload sheet budget (scaled to 30k fleet total across all 60 active payloads in `Processing/Servicing - Payload Distribution` tab `FWD`).
+2. Added thread-safe, atomic daily external API call tracker (`common/external_api_tracker.py`, persisting `Logs/external_api_calls_YYYY-MM-DD.json`) to monitor Serper (`google.serper.dev/search`) and CompanyEnrich (`api.companyenrich.com/companies/enrich`) API calls per sheet (`hit`/`miss`/`error` breakdown).
+3. Instrumented `_lookup_serper_linkedin()`, `_lookup_companyenrich()`, `query_companyenrich_async()`, and `search_linkedin_url_async()`; wired tracker init in `pipeline_engine.py` and midnight flush in `daily_lifecycle.py`.
+4. Added `serper_api_calls` and `enrichment_api_calls` to `MIS_METRIC_KEYS`, exposed `external_api_usage` in `compute_fwd_mis_snapshot()`, and registered `GET {prefix}/external-api-calls` alongside `{prefix}/gemini-calls`.
+Related tests:
+- `Temp_Test/test_no_weekend_cap.py`, `Temp_Test/test_external_api_tracker.py`, `Temp_Test/test_ie_routing_and_mis_accuracy.py`, `Temp_Test/test_daily_sheet_archive.py` (14 passed, 0 failed)
+
 ## [2026-12-24] Full-System Audit & Hardening (Workstreams 1–7): Fleet Uniqueness, Cutoffs, Key Balancer, Browser Pools, Social Media/Tracxn Safety, IE/MIS & Control Center
 Files changed:
 - `common/fleet_deduplicator.py`, `common/tracxn_domain_ingestor.py`, `common/advance_precrawl.py`, `common/fleet_orchestrator.py`, `common/budget_allocator.py`, `common/dynamic_domain_fetcher.py`, `common/daily_eligible_exporter.py`
