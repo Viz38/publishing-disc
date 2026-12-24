@@ -1215,7 +1215,7 @@ async def sync_ie_clear_times(
                         m for m in all_roster
                         if m.get("is_manager")
                         and m.get("sheet_id")
-                        and (m.get("escalation_availability") == "in" or m.get("availability") == "in")
+                        and m.get("availability") == "in"
                         and (
                             (needs_cur and needs_comp and (m.get("can_curation") or m.get("can_company")))
                             or (needs_cur and not needs_comp and m.get("can_curation"))
