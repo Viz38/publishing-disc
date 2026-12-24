@@ -963,7 +963,122 @@ def build_and_save_mis_snapshot_from_disk(
         base_dir=base_dir,
     )
     save_mis_snapshot(base_dir, snap)
+    try:
+        save_daily_sheet_archive(
+            base_dir=base_dir,
+            rows=rows,
+            cache_map=cache_map,
+            iso_date=iso_date,
+        )
+    except Exception as _arch_err:
+        logger.warning(f"Failed to write daily pre-clear archive CSV for {iso_date}: {_arch_err}")
     return snap
+
+
+def save_daily_sheet_archive(
+    base_dir: str,
+    rows: Sequence[Sequence[Any]],
+    cache_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    iso_date: Optional[str] = None,
+    retention_days: int = 14,
+) -> str:
+    """
+    Saves a lightweight dated CSV archive (`Logs/daily_archive_YYYY-MM-DD.csv`) containing
+    every domain row (including all TC failures, Not Working, Low Content, Parked,
+    Redirecting, Feed Check, and Published rows) with metadata columns (Domain Profile ID,
+    Filter Group, Sub Filter Name, TC Error Code/Reason) while excluding raw HTML/markdown.
+    Atomically written and auto-pruned after `retention_days`.
+    """
+    import csv
+    import tempfile
+    import time
+
+    date_iso, _ = normalize_snapshot_date(iso_date)
+    logs_dir = _logs_dir(base_dir)
+    out_path = os.path.join(logs_dir, f"daily_archive_{date_iso}.csv")
+    cache = cache_map or {}
+
+    headers = [
+        "Domain",
+        "Domain Profile ID",
+        "Filter Group",
+        "Sub Filter Name",
+        "MIS Bucket",
+        "Crawling Status",
+        "TC Status",
+        "TC Error Code",
+        "TC Error Reason",
+        "NIM Status",
+        "IF",
+        "Feed",
+        "Feed Check",
+        "Publish Status",
+    ]
+
+    fd, tmp_path = tempfile.mkstemp(prefix=f".daily_archive_{date_iso}_", suffix=".csv.tmp", dir=logs_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(headers)
+            for row in rows:
+                if not row:
+                    continue
+                dom = _s(row, COL_DOMAIN).lower()
+                if not dom or dom in ("domain", "url", "input"):
+                    continue
+                c_rec = cache.get(dom)
+                info = _normalize_record(row, c_rec)
+                if not info:
+                    continue
+                tc_raw = _s(row, COL_TC_STATUS)
+                tc_first = next((ln.strip() for ln in tc_raw.splitlines() if ln.strip()), "")
+                nim_st = ""
+                if isinstance(c_rec, dict):
+                    nim_st = str(c_rec.get("summary_status") or "").strip()
+                if not nim_st and _s(row, COL_SD):
+                    nim_st = "NO_CONTENT" if _s(row, COL_SD).upper() == "NO_CONTENT" else "SUCCESS"
+                writer.writerow([
+                    _s(row, COL_DOMAIN),
+                    _s(row, 10),
+                    _s(row, 3),
+                    _s(row, 5),
+                    info.get("bucket", ""),
+                    _s(row, COL_CRAWLING_STATUS),
+                    tc_first,
+                    _s(row, COL_ERROR_CODE),
+                    _s(row, COL_ERROR_REASON),
+                    nim_st,
+                    _s(row, COL_IF_NAME),
+                    _s(row, COL_FEED_NAME),
+                    _s(row, COL_FEED_VERIFICATION),
+                    _s(row, COL_PUBLISHED_STATUS),
+                ])
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+    # Auto-prune archives older than retention_days
+    cutoff_ts = time.time() - (max(1, int(retention_days)) * 86400)
+    try:
+        for fname in os.listdir(logs_dir):
+            if fname.startswith("daily_archive_") and fname.endswith(".csv"):
+                fpath = os.path.join(logs_dir, fname)
+                if fpath == out_path:
+                    continue
+                try:
+                    if os.path.getmtime(fpath) < cutoff_ts:
+                        os.unlink(fpath)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+    return out_path
 
 
 def register_mis_snapshot_routes(

@@ -1,6 +1,15 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-24] Daily Pre-Clear Archive CSV (Preserving All TC Failures & Metadata)
+Files changed:
+- `common/mis_snapshot_api.py`
+Reason:
+Added `save_daily_sheet_archive()` invoked automatically during `build_and_save_mis_snapshot_from_disk()` before midnight clear-and-fetch. Writes a lightweight atomic CSV (`Logs/daily_archive_YYYY-MM-DD.csv`, excluding raw HTML/markdown) containing every domain row — including all TC failures, Not Working, Low Content, Parked, Redirecting, Feed Check, and Published rows — with `Domain`, `Domain Profile ID`, `Filter Group`, `Sub Filter Name`, `MIS Bucket`, `Crawling Status`, `TC Status`, `TC Error Code`, `TC Error Reason`, `NIM Status`, `IF`, `Feed`, `Feed Check`, and `Publish Status`, with automatic 14-day retention pruning.
+Related tests:
+- `Temp_Test/test_daily_sheet_archive.py`
+- `Temp_Test/test_mis_snapshot_api.py` (8 passed)
+
 ## [2026-12-24] Hotfix: Bounded 60s Recycle Drain Gate & Context Timeout in Browser Pools
 Files changed:
 - `common/waterfall_scraper.py`
