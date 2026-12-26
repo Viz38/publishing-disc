@@ -1343,7 +1343,15 @@ async def _lookup_serper_linkedin(
     api_key = os.getenv("SERPER_API_KEY", "").strip()
     if not api_key or session is None:
         return ""
-    from common.external_api_tracker import record_external_api_call
+    from common.external_api_tracker import (
+        is_credit_exhausted_response,
+        is_provider_circuit_open,
+        record_external_api_call,
+        reset_provider_circuit,
+        trip_provider_circuit,
+    )
+    if is_provider_circuit_open("serper"):
+        return ""
     q = f'site:linkedin.com/company "{_norm_domain(domain)}"'
     if company_name:
         q = f'site:linkedin.com/company ("{company_name}" OR "{_norm_domain(domain)}")'
@@ -1355,8 +1363,16 @@ async def _lookup_serper_linkedin(
             timeout=aiohttp.ClientTimeout(total=10),
         ) as resp:
             if resp.status != 200:
+                err_body = ""
+                try:
+                    err_body = (await resp.text())[:300]
+                except Exception:
+                    pass
                 record_external_api_call("serper", outcome="error")
+                if is_credit_exhausted_response("serper", resp.status, err_body):
+                    trip_provider_circuit("serper", reason=f"HTTP {resp.status}: {err_body[:120]}")
                 return ""
+            reset_provider_circuit("serper")
             data = await resp.json()
             for item in data.get("organic") or []:
                 link = str(item.get("link") or "").strip()
@@ -1373,13 +1389,22 @@ async def _lookup_companyenrich(session: Optional[aiohttp.ClientSession], domain
     api_key = os.getenv("COMPANYENRICH_API_KEY", "").strip()
     if not api_key or session is None:
         return {}
-    from common.external_api_tracker import record_external_api_call
+    from common.external_api_tracker import (
+        is_credit_exhausted_response,
+        is_provider_circuit_open,
+        record_external_api_call,
+        reset_provider_circuit,
+        trip_provider_circuit,
+    )
+    if is_provider_circuit_open("enrichment"):
+        return {}
     dom = _norm_domain(domain)
     url = f"https://api.companyenrich.com/companies/enrich?domain={dom}"
     headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
     try:
         async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
             if resp.status == 200:
+                reset_provider_circuit("enrichment")
                 d = await resp.json()
                 loc = d.get("location") or {}
                 city = loc.get("city", "")
@@ -1402,7 +1427,15 @@ async def _lookup_companyenrich(session: Optional[aiohttp.ClientSession], domain
                 }
                 record_external_api_call("enrichment", outcome="hit" if any(res.values()) else "miss")
                 return res
+            err_body = ""
+            if resp.status != 404:
+                try:
+                    err_body = (await resp.text())[:300]
+                except Exception:
+                    pass
             record_external_api_call("enrichment", outcome="miss" if resp.status == 404 else "error")
+            if is_credit_exhausted_response("enrichment", resp.status, err_body):
+                trip_provider_circuit("enrichment", reason=f"HTTP {resp.status}: {err_body[:120]}")
     except Exception as e:
         record_external_api_call("enrichment", outcome="error")
         logger.debug(f"CompanyEnrich lookup failed for {domain}: {e}")

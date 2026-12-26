@@ -309,13 +309,21 @@ class LocalSheetCache:
         sum_st = str(rec.get("summary_status") or "").strip().upper()
         if sum_st in ("NO_CONTENT", "FAILED_NO_CONTENT"):
             return True
+        if sum_st == "FAILED":
+            # Keep compressed raw text in RAM so Post-Pass-1 Tier 1 NIM recovery can retry SD/LD without re-scraping
+            return False
         has_summary = sum_st == "SUCCESS" or len(str(rec.get("sr_ld") or rec.get("output_data_summery") or "").strip()) > 10
-        has_cdp_or_done = bool(
-            str(rec.get("cdp_company_name") or "").strip()
-            or str(rec.get("cdp_published_status") or "").strip()
+        has_terminal_or_done = bool(
+            str(rec.get("cdp_published_status") or "").strip()
             or str(rec.get("manual_team") or "").strip()
+            or str(rec.get("feed_verification") or "").strip()
+            or (
+                str(rec.get("cdp_company_name") or "").strip()
+                and str(rec.get("if_num") or "").strip()
+                and str(rec.get("feed_num") or "").strip()
+            )
         )
-        return has_summary and has_cdp_or_done
+        return has_summary and has_terminal_or_done
 
     def _pack_for_ram(self, rec: Dict[str, Any]) -> Dict[str, Any]:
         evict = self._should_evict_heavy_blobs(rec)

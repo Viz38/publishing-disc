@@ -477,8 +477,8 @@ def update_progress_file(current: int, total: int, success: int, fail: int, phas
     live_nim_count = nim_count if nim_count is not None else prev_prog.get('nim_count', 0)
     live_gemini_count = gemini_count if gemini_count is not None else prev_prog.get('gemini_count', 0)
 
-    # If phase is a scanning/polling check, 'current' is the cursor of scanned rows, NOT completed movements!
-    is_scan_phase = any(k in (phase or "") for k in ("Review", "Ingestion", "Checking", "Waiting", "Polling"))
+    # If phase is a scanning/polling/recovery check, 'current' is the cursor of scanned rows, NOT completed movements!
+    is_scan_phase = any(k in (phase or "") for k in ("Review", "Ingestion", "Checking", "Waiting", "Polling", "Recovery"))
     if is_scan_phase:
         live_tracxn_count = tracxn_count if tracxn_count is not None else prev_prog.get('tracxn_count', 0)
     else:
@@ -611,38 +611,54 @@ def is_row_fully_completed(row: list) -> bool:
     }
 
     # Non-retryable terminal exit: Scraper failed after both Tech Crawler and Waterfall Scraper were attempted
+    dom_k = str(row[0]).strip().lower()
+    c_rec = LOCAL_CACHE.get_record(dom_k) if 'LOCAL_CACHE' in globals() else None
+    c_rec = c_rec if isinstance(c_rec, dict) else {}
+
+    crawl_st = str((row[COL_CRAWLING_STATUS] if len(row) > COL_CRAWLING_STATUS else "") or c_rec.get("engineClearedStatus") or "").strip().upper()
+    if crawl_st in TERMINAL_SKIP_STATUSES:
+        return True
+
     if len(row) > COL_SCRAPING_STATUS and str(row[COL_SCRAPING_STATUS]).strip().upper() == "FAILED":
-        dom_k = str(row[0]).strip().lower()
-        c_rec = LOCAL_CACHE.get_record(dom_k) if 'LOCAL_CACHE' in globals() else None
-        signals = str((c_rec or {}).get("tc_signals") or "").strip().upper()
+        signals = str(c_rec.get("tc_signals") or (row[COL_TC_SIGNALS] if len(row) > COL_TC_SIGNALS else "") or "").strip().upper()
         if "WATERFALL_FAILED" in signals:
             return True
 
-    dom_k = str(row[0]).strip().lower()
-    c_rec = LOCAL_CACHE.get_record(dom_k) if 'LOCAL_CACHE' in globals() else None
-    sum_st = str((c_rec or {}).get("summary_status") or "").strip().upper()
+    # NO_CONTENT / FAILED_NO_CONTENT is terminal in Pass 1 / resume passes even after heavy-blob eviction
+    # (Tier 2 priority recovery explicitly opts in via force_rescrape=True after Tier 1 finishes).
+    sum_st = str(c_rec.get("summary_status") or "").strip().upper()
     if sum_st in ("NO_CONTENT", "FAILED_NO_CONTENT"):
-        raw_c = str((c_rec or {}).get("scrappingBeautySoup") or "").strip()
-        if len(raw_c) >= 50 and raw_c != "['Website is not working.']":
-            return True
-        return False
-
-    pub_st = str(row[COL_PUBLISHED_STATUS]).strip().upper() if len(row) > COL_PUBLISHED_STATUS else ""
-    if pub_st in ("PUBLISHED", "ALREADY_PUBLISHED", "REJECTED", "SNOOZED"):
         return True
 
-    cf_st_chk = str(row[OP_IDX_CF_IF_STATUS] or "").strip().upper() if len(row) > OP_IDX_CF_IF_STATUS else ""
-    if cf_st_chk == "SKIPPED_UNASSIGNABLE":
+    pub_st = str((row[COL_PUBLISHED_STATUS] if len(row) > COL_PUBLISHED_STATUS else "") or c_rec.get("cdp_published_status") or "").strip().upper()
+    if pub_st in ("PUBLISHED", "ALREADY_PUBLISHED", "REJECTED", "SNOOZED") or "SKIPPED" in pub_st:
         return True
 
-    # If SD and LD are present and Industry prediction is missing/failed on a non-terminal row, reattempt until Industry is generated.
-    sr_sd_chk = str(row[COL_SD] or "").strip() if len(row) > COL_SD else ""
-    sr_ld_chk = str(row[COL_LD] or "").strip() if len(row) > COL_LD else ""
-    if_num_chk = str(row[COL_IF_NUM] or "").strip().upper() if len(row) > COL_IF_NUM else ""
+    cf_st_chk = str((row[OP_IDX_CF_IF_STATUS] if len(row) > OP_IDX_CF_IF_STATUS else "") or c_rec.get("cf_if_status") or "").strip().upper()
+    if cf_st_chk in ("SKIPPED_UNASSIGNABLE", "SNOOZED", "MARKED_IRRELEVANT", "ESCALATED") or "SKIPPED" in cf_st_chk:
+        return True
+
+    feed_verif_chk = str((row[COL_FEED_VERIFICATION] if len(row) > COL_FEED_VERIFICATION else "") or c_rec.get("feed_verification") or "").strip().lower()
+    if feed_verif_chk.startswith("no"):
+        return True
+
+    # If SD and LD are present and Industry or Feed prediction is missing/failed on a non-terminal row,
+    # keep incomplete so Tier 1 NIM recovery reattempts until Industry & Feed are generated.
+    sr_sd_chk = str((row[COL_SD] if len(row) > COL_SD else "") or c_rec.get("sr_sd") or "").strip()
+    sr_ld_chk = str((row[COL_LD] if len(row) > COL_LD else "") or c_rec.get("sr_ld") or "").strip()
+    if_num_chk = str((row[COL_IF_NUM] if len(row) > COL_IF_NUM else "") or c_rec.get("if_num") or "").strip().upper()
+    feed_num_chk = str((row[COL_FEED_NUM] if len(row) > COL_FEED_NUM else "") or c_rec.get("feed_num") or "").strip().upper()
     if (
         cf_st_chk not in ("MARKED_IRRELEVANT", "ESCALATED", "SNOOZED", "MARKED_FOR_LATER")
         and is_valid_sd_ld(sr_sd_chk, sr_ld_chk)
         and if_num_chk in ("", "FAILED", "ERROR", "NONE", "NAN", "NULL")
+    ):
+        return False
+    if (
+        cf_st_chk not in ("MARKED_IRRELEVANT", "ESCALATED", "SNOOZED", "MARKED_FOR_LATER")
+        and is_valid_sd_ld(sr_sd_chk, sr_ld_chk)
+        and if_num_chk not in ("", "FAILED", "ERROR", "NONE", "NAN", "NULL", "22", "23", "MARKED_IRRELEVANT", "ESCALATED")
+        and feed_num_chk in ("", "FAILED", "ERROR", "NONE", "NAN", "NULL")
     ):
         return False
 
@@ -4864,18 +4880,10 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
                     if output_data_if:
                         output_data_if_llm_model = if_model
 
-                if not output_data_if and base_prompt_for_if and GEMINI_TOKEN:
-                    gem_if = await Gemini_API_ASYNC(input_data_for_if, GEMINI_TOKEN, session=session, call_type="if_pred")
-                    if isinstance(gem_if, dict):
-                        output_data_if_input_Token = gem_if.get("input_Token", "")
-                        output_data_if_thought_Token = gem_if.get("thinking_Token", "")
-                        output_data_if_cache_Token = gem_if.get("cached_Token", "")
-                        output_data_if_output_Token = gem_if.get("output_Token", "")
-                        output_data_if_total_Token = gem_if.get("total_Token", "")
-                        output_data_if_llm_model = gem_if.get("model", "")
-                        output_data_if = gem_if.get("output", "")
-                    elif isinstance(gem_if, str):
-                        output_data_if = gem_if
+                if not output_data_if:
+                    logging.warning(
+                        f"NIM IF prediction returned empty for {domain}; skipping Gemini fallback (will retry via NIM recovery)."
+                    )
             except Exception as error:
                 logging.error(f"IF Prediction failed for {domain}: {error}")
                 output_data_if = ""
@@ -5130,43 +5138,16 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
                     if output_data_feed:
                         output_data_feed_llm_model = feed_model
 
-                if not output_data_feed and base_prompt_for_feed:
-                    current_valid_dates = get_valid_dates()
-                    use_feed_cache = (
-                        GEMINI_TOKEN == token_for_feed_cache_id
-                        and clean_date(date_prompt_for_feed_cache_id) in current_valid_dates
-                        and status_for_feed_cache_id in ("Sucess", "Success")
-                        and base_prompt_for_feed_cache_id
+                if not output_data_feed:
+                    logging.warning(
+                        f"NIM Feed prediction returned empty for {domain}; skipping Gemini fallback (will retry via NIM recovery)."
                     )
-                    if use_feed_cache:
-                        try:
-                            output_data_feed = await Gemini_API_WITH_CACHE(input_sumry_for_feed, GEMINI_TOKEN, base_prompt_for_feed_cache_id, session=session, call_type="feed_pred")
-                        except Exception as e_fcache:
-                            logging.warning(f"⚠️ Feed Prediction Cache failed ({e_fcache}). Seamlessly falling back to direct Gemini_API_ASYNC for {domain}...")
-                            output_data_feed = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session, call_type="feed_pred")
-                    else:
-                        output_data_feed = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session, call_type="feed_pred")
-
-                    if isinstance(output_data_feed, dict) and not output_data_feed.get("output"):
-                        logging.warning(f"⚠️ Feed Prediction output empty. Retrying direct Gemini_API_ASYNC for {domain}...")
-                        output_data_feed = await Gemini_API_ASYNC(input_data_for_feed, GEMINI_TOKEN, session=session, call_type="feed_pred")
-
-                    if isinstance(output_data_feed, dict):
-                        output_data_feed_input_Token = output_data_feed.get("input_Token", "")
-                        output_data_feed_thought_Token = output_data_feed.get("thinking_Token", "")
-                        output_data_feed_cache_Token = output_data_feed.get("cached_Token", "")
-                        output_data_feed_output_Token = output_data_feed.get("output_Token", "")
-                        output_data_feed_total_Token = output_data_feed.get("total_Token", "")
-                        output_data_feed_llm_model = output_data_feed.get("model", "")
-                        output_data_feed = output_data_feed.get("output", "")
-                    elif not isinstance(output_data_feed, str):
-                        output_data_feed = ""
 
                 print("output_data_feed - ")
                 print(output_data_feed)
 
             except Exception as e:
-                logging.error(f"Gemini API (Feed) failed: {e}")
+                logging.error(f"NIM API (Feed) failed: {e}")
                 output_data_feed = ""
                 output_data_feed_input_Token = ""
                 output_data_feed_thought_Token = ""
@@ -5260,6 +5241,9 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
 
     # Single-pass Feed Check using cleaned scraped raw data (falling back to LD only if raw data is absent)
     feed_check_result = safe_str(row[COL_FEED_VERIFICATION]).strip() if len(row) > COL_FEED_VERIFICATION else ""
+    if not feed_check_result and isinstance(c_rec_ai, dict):
+        feed_check_result = safe_str(c_rec_ai.get("feed_verification")).strip()
+    feed_check_was_cached = bool(feed_check_result)
     if feed_check_result:
         feed_check_result = parse_feed_check_verdict(feed_check_result)
     feed_check_input = (input_data_summery or final_raw_data or ld_for_predictions or "").strip()
@@ -5284,12 +5268,14 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
     # 3-Try Feed Check Recovery: on Feed Check "No", regenerate Industry -> Feed -> Feed Check
     # up to 2 additional times (3 total tries including initial) at temperature=0.0, appending
     # previously rejected (Industry, Feed) pairs so the models consider alternative classifications.
+    # Strictly skipped if feed_check_result was already cached from a prior pass (preserves Gemini cost cap).
     try:
         _max_fc_tries = max(1, min(3, int(os.getenv("FEED_CHECK_MAX_ATTEMPTS", "3") or 3)))
     except Exception:
         _max_fc_tries = 3
     if (
-        feed_check_result.strip().lower().startswith("no")
+        not feed_check_was_cached
+        and feed_check_result.strip().lower().startswith("no")
         and _max_fc_tries > 1
         and mode not in ("phase1", "phase2", "phase3")
         and EXTRACTING_SHEET_NAME != IF_EXTRACTING_SHEET_NAME
@@ -5357,9 +5343,6 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
                         ),
                     )
                     _new_if_raw = _nim_if_r.get("output", "") if isinstance(_nim_if_r, dict) else str(_nim_if_r or "").strip()
-                if not _new_if_raw and _bp_if_retry and GEMINI_TOKEN:
-                    _gem_if_r = await Gemini_API_ASYNC(_in_if_retry, GEMINI_TOKEN, session=session, call_type="if_pred")
-                    _new_if_raw = _gem_if_r.get("output", "") if isinstance(_gem_if_r, dict) else str(_gem_if_r or "")
             except Exception as _r_if_err:
                 logging.warning(f"Feed Check Retry {retry_idx} IF regeneration failed for {domain}: {_r_if_err}")
                 break
@@ -5434,9 +5417,6 @@ async def Extract_AI_Engine_Output(row,raw_data_beat_soup,SHEET_ID, EXTRACTING_S
                         ),
                     )
                     _new_feed_raw = _nim_fd_r.get("output", "") if isinstance(_nim_fd_r, dict) else str(_nim_fd_r or "").strip()
-                if not _new_feed_raw and GEMINI_TOKEN:
-                    _gem_fd_r = await Gemini_API_ASYNC(_in_feed_r, GEMINI_TOKEN, session=session, call_type="feed_pred")
-                    _new_feed_raw = _gem_fd_r.get("output", "") if isinstance(_gem_fd_r, dict) else str(_gem_fd_r or "")
             except Exception as _r_fd_err:
                 logging.warning(f"Feed Check Retry {retry_idx} Feed regeneration failed for {domain}: {_r_fd_err}")
                 break
@@ -6059,7 +6039,8 @@ async def Integrated_Process_domain(
     created_timestamp=None,
     mode="full",
     write_to_sheet=True,
-    precomputed_summary=None
+    precomputed_summary=None,
+    force_rescrape=False
 ):
     async with semaphore:
         try:
@@ -6071,15 +6052,24 @@ async def Integrated_Process_domain(
                 if is_5am_ist_cutoff():
                     logging.warning(f"⏰ 12:00 AM IST cutoff reached before processing {domain}. Halting.")
                     return None
-                # After 23:00 IST, allow ONLY already-scraped rows to pass through to predictions/writes; never initiate new scrapes
+                if force_rescrape:
+                    logging.info(f"⏰ [23:00 IST Scraping Cutoff] Skipping Tier-2 rescrape for {domain}.")
+                    return None
+                # After 23:00 IST, allow ONLY already-scraped rows (or rows with existing SD/LD) to pass through to predictions/writes
                 _c_pre = LOCAL_CACHE.get_record(domain) if 'LOCAL_CACHE' in globals() else None
                 _raw_pre = safe_str((_c_pre or {}).get("scrappingBeautySoup")).strip()
-                if len(_raw_pre) < 50:
+                _sd_pre = safe_str((rowData[COL_SD] if len(rowData) > COL_SD else "") or (_c_pre or {}).get("sr_sd")).strip()
+                _ld_pre = safe_str((rowData[COL_LD] if len(rowData) > COL_LD else "") or (_c_pre or {}).get("sr_ld")).strip()
+                _has_pre_sum = bool(precomputed_summary) or is_valid_sd_ld(_sd_pre, _ld_pre)
+                if len(_raw_pre) < 50 and not _has_pre_sum:
                     logging.info(f"⏰ [23:00 IST Scraping Cutoff] Skipping unscraped domain {domain}.")
                     return None
 
             # 0. Local CSV Redundancy Cache Hydration & Direct Write Check
-            rowData, can_direct_write = LOCAL_CACHE.hydrate_row_from_cache(domain, rowData)
+            if not force_rescrape:
+                rowData, can_direct_write = LOCAL_CACHE.hydrate_row_from_cache(domain, rowData)
+            else:
+                can_direct_write = False
             if can_direct_write and mode == "full":
                 logging.info(f"✨ [Local CSV Cache Hit] {domain} is fully completed in local cache and missing in sheet. Writing directly to sheet!")
                 full_62 = LOCAL_CACHE.build_57col_write_row(domain, rowData)
@@ -6153,10 +6143,48 @@ async def Integrated_Process_domain(
                     logging.warning(f"Snooze ({days}d) warning for {domain}: {sn_err}")
                 return ""
 
-            existing_raw_data = safe_str(c_rec_ip.get("scrappingBeautySoup")).strip()
-            if existing_raw_data and len(existing_raw_data) >= 50 and existing_raw_data != "['Website is not working.']":
+            existing_raw_data = "" if force_rescrape else safe_str(c_rec_ip.get("scrappingBeautySoup")).strip()
+            existing_sum_st = safe_str(c_rec_ip.get("summary_status")).strip().upper()
+            existing_sd_ip = safe_str((rowData[COL_SD] if len(rowData) > COL_SD else "") or c_rec_ip.get("sr_sd")).strip()
+            existing_ld_ip = safe_str((rowData[COL_LD] if len(rowData) > COL_LD else "") or c_rec_ip.get("sr_ld") or c_rec_ip.get("output_data_summery")).strip()
+            has_existing_sd_ld = bool(
+                (isinstance(precomputed_summary, dict) and safe_str(precomputed_summary.get("ld") or precomputed_summary.get("summary")).strip())
+                or (isinstance(precomputed_summary, str) and len(precomputed_summary.strip()) > 10)
+                or is_valid_sd_ld(existing_sd_ip, existing_ld_ip)
+            )
+            if not force_rescrape and existing_sum_st in ("NO_CONTENT", "FAILED_NO_CONTENT") and not has_existing_sd_ld:
+                logging.info(f"Skipping {domain} (already terminal {existing_sum_st}; avoiding redundant Waterfall rescrape).")
+                return {
+                    "tc_status": tc_status or "FAILED",
+                    "domain": domain,
+                    "row": row,
+                    "tc_job_id": tc_job_id,
+                    "summary_status": existing_sum_st,
+                    "summary": "",
+                    "rowData": rowData,
+                }
+            if not force_rescrape and existing_raw_data and len(existing_raw_data) >= 50 and existing_raw_data != "['Website is not working.']":
                 home_body = existing_raw_data
                 scrappingBeautySoup = existing_raw_data
+                status_code = ""
+            elif not force_rescrape and has_existing_sd_ld:
+                # Heavy raw blob may have been evicted from RAM after SD/LD succeeded; never re-scrape website on resume!
+                fallback_ld = existing_ld_ip or (
+                    safe_str(precomputed_summary.get("ld") or precomputed_summary.get("summary")).strip()
+                    if isinstance(precomputed_summary, dict)
+                    else safe_str(precomputed_summary).strip()
+                )
+                home_body = fallback_ld
+                scrappingBeautySoup = fallback_ld
+                status_code = ""
+            elif force_rescrape:
+                # Tier 2 Priority Waterfall Re-Scrape Recovery: bypass Tech Crawler & stale cache flags, go straight to Waterfall
+                engineClearedStatus = ""
+                tc_job_id = ""
+                tc_error_code = ""
+                tc_error_reason = ""
+                home_body = ""
+                scrappingBeautySoup = ""
                 status_code = ""
             elif engineClearedStatus.strip().upper() in TERMINAL_SKIP_STATUSES:
                 cls_up = engineClearedStatus.strip().upper()
@@ -6228,6 +6256,11 @@ async def Integrated_Process_domain(
                             "start_col": COL_CRAWLING_STATUS + 1,
                         }
             wf_only_mode = is_waterfall_only_today(_SHEET_DIR)
+            if force_rescrape:
+                # Tier 2 Priority Waterfall Re-Scrape Recovery: skip TC & stale S3 pointers, go straight to WaterfallScraper
+                wf_only_mode = True
+                tc_s3_markdown = ""
+                tc_s3_html = ""
             scraping_strategy = get_scraping_strategy()
             just_generated_tc = False
             local_first_attempted = False
@@ -6541,7 +6574,8 @@ async def Integrated_Process_domain(
 
             # 4. Mandatory Waterfall Scraper Fallback (in TC_SINGLE_CHECK_MODE, runs immediately even if TC was PROCESSING):
             # If home_body is empty or < 400 chars (sparse/JS shell), check if we should fall back to Waterfall.
-            if not home_body or len(home_body.strip()) < 400:
+            # Never re-scrape on resume if valid SD/LD already exists (unless explicitly force_rescrape=True in Tier 2).
+            if (force_rescrape or not has_existing_sd_ld) and (not home_body or len(home_body.strip()) < 400):
                 tc_elapsed_sec = (time.time() - created_timestamp) if created_timestamp else 0.0
                 tc_timed_out = bool(tc_job_id and tc_elapsed_sec >= getattr(TechCrawlerClient, "MAX_POLL_DURATION_SEC", 10800))
                 if not should_fallback_to_waterfall_after_tc(
@@ -6672,7 +6706,7 @@ async def Integrated_Process_domain(
                             "updated_at": datetime.datetime.now().strftime("%d/%b/%Y %H:%M:%S"),
                         })
 
-            if not scrappingBeautySoup or len(str(scrappingBeautySoup).strip()) < 400:
+            if (force_rescrape or not has_existing_sd_ld) and (not scrappingBeautySoup or len(str(scrappingBeautySoup).strip()) < 400):
                 logging.info(
                     f"Skipping downstream predictions for {domain}: final raw_data < 400 chars ({len(str(scrappingBeautySoup or '').strip())})."
                 )
@@ -7137,12 +7171,27 @@ async def Integrated_Process_domain(
                 _is_escalated_case(output_data_if, output_data_feed, cf_if_status)
                 and cdp_pub_status != "Published"
             )
+            # Transient NIM failure guard: if NIM failed at SD/LD, IF, or Feed generation on a
+            # non-terminal working website, do NOT prematurely snooze (30d) or lock into Manual
+            # so Post-Pass-1 Tier 1 NIM Recovery can retry NIM for free before midnight cutoffs.
+            is_transient_nim_failure = bool(
+                (str(summary_status or "").strip().upper() == "FAILED")
+                or (
+                    is_valid_sd_ld(sr_sd, sr_ld)
+                    and not classify_terminal_if_action(output_data_if)
+                    and (
+                        not safe_str(output_data_if).strip()
+                        or not safe_str(final_feed_name).strip()
+                    )
+                )
+            )
 
             # Automation attempted (Non-P0) - unable to publish (missing data points / Feed Check No) -> snooze 30 days
             if (
                 not row_is_p0
                 and not is_feed_yes_insufficient_cdp
                 and not is_escalated_manual
+                and not is_transient_nim_failure
                 and mode == "full"
                 and cdp_pub_status != "Published"
                 and str(cf_if_status).strip().upper() not in ("SNOOZED", "MARKED_IRRELEVANT", "ESCALATED", "SKIPPED_UNASSIGNABLE", "SKIPPED (NO COMPANY NAME)", "SKIPPED (INSUFFICIENT CDP)")
@@ -7187,14 +7236,14 @@ async def Integrated_Process_domain(
             # Manual Curation routing:
             #   - All ESCALATED cases route to Discovery - Manual irrespective of P0/Non-P0
             #   - Feed Check == "Yes" + insufficient CDP routes to CPT - Manual irrespective of P0/Non-P0
-            #   - P0 failures route via classify_manual_team_with_reason()
+            #   - P0 failures route via classify_manual_team_with_reason() (deferred on transient NIM failures so Tier 1 retries first)
             if is_escalated_manual:
                 manual_team_str = "Discovery - Manual"
                 manual_reason_str = f"Escalated ({output_data_if or output_data_feed or cf_if_status})"
             elif is_feed_yes_insufficient_cdp:
                 manual_team_str = "CPT - Manual"
                 manual_reason_str = "Missing: " + ", ".join(_missing_cdp_list)
-            elif row_is_p0 and cdp_pub_status != "Published":
+            elif row_is_p0 and cdp_pub_status != "Published" and not is_transient_nim_failure:
                 manual_team_str, manual_reason_str = classify_manual_team_with_reason(
                     engineClearedStatus or "DONE",
                     tc_status,
@@ -9958,71 +10007,219 @@ async def _run_pipeline_core(start_row: int = None, mode: str = None, sheet_id: 
                 logging.error(f"Error in Process_Review_Caller: {e}")
                 raise
 
-        # Pre-4:00 AM IST Retry Loop: Retries all previously failed phases EXCEPT Tech Crawler (capped to prevent runaway loops)
-        retry_round = 0
-        prev_failed_candidates = None
-        while is_before_4am_ist() and retry_round < 3 and not os.path.exists(STOP_FILE) and mode_arg in ("full", "phase2", "phase3", "phase4"):
-            retry_round += 1
-            logging.info(f"Checking for previously failed phase domains to retry before 4:00 AM IST (Round {retry_round}/3)...")
-            try:
-                pf_retry = await read_sheet_data(client, active_sheet_id, CF_EXTRACTING_SHEET_NAME, start_row=start_row_arg)
-            except Exception as e_rf:
-                logging.warning(f"Could not read sheet data for retry loop: {e_rf}")
-                break
+        # Post-Pass-1 2-Tier Idle Recovery Loop (runs until nightly cutoffs):
+        #   Tier 1 (up to 23:30 IST): Retry ALL domains with scraped data where NIM failed at any stage
+        #                             (respecting terminal states & Gemini Feed Check retry constraints).
+        #   Tier 2 (after Tier 1 == 0 AND before 23:00 IST): Re-attempt recoverable scraping failures via
+        #                             WaterfallScraper in strict recoverability priority (1: timeout/5xx ->
+        #                             2: WAF/403/429 -> 3: thin JS shell <400c; never DNS/parked/redirect/404).
+        if not os.path.exists(STOP_FILE) and mode_arg in ("full", "phase2", "phase3"):
+            from common.recovery_scheduler import (
+                select_nim_recovery_candidates,
+                select_priority_scrape_recovery_candidates,
+            )
 
-            if not pf_retry:
-                break
+            max_nim_attempts = max(1, int(os.getenv("POST_PASS1_MAX_NIM_ATTEMPTS", "5") or 5))
+            max_stagnant_nim = max(1, int(os.getenv("POST_PASS1_MAX_STAGNANT_NIM_ROUNDS", "3") or 3))
+            max_scrape_attempts = max(1, int(os.getenv("POST_PASS1_MAX_SCRAPE_ATTEMPTS", "2") or 2))
+            scrape_chunk_size = max(10, int(os.getenv("POST_PASS1_SCRAPE_CHUNK_SIZE", "40") or 40))
 
-            failed_candidates = 0
-            for r in pf_retry:
-                if not r or not r[0] or (is_row_fully_completed(r) and not is_row_hashtags_missing(r)):
-                    continue
-                dom_k = safe_str(r[0]).strip().lower()
-                c_rec = LOCAL_CACHE.get_record(dom_k) if 'LOCAL_CACHE' in globals() else None
-                tc_st = (safe_str(r[COL_SCRAPING_STATUS]) if len(r) > COL_SCRAPING_STATUS else str((c_rec or {}).get("tc_status") or "")).strip().upper()
-                raw_d = str((c_rec or {}).get("scrappingBeautySoup") or "").strip()
-                # Strictly skip Tech Crawler failures per explicit requirement ("except TC")
-                if tc_st != "SUCCESS" and not raw_d:
-                    continue
+            nim_attempts_map: Dict[str, int] = {}
+            scrape_attempts_map: Dict[str, int] = {}
+            stagnant_nim_rounds = 0
+            any_recovered_since_review = False
+            recovery_cycle = 0
 
-                nim_st = str((c_rec or {}).get("summary_status") or "").strip().upper()
-                nim_sum = (str((c_rec or {}).get("output_data_summery") or "") or safe_str(r[COL_LD] if len(r) > COL_LD else "")).strip()
-                gemini_feed = safe_str(r[OP_IDX_FEED_NUM]).strip() if len(r) > OP_IDX_FEED_NUM else ""
-                write_st = safe_str(r[OP_IDX_CF_IF_STATUS]).strip().upper() if len(r) > OP_IDX_CF_IF_STATUS else ""
+            rec_connector = aiohttp.TCPConnector(limit=100, ttl_dns_cache=300, ssl=False)
+            async with aiohttp.ClientSession(connector=rec_connector) as rec_session:
+                while not os.path.exists(STOP_FILE) and not is_5am_ist_cutoff() and not is_nim_drain_cutoff_window():
+                    recovery_cycle += 1
+                    try:
+                        pf_rec = await read_sheet_data(client, active_sheet_id, CF_EXTRACTING_SHEET_NAME, start_row=start_row_arg)
+                    except Exception as e_rf:
+                        logging.warning(f"Could not read sheet data for Post-Pass-1 recovery cycle {recovery_cycle}: {e_rf}")
+                        break
+                    if not pf_rec:
+                        break
 
-                if nim_st == "FAILED" or len(nim_sum) <= 10 or not gemini_feed or gemini_feed in ("FAILED", "ERROR") or write_st in ("FALSE", "ERROR", "") or is_row_hashtags_missing(r):
-                    failed_candidates += 1
-
-            if failed_candidates == 0:
-                logging.info(f"No previously failed phase rows remaining to retry before 4:00 AM IST.")
-                break
-            if prev_failed_candidates is not None and failed_candidates >= prev_failed_candidates:
-                logging.info(
-                    f"🛑 [Pre-4AM Retry Round {retry_round}] Stagnated ({failed_candidates} >= {prev_failed_candidates} failed rows). Stopping retry loop."
-                )
-                break
-            prev_failed_candidates = failed_candidates
-
-            logging.info(f"🔄 [Pre-4AM Retry Round {retry_round}] Found {failed_candidates} eligible previously failed rows. Executing retry pass...")
-            try:
-                if mode_arg != "phase4":
-                    await Integrated_Extract_domains(
-                        client, active_sheet_id, CF_EXTRACTING_SHEET_NAME,
-                        cache_id_IF_Prediction, token_IF_Prediction, date_IF_Prediction,
-                        status_IF_Prediction, exp_date_IF_Prediction, config_funnel_prompt,
-                        config_funnel_id_prompt, config_funnel_name_prompt,
-                        config_funnel_name_Feed_Cached_prompt, config_funnel_name_Feed_Cached_API_Token,
-                        config_funnel_name_Feed_Cached_Model, config_funnel_name_Feed_Cached_Gen_Date,
-                        config_funnel_name_Feed_Cached_Final_Status, token_rotator=token_rotator,
-                        start_row_num=start_row_arg, mode=mode_arg
+                    # --- TIER 1: NIM Recovery on all scraped domains where NIM failed at any stage ---
+                    nim_cands = select_nim_recovery_candidates(
+                        pf_rec,
+                        start_row_num=start_row_arg,
+                        get_cache=lambda d: LOCAL_CACHE.get_record(d) if 'LOCAL_CACHE' in globals() else None,
+                        attempts_map=nim_attempts_map,
+                        max_attempts=max_nim_attempts,
                     )
-                if not os.path.exists(STOP_FILE) and not is_5am_ist_cutoff():
-                    await Process_Review_Caller(client, mainheaders, active_sheet_id, CF_EXTRACTING_SHEET_NAME, start_row_num=start_row_arg, mode=mode_arg)
-            except Exception as e_ret:
-                logging.error(f"Error during pre-4AM retry pass: {e_ret}")
-                break
 
-            await asyncio.sleep(5)
+                    if nim_cands and stagnant_nim_rounds < max_stagnant_nim:
+                        stage_counts: Dict[str, int] = {}
+                        for _c in nim_cands:
+                            stage_counts[_c["stage"]] = stage_counts.get(_c["stage"], 0) + 1
+                        logging.info(
+                            f"🔄 [Post-Pass-1 Tier 1 NIM Recovery | Cycle {recovery_cycle}] "
+                            f"Retrying {len(nim_cands)} scraped domains with NIM/downstream failures ({stage_counts})..."
+                        )
+                        update_progress_file(
+                            0, len(pf_rec), 0, 0,
+                            phase=f"Post-Pass-1 Tier 1: NIM Recovery ({len(nim_cands)} remaining)",
+                            stage_details=f"Tier 1 NIM Recovery cycle {recovery_cycle}: {stage_counts}",
+                            mode=mode_arg,
+                            force=True,
+                        )
+                        nim_sem_rec = asyncio.Semaphore(max(6, min(18, len(nim_cands))))
+
+                        async def _run_tier1_one(cand: Dict[str, Any]):
+                            if os.path.exists(STOP_FILE) or is_5am_ist_cutoff() or is_nim_drain_cutoff_window():
+                                return
+                            dom_c = cand["domain"]
+                            nim_attempts_map[dom_c] = nim_attempts_map.get(dom_c, 0) + 1
+                            try:
+                                await Integrated_Process_domain(
+                                    rec_session,
+                                    cand["row"][0],
+                                    cand["row_num"],
+                                    client,
+                                    nim_sem_rec,
+                                    list(cand["row"]),
+                                    active_sheet_id,
+                                    CF_EXTRACTING_SHEET_NAME,
+                                    cache_id_IF_Prediction,
+                                    token_IF_Prediction,
+                                    date_IF_Prediction,
+                                    status_IF_Prediction,
+                                    exp_date_IF_Prediction,
+                                    config_funnel_prompt,
+                                    config_funnel_id_prompt,
+                                    config_funnel_name_prompt,
+                                    config_funnel_name_Feed_Cached_prompt,
+                                    config_funnel_name_Feed_Cached_API_Token,
+                                    config_funnel_name_Feed_Cached_Model,
+                                    config_funnel_name_Feed_Cached_Gen_Date,
+                                    config_funnel_name_Feed_Cached_Final_Status,
+                                    token_rotator,
+                                    mode=mode_arg,
+                                    write_to_sheet=True,
+                                    force_rescrape=False,
+                                )
+                            except Exception as t1_err:
+                                logging.warning(f"Tier 1 NIM recovery error for {dom_c}: {t1_err}")
+
+                        await asyncio.gather(*(_run_tier1_one(c) for c in nim_cands), return_exceptions=True)
+                        any_recovered_since_review = True
+
+                        # Re-evaluate how many NIM candidates actually progressed
+                        try:
+                            pf_after_t1 = await read_sheet_data(client, active_sheet_id, CF_EXTRACTING_SHEET_NAME, start_row=start_row_arg)
+                        except Exception:
+                            pf_after_t1 = pf_rec
+                        remaining_t1 = select_nim_recovery_candidates(
+                            pf_after_t1,
+                            start_row_num=start_row_arg,
+                            get_cache=lambda d: LOCAL_CACHE.get_record(d) if 'LOCAL_CACHE' in globals() else None,
+                            attempts_map=nim_attempts_map,
+                            max_attempts=max_nim_attempts,
+                        )
+                        if len(remaining_t1) < len(nim_cands):
+                            stagnant_nim_rounds = 0
+                            logging.info(
+                                f"✅ [Post-Pass-1 Tier 1] Recovered {len(nim_cands) - len(remaining_t1)}/{len(nim_cands)} domains "
+                                f"({len(remaining_t1)} remaining)."
+                            )
+                        else:
+                            stagnant_nim_rounds += 1
+                            cooldown_s = min(120, 30 * stagnant_nim_rounds)
+                            logging.info(
+                                f"⏳ [Post-Pass-1 Tier 1] Stagnant round {stagnant_nim_rounds}/{max_stagnant_nim} "
+                                f"({len(remaining_t1)} still pending). Cooling down {cooldown_s}s..."
+                            )
+                            for _ in range(cooldown_s):
+                                if os.path.exists(STOP_FILE) or is_5am_ist_cutoff() or is_nim_drain_cutoff_window():
+                                    break
+                                await asyncio.sleep(1)
+                        continue
+
+                    # --- TIER 2: Priority Waterfall Re-Scrape Recovery (ONLY after Tier 1 is empty & before 23:00 IST) ---
+                    if is_pre_cutoff_window() or mode_arg != "full":
+                        logging.info(
+                            "🏁 [Post-Pass-1 Recovery] Tier 1 complete and scraping cutoff active (or non-full mode). Finishing recovery."
+                        )
+                        break
+
+                    scrape_cands = select_priority_scrape_recovery_candidates(
+                        pf_rec,
+                        start_row_num=start_row_arg,
+                        get_cache=lambda d: LOCAL_CACHE.get_record(d) if 'LOCAL_CACHE' in globals() else None,
+                        attempts_map=scrape_attempts_map,
+                        max_attempts=max_scrape_attempts,
+                    )
+                    if not scrape_cands:
+                        logging.info("🏁 [Post-Pass-1 Recovery] Both Tier 1 (NIM) and Tier 2 (Waterfall) have 0 recoverable candidates. Done.")
+                        break
+
+                    chunk = scrape_cands[:scrape_chunk_size]
+                    prio_counts: Dict[int, int] = {}
+                    for _sc in chunk:
+                        prio_counts[_sc["priority"]] = prio_counts.get(_sc["priority"], 0) + 1
+                    logging.info(
+                        f"🌊 [Post-Pass-1 Tier 2 Priority Waterfall Recovery | Cycle {recovery_cycle}] "
+                        f"Re-scraping chunk of {len(chunk)}/{len(scrape_cands)} domains (priorities={prio_counts})..."
+                    )
+                    update_progress_file(
+                        0, len(pf_rec), 0, 0,
+                        phase=f"Post-Pass-1 Tier 2: Priority Waterfall Recovery ({len(scrape_cands)} eligible)",
+                        stage_details=f"Tier 2 chunk {len(chunk)}/{len(scrape_cands)} | priorities {prio_counts}",
+                        mode=mode_arg,
+                        force=True,
+                    )
+                    t2_sem = asyncio.Semaphore(max(4, min(12, len(chunk))))
+
+                    async def _run_tier2_one(cand: Dict[str, Any]):
+                        if os.path.exists(STOP_FILE) or is_5am_ist_cutoff() or is_pre_cutoff_window():
+                            return
+                        dom_c = cand["domain"]
+                        scrape_attempts_map[dom_c] = scrape_attempts_map.get(dom_c, 0) + 1
+                        try:
+                            await Integrated_Process_domain(
+                                rec_session,
+                                cand["row"][0],
+                                cand["row_num"],
+                                client,
+                                t2_sem,
+                                list(cand["row"]),
+                                active_sheet_id,
+                                CF_EXTRACTING_SHEET_NAME,
+                                cache_id_IF_Prediction,
+                                token_IF_Prediction,
+                                date_IF_Prediction,
+                                status_IF_Prediction,
+                                exp_date_IF_Prediction,
+                                config_funnel_prompt,
+                                config_funnel_id_prompt,
+                                config_funnel_name_prompt,
+                                config_funnel_name_Feed_Cached_prompt,
+                                config_funnel_name_Feed_Cached_API_Token,
+                                config_funnel_name_Feed_Cached_Model,
+                                config_funnel_name_Feed_Cached_Gen_Date,
+                                config_funnel_name_Feed_Cached_Final_Status,
+                                token_rotator,
+                                mode="full",
+                                write_to_sheet=True,
+                                force_rescrape=True,
+                            )
+                        except Exception as t2_err:
+                            logging.warning(f"Tier 2 Waterfall recovery error for {dom_c}: {t2_err}")
+
+                    await asyncio.gather(*(_run_tier2_one(c) for c in chunk), return_exceptions=True)
+                    any_recovered_since_review = True
+                    # Reset NIM stagnation counter so any newly scraped domains that hit NIM failures get Tier 1 priority next
+                    stagnant_nim_rounds = 0
+                    await asyncio.sleep(2)
+
+            if any_recovered_since_review and not os.path.exists(STOP_FILE) and not is_5am_ist_cutoff() and not is_tracxn_write_cutoff_window():
+                try:
+                    await Process_Review_Caller(client, mainheaders, active_sheet_id, CF_EXTRACTING_SHEET_NAME, start_row_num=start_row_arg, mode=mode_arg)
+                except Exception as e_rev_rec:
+                    logging.warning(f"Post-Pass-1 final Process_Review_Caller warning: {e_rev_rec}")
 
         # Dynamic Completion Metric Calculation — Zero Hardcoded Values
         try:

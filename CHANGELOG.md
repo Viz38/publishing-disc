@@ -1,6 +1,33 @@
 # CHANGELOG
 All notable changes to this project are documented here.
 
+## [2026-12-26] Add Separate FWD & OR Serper Credits KPI Card to Operations Dashboard
+Files changed:
+- `status_dashboard.gs`
+Reason:
+Expanded the top KPI bar on both `FWD Engine` (`gid=1570465616`) and `OR Engine` (`gid=2106361058`) tabs of the Operations Dashboard (`1eVKXWnGNsHp8WmoqXo8Pz-mB6f7V7xGleMfd7CcahSA`) from 6 to 7 cards (`K4:L5` Active NIM Keys, `M4:N5` Serper Credits, `O4:X5` Active Gemini Keys). Added `fetchSerperCredits_()` and `formatSerperCreditsCard_()` backed by separate Script Properties (`SERPER_API_KEY` for FWD Engine, `OR_SERPER_API_KEY` for OR Engine) with color-coded low/zero credit alerts and pre-clear fallback preservation of existing `M5` values. Pushed via `clasp` (`11P99Kmn-Eg1m4dylSR924ekGcY0OMWcsVYiJrDo48ThEAZD4ynBsaqex`).
+Related tests:
+- `Temp_Test/test_serper_credits_dashboard.py`, `Temp_Test/test_waterfall_pages_and_ie_format.py`
+
+## [2026-12-26] Fix Resume Rescrape Loop, Remove NIM Gemini Fallbacks, Add 2-Tier Post-Pass-1 Recovery, Credit Circuit Breaker & Midnight Tracker Rollover
+Files changed:
+- `common/pipeline_engine.py`
+- `common/local_cache.py`
+- `common/recovery_scheduler.py` (new)
+- `common/external_api_tracker.py`
+- `common/cpt_extractor.py`
+- `common/cdp_integration.py`
+Reason:
+1. Eliminated the Pass-1/resume Waterfall rescrape loop: updated `is_row_fully_completed()` and `Integrated_Process_domain()` in `common/pipeline_engine.py` so evicted `NO_CONTENT`/`FAILED_NO_CONTENT`, `TERMINAL_SKIP_STATUSES` (`PARKED`/`NOT WORKING`/`REDIRECTION`), `SKIPPED*` CDP/movement rows, `Feed Check: No`, and rows already holding valid SD/LD never trigger redundant Waterfall/Camoufox re-scraping on resume. Updated `LocalSheetCache._should_evict_heavy_blobs()` to retain compressed scraped text in RAM when `summary_status == "FAILED"` so NIM recovery never needs to re-scrape.
+2. Removed all 4 Gemini fallback call sites from NIM prediction stages (Industry prediction, Feed prediction, and Feed Check 3-Try IF/Feed regeneration) in `Extract_AI_Engine_Output`, keeping paid Gemini strictly on Feed Verification (`run_feed_check_verification_async`) with cache hydration (`LOCAL_CACHE.feed_verification`) so Feed Check retries never exceed configured Gemini limits. Guarded transient NIM failures (`is_transient_nim_failure`) against premature 30-day Non-P0 snoozing or manual lock-in before recovery runs.
+3. Added `common/recovery_scheduler.py` and wired a 2-tier Post-Pass-1 recovery loop into `common/pipeline_engine.py` `main()`:
+   - Tier 1 (up to 23:30 IST): iteratively retries all domains with scraped content / SD-LD where NIM failed at any stage (`nim_sd_ld -> nim_if -> nim_feed -> post_nim_feed_check -> post_nim_cdp_publish`), strictly honoring Gemini Feed Check constraints.
+   - Tier 2 (only after Tier 1 has 0 pending domains and before 23:00 IST scraping cutoff): re-attempts recoverable scraping failures via WaterfallScraper (`force_rescrape=True`) ordered strictly by recoverability priority (1: transient timeout/5xx/generic -> 2: WAF/403/429/Cloudflare -> 3: thin JS shell `<400` chars; never DNS dead, parked, redirecting, 404/410, or NIM `NO_DATA`), looping back to Tier 1 immediately if newly scraped domains hit NIM failures.
+4. Added a shared credit-exhaustion circuit breaker (`is_credit_exhausted_response`, `trip_provider_circuit`, `is_provider_circuit_open`, `reset_provider_circuit`) in `common/external_api_tracker.py` and wired it into `common/cpt_extractor.py` and `common/cdp_integration.py` to cool down Serper (`HTTP 400 Not enough credits`) and CompanyEnrich (`HTTP 402 Insufficient credit balance`) for 30 minutes instead of wasting latency on thousands of dead calls.
+5. Fixed automatic midnight IST date rollover in `common/external_api_tracker.py` (`pinned_date` flag) so long-running processes flush and switch to the new IST date file at `00:00 IST` without restart.
+Related tests:
+- `Temp_Test/test_dec25_fixes.py`, `Temp_Test/test_external_api_tracker.py`, `Temp_Test/test_company_name_only_gate.py`, `Temp_Test/test_key_rebalancer_and_browser_gen.py`
+
 ## [2026-12-24] Fix Operations Dashboard Feed Predicted Denominator (Feed / Industry Predicted)
 Files changed:
 - `status_dashboard.gs`

@@ -41,6 +41,8 @@ var STATUS_CONFIG = {
   AUTH_TOKEN: PropertiesService.getScriptProperties().getProperty('SERVICE_AUTH_TOKEN') || '',
   CF_ACCESS_CLIENT_ID: PropertiesService.getScriptProperties().getProperty('CF_ACCESS_CLIENT_ID') || '',
   CF_ACCESS_CLIENT_SECRET: PropertiesService.getScriptProperties().getProperty('CF_ACCESS_CLIENT_SECRET') || '',
+  SERPER_API_KEY: PropertiesService.getScriptProperties().getProperty('SERPER_API_KEY') || '',
+  OR_SERPER_API_KEY: PropertiesService.getScriptProperties().getProperty('OR_SERPER_API_KEY') || '',
 
   FWD_SHEET_NAME: 'FWD Engine',
   OR_SHEET_NAME: 'OR Engine',
@@ -657,6 +659,69 @@ function fetchActiveRosterCounts() {
  * Main execution entrypoint: Refreshes BOTH "FWD Engine" and "OR Engine" dashboards.
  * Keeps exact function name so the existing 15-minute Apps Script trigger stays intact.
  */
+/**
+ * Queries Serper account credit balance (`GET https://google.serper.dev/account`).
+ * Returns { ok: boolean, balance: number|null }. Never throws on missing key or network errors.
+ */
+function fetchSerperCredits_(apiKey) {
+  var key = String(apiKey || '').trim();
+  if (!key) {
+    return { ok: false, balance: null };
+  }
+  try {
+    var resp = UrlFetchApp.fetch('https://google.serper.dev/account', {
+      method: 'get',
+      headers: { 'X-API-KEY': key },
+      muteHttpExceptions: true
+    });
+    if (resp.getResponseCode() === 200) {
+      var data = JSON.parse(resp.getContentText() || '{}');
+      if (data && data.balance !== undefined && data.balance !== null && !isNaN(Number(data.balance))) {
+        return { ok: true, balance: Number(data.balance) };
+      }
+    }
+  } catch (e) {
+    Logger.log('Serper account balance fetch warning: ' + e.message);
+  }
+  return { ok: false, balance: null };
+}
+
+/**
+ * Formats the Serper Credits KPI card value and color styling.
+ * Falls back to preserving any existing manual numeric entry in M5 when Script Property is unset.
+ */
+function formatSerperCreditsCard_(liveRes, existingVal, propName) {
+  var balance = null;
+  var displayVal = '';
+  if (liveRes && liveRes.ok && liveRes.balance !== null) {
+    balance = Number(liveRes.balance);
+    displayVal = balance.toLocaleString();
+  } else if (existingVal !== '' && existingVal !== null && existingVal !== undefined) {
+    var rawStr = String(existingVal).trim();
+    var cleanedNum = Number(rawStr.replace(/,/g, ''));
+    if (rawStr && !isNaN(cleanedNum)) {
+      balance = cleanedNum;
+      displayVal = cleanedNum.toLocaleString();
+    } else if (rawStr && rawStr.indexOf('Set ') !== 0) {
+      displayVal = rawStr;
+    }
+  }
+  if (!displayVal) {
+    return {
+      val: 'Set ' + (propName || 'SERPER_API_KEY'),
+      bg: '#FFFBEB',
+      fg: '#B45309'
+    };
+  }
+  if (balance !== null && balance <= 0) {
+    return { val: displayVal, bg: '#FEF2F2', fg: '#B91C1C' };
+  }
+  if (balance !== null && balance < 2000) {
+    return { val: displayVal, bg: '#FFFBEB', fg: '#B45309' };
+  }
+  return { val: displayVal, bg: '#EFF6FF', fg: '#0F172A' };
+}
+
 function updateFleetDashboards() {
   var ss = getDashboardSpreadsheet();
   var now = new Date();
@@ -682,6 +747,8 @@ function updateFleetDashboards() {
     targets: STATUS_CONFIG.TARGET_SHEETS,
     devices: STATUS_CONFIG.DEVICES,
     keys: STATUS_CONFIG.FWD_KEYS,
+    serperApiKey: STATUS_CONFIG.SERPER_API_KEY,
+    serperPropertyName: 'SERPER_API_KEY',
     auditorFn: auditFwdSheetDynamically
   }, timestampStr, token, rosterCounts);
 
@@ -698,6 +765,8 @@ function updateFleetDashboards() {
     targets: STATUS_CONFIG.OR_TARGET_SHEETS,
     devices: STATUS_CONFIG.OR_DEVICES,
     keys: STATUS_CONFIG.OR_KEYS,
+    serperApiKey: STATUS_CONFIG.OR_SERPER_API_KEY,
+    serperPropertyName: 'OR_SERPER_API_KEY',
     auditorFn: auditOrSheetDynamically
   }, timestampStr, token, rosterCounts);
 
@@ -927,6 +996,22 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
 
   var overallPct = totals.total > 0 ? Math.min(1.0, totals.completed / totals.total) : 0;
 
+  // Preserve any existing manual Serper Credits entry in M5 before sheet.clear() in case Script Property is unset
+  var existingSerperVal = '';
+  try {
+    if (sheet.getMaxRows() >= 5 && sheet.getMaxColumns() >= 13) {
+      var prevM4 = String(sheet.getRange('M4').getValue() || '').trim().toUpperCase();
+      if (prevM4 === 'SERPER CREDITS') {
+        existingSerperVal = sheet.getRange('M5').getValue();
+      }
+    }
+  } catch (e) {}
+  var serperCard = formatSerperCreditsCard_(
+    fetchSerperCredits_(cfg.serperApiKey),
+    existingSerperVal,
+    cfg.serperPropertyName
+  );
+
   // Defer clear/resize until after remote status polling & sheet audits finish (prevents blank-tab flicker)
   if (sheet.getMaxColumns() < TOTAL_COLS) {
     sheet.insertColumnsAfter(sheet.getMaxColumns(), TOTAL_COLS - sheet.getMaxColumns());
@@ -964,7 +1049,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
   sheet.setRowHeight(3, 10);
 
   // --------------------------------------------------------------------------
-  // TOP 6 KPI CARDS (Rows 4–5: A:B, C:D, E:F, G:J, K:M, N:X)
+  // TOP 7 KPI CARDS (Rows 4–5: A:B, C:D, E:F, G:J, K:L, M:N, O:X)
   // --------------------------------------------------------------------------
   var kpiCards = [
     {
@@ -992,13 +1077,20 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
       bg: '#EFF6FF'
     },
     {
-      rangeTitle: 'K4:M4', rangeVal: 'K5:M5',
+      rangeTitle: 'K4:L4', rangeVal: 'K5:L5',
       title: 'ACTIVE NIM KEYS',
       val: maxActiveNimKeys + ' / ' + cfg.keys.totalNimKeys + ' Active',
       bg: '#EFF6FF'
     },
     {
-      rangeTitle: 'N4:X4', rangeVal: 'N5:X5',
+      rangeTitle: 'M4:N4', rangeVal: 'M5:N5',
+      title: 'SERPER CREDITS',
+      val: serperCard.val,
+      bg: serperCard.bg,
+      fg: serperCard.fg
+    },
+    {
+      rangeTitle: 'O4:X4', rangeVal: 'O5:X5',
       title: 'ACTIVE GEMINI KEYS',
       val: maxActiveGeminiKeys + ' / ' + cfg.keys.totalGeminiKeys + ' Active',
       bg: '#EFF6FF'
@@ -1018,7 +1110,7 @@ function renderFleetTab_(ss, cfg, timestampStr, token, rosterCounts) {
 
     sheet.getRange(card.rangeVal).merge().setValue(card.val)
       .setBackground(card.bg)
-      .setFontColor('#0F172A')
+      .setFontColor(card.fg || '#0F172A')
       .setFontFamily('Arial')
       .setFontSize(11)
       .setFontWeight('bold')

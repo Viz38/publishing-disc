@@ -34,10 +34,124 @@ def _empty_by_provider() -> Dict[str, Dict[str, int]]:
 _STATE: Dict[str, Any] = {
     "base_dir": "",
     "date_iso": "",
+    "pinned_date": False,
     "by_provider": _empty_by_provider(),
     "dirty_since_flush": 0,
     "last_flush_ts": 0.0,
 }
+
+_CIRCUIT_LOCK = threading.Lock()
+_CIRCUIT_STATE: Dict[str, Dict[str, Any]] = {}
+_DEFAULT_CREDIT_COOLDOWN_SEC = float(os.getenv("EXTERNAL_API_CREDIT_COOLDOWN_SEC", "1800") or 1800.0)
+
+
+def _norm_provider(provider: str) -> str:
+    prov = str(provider or "").strip().lower()
+    if prov in ("companyenrich", "company_enrich", "enrich"):
+        return "enrichment"
+    return prov
+
+
+def is_credit_exhausted_response(provider: str, status_code: int, body_text: str = "") -> bool:
+    """Detects credit-exhaustion HTTP responses for Serper (400/402) and CompanyEnrich (402)."""
+    prov = _norm_provider(provider)
+    low = str(body_text or "").lower()
+    credit_markers = (
+        "not enough credits",
+        "insufficient credit",
+        "out of credits",
+        "payment required",
+        "upgrade your plan",
+        "credit balance",
+        "quota exceeded",
+    )
+    if prov == "serper":
+        if status_code == 402:
+            return True
+        if status_code in (400, 403, 429) and any(m in low for m in credit_markers):
+            return True
+        return False
+    if prov == "enrichment":
+        if status_code == 402:
+            return True
+        if status_code in (400, 403, 429) and any(m in low for m in credit_markers):
+            return True
+        return False
+    return status_code == 402
+
+
+def trip_provider_circuit(
+    provider: str,
+    reason: str = "",
+    cooldown_sec: Optional[float] = None,
+) -> None:
+    """Opens the credit-exhaustion circuit breaker for `provider` for `cooldown_sec` seconds."""
+    prov = _norm_provider(provider)
+    if not prov:
+        return
+    cd = float(cooldown_sec if cooldown_sec is not None else _DEFAULT_CREDIT_COOLDOWN_SEC)
+    now_mono = time.monotonic()
+    until_mono = now_mono + max(1.0, cd)
+    now_ist = datetime.datetime.now(_IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    with _CIRCUIT_LOCK:
+        prev = _CIRCUIT_STATE.get(prov)
+        was_open = bool(prev and prev.get("open_until", 0.0) > now_mono)
+        _CIRCUIT_STATE[prov] = {
+            "open_until": until_mono,
+            "reason": str(reason or "credit exhausted")[:200],
+            "tripped_at_ist": now_ist,
+            "cooldown_sec": cd,
+        }
+    if not was_open:
+        logger.error(
+            f"🚨 [ExternalAPI Circuit Breaker] Tripped '{prov}' for {int(cd)}s due to credit exhaustion: {reason}. "
+            f"Skipping outbound '{prov}' calls until cooldown expires or credits are topped up."
+        )
+
+
+def is_provider_circuit_open(provider: str) -> bool:
+    """Returns True while `provider` is in credit-exhaustion cooldown."""
+    prov = _norm_provider(provider)
+    if not prov:
+        return False
+    now_mono = time.monotonic()
+    with _CIRCUIT_LOCK:
+        st = _CIRCUIT_STATE.get(prov)
+        if not st:
+            return False
+        if st.get("open_until", 0.0) > now_mono:
+            return True
+        # Cooldown elapsed -> allow a half-open probe
+        _CIRCUIT_STATE.pop(prov, None)
+        return False
+
+
+def reset_provider_circuit(provider: Optional[str] = None) -> None:
+    """Clears open circuit state for one provider (or all providers if None)."""
+    with _CIRCUIT_LOCK:
+        if provider is None:
+            _CIRCUIT_STATE.clear()
+        else:
+            _CIRCUIT_STATE.pop(_norm_provider(provider), None)
+
+
+def get_provider_circuit_status() -> Dict[str, Dict[str, Any]]:
+    """Returns current circuit-breaker status for known providers."""
+    now_mono = time.monotonic()
+    out: Dict[str, Dict[str, Any]] = {}
+    with _CIRCUIT_LOCK:
+        for prov in _KNOWN_PROVIDERS:
+            st = _CIRCUIT_STATE.get(prov)
+            if st and st.get("open_until", 0.0) > now_mono:
+                out[prov] = {
+                    "open": True,
+                    "remaining_sec": int(st["open_until"] - now_mono),
+                    "reason": st.get("reason", ""),
+                    "tripped_at_ist": st.get("tripped_at_ist", ""),
+                }
+            else:
+                out[prov] = {"open": False, "remaining_sec": 0, "reason": "", "tripped_at_ist": ""}
+    return out
 
 _FLUSH_EVERY_CALLS = 10
 _FLUSH_INTERVAL_SEC = 10.0
@@ -139,6 +253,7 @@ def init_external_api_tracker(base_dir: str, date_iso: Optional[str] = None) -> 
     """Initializes or switches the tracker to `base_dir` and loads existing counts for today."""
     if not base_dir:
         return get_external_api_stats()
+    pinned = bool(date_iso)
     target_date = date_iso or _current_logical_date_iso()
     with _LOCK:
         if _STATE["base_dir"] and _STATE["dirty_since_flush"] > 0:
@@ -146,6 +261,7 @@ def init_external_api_tracker(base_dir: str, date_iso: Optional[str] = None) -> 
         loaded = _load_file_unlocked(base_dir, target_date)
         _STATE["base_dir"] = base_dir
         _STATE["date_iso"] = target_date
+        _STATE["pinned_date"] = pinned
         _STATE["by_provider"] = _normalize_by_provider(loaded.get("by_provider"))
         _STATE["dirty_since_flush"] = 0
         _STATE["last_flush_ts"] = time.monotonic()
@@ -160,9 +276,7 @@ def record_external_api_call(
 ) -> int:
     """Increments the daily external API call counter for `provider` ('serper' | 'enrichment')."""
     inc = max(0, int(count))
-    prov = str(provider or "").strip().lower()
-    if prov in ("companyenrich", "company_enrich", "enrich"):
-        prov = "enrichment"
+    prov = _norm_provider(provider)
     if not prov:
         return 0
     out_key = str(outcome or "hit").strip().lower()
@@ -172,18 +286,20 @@ def record_external_api_call(
         active_dir = base_dir or _STATE["base_dir"]
         if not active_dir:
             return 0
-        logical_date = _STATE["date_iso"] if (active_dir == _STATE["base_dir"] and _STATE["date_iso"]) else _current_logical_date_iso()
-        if _STATE["base_dir"] == active_dir:
-            current_logical = _current_logical_date_iso()
-            # Only roll over automatically when date actually changes (unless caller explicitly pinned a different test date)
-            if not _STATE["date_iso"]:
-                logical_date = current_logical
+        # Automatically roll over across midnight IST unless caller explicitly pinned a test date
+        if active_dir == _STATE["base_dir"] and _STATE.get("pinned_date") and _STATE["date_iso"]:
+            logical_date = _STATE["date_iso"]
+        else:
+            logical_date = _current_logical_date_iso()
         if _STATE["base_dir"] != active_dir or _STATE["date_iso"] != logical_date:
+            dir_changed = _STATE["base_dir"] != active_dir
             if _STATE["base_dir"] and _STATE["dirty_since_flush"] > 0:
                 _flush_unlocked(force=True)
             loaded = _load_file_unlocked(active_dir, logical_date)
             _STATE["base_dir"] = active_dir
             _STATE["date_iso"] = logical_date
+            if dir_changed:
+                _STATE["pinned_date"] = False
             _STATE["by_provider"] = _normalize_by_provider(loaded.get("by_provider"))
             _STATE["dirty_since_flush"] = 0
             _STATE["last_flush_ts"] = time.monotonic()
@@ -209,7 +325,12 @@ def get_external_api_stats(date_iso: Optional[str] = None, base_dir: Optional[st
     """Reads stats for `date_iso` (defaults to current logical IST date)."""
     with _LOCK:
         target_dir = base_dir or _STATE["base_dir"]
-        target_date = date_iso or _STATE["date_iso"] or _current_logical_date_iso()
+        if date_iso:
+            target_date = date_iso
+        elif _STATE.get("pinned_date") and _STATE["date_iso"]:
+            target_date = _STATE["date_iso"]
+        else:
+            target_date = _current_logical_date_iso()
         if not target_dir:
             return _snapshot_payload(target_date, _empty_by_provider(), "")
         if target_dir == _STATE["base_dir"] and target_date == _STATE["date_iso"]:

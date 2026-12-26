@@ -1673,7 +1673,15 @@ async def query_companyenrich_async(
     clean_dom = extract_registrable_domain(domain)
     if not key or not clean_dom or not session:
         return {}
-    from common.external_api_tracker import record_external_api_call
+    from common.external_api_tracker import (
+        is_credit_exhausted_response,
+        is_provider_circuit_open,
+        record_external_api_call,
+        reset_provider_circuit,
+        trip_provider_circuit,
+    )
+    if is_provider_circuit_open("enrichment"):
+        return {}
     try:
         async with session.get(
             f"https://api.companyenrich.com/companies/enrich?domain={clean_dom}",
@@ -1681,8 +1689,17 @@ async def query_companyenrich_async(
             timeout=aiohttp.ClientTimeout(total=15),
         ) as resp:
             if resp.status != 200:
+                err_body = ""
+                if resp.status != 404:
+                    try:
+                        err_body = (await resp.text())[:300]
+                    except Exception:
+                        pass
                 record_external_api_call("enrichment", outcome="miss" if resp.status == 404 else "error")
+                if is_credit_exhausted_response("enrichment", resp.status, err_body):
+                    trip_provider_circuit("enrichment", reason=f"HTTP {resp.status}: {err_body[:120]}")
                 return {}
+            reset_provider_circuit("enrichment")
             data = await resp.json()
         loc = data.get("location") or {}
         addr_parts = [loc.get("city") or "", loc.get("state") or "", loc.get("country") or ""]
@@ -1717,28 +1734,46 @@ async def search_linkedin_url_async(
     query = f'site:linkedin.com/company "{clean_dom}"'
     try:
         if s_key:
-            from common.external_api_tracker import record_external_api_call
-            try:
-                async with session.post(
-                    "https://google.serper.dev/search",
-                    json={"q": query, "num": 5},
-                    headers={"X-API-KEY": s_key, "Content-Type": "application/json"},
-                    timeout=aiohttp.ClientTimeout(total=12),
-                ) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        for item in data.get("organic", []):
-                            link = str(item.get("link") or "")
-                            if "linkedin.com/company/" in link.lower():
-                                record_external_api_call("serper", outcome="hit")
-                                return link.split("?")[0]
-                        # Clean Serper HTTP 200 miss: do NOT stall 12s falling through to DDG HTML
-                        record_external_api_call("serper", outcome="miss")
-                        return ""
+            from common.external_api_tracker import (
+                is_credit_exhausted_response,
+                is_provider_circuit_open,
+                record_external_api_call,
+                reset_provider_circuit,
+                trip_provider_circuit,
+            )
+            if not is_provider_circuit_open("serper"):
+                try:
+                    async with session.post(
+                        "https://google.serper.dev/search",
+                        json={"q": query, "num": 5},
+                        headers={"X-API-KEY": s_key, "Content-Type": "application/json"},
+                        timeout=aiohttp.ClientTimeout(total=12),
+                    ) as resp:
+                        if resp.status == 200:
+                            reset_provider_circuit("serper")
+                            data = await resp.json()
+                            for item in data.get("organic", []):
+                                link = str(item.get("link") or "")
+                                if "linkedin.com/company/" in link.lower():
+                                    record_external_api_call("serper", outcome="hit")
+                                    return link.split("?")[0]
+                            # Clean Serper HTTP 200 miss: do NOT stall 12s falling through to DDG HTML
+                            record_external_api_call("serper", outcome="miss")
+                            return ""
+                        err_body = ""
+                        try:
+                            err_body = (await resp.text())[:300]
+                        except Exception:
+                            pass
+                        record_external_api_call("serper", outcome="error")
+                        if is_credit_exhausted_response("serper", resp.status, err_body):
+                            trip_provider_circuit("serper", reason=f"HTTP {resp.status}: {err_body[:120]}")
+                            return ""
+                except Exception as se:
                     record_external_api_call("serper", outcome="error")
-            except Exception as se:
-                record_external_api_call("serper", outcome="error")
-                raise se
+                    raise se
+            else:
+                return ""
         async with session.get(
             "https://html.duckduckgo.com/html/",
             params={"q": query},
